@@ -1,0 +1,56 @@
+{
+  lib,
+  rustPlatform,
+  git,
+  makeWrapper,
+  pkg-config,
+  libGL,
+  libxkbcommon,
+  vulkan-loader,
+  wayland,
+}:
+
+let
+  # wgpu and the Wayland client open these libraries at run time.
+  guiRuntimeLibs = [
+    libGL
+    libxkbcommon
+    vulkan-loader
+    wayland
+  ];
+in
+rustPlatform.buildRustPackage {
+  pname = "tatami";
+  version = "0.1.0";
+
+  src = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../Cargo.lock
+      ../Cargo.toml
+      ../src
+    ];
+  };
+  cargoLock.lockFile = ../Cargo.lock;
+
+  nativeBuildInputs = [
+    makeWrapper
+    pkg-config
+  ];
+  buildInputs = guiRuntimeLibs;
+  nativeCheckInputs = [ git ];
+
+  postFixup = ''
+    wrapProgram $out/bin/tatami \
+      --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath guiRuntimeLibs}
+  '';
+
+  passthru = { inherit guiRuntimeLibs; };
+
+  meta = {
+    description = "Personal desktop environment in one binary";
+    license = lib.licenses.gpl3Plus;
+    mainProgram = "tatami";
+    platforms = lib.platforms.linux;
+  };
+}
