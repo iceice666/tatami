@@ -1,11 +1,10 @@
 # Tatami
 
 Tatami is a personal desktop environment in one Rust binary. It runs on
-[niri](https://github.com/niri-wm/niri). The design is in the
-[specification](https://claude.ai/artifact/GyoDgKmC2bCAUSHrdbHNU9).
+[niri](https://github.com/niri-wm/niri).
 
-Stages 1 and 2 of the specification are implemented: the core, the message that shows the project
-after each workspace switch, and the Launchpad.
+These parts are implemented: the core, the message that shows the project after each workspace
+switch, and the Launchpad.
 
 ## Processes
 
