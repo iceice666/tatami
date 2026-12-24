@@ -10,6 +10,11 @@ struct Bind {
 
 const BINDS: &[Bind] = &[
     Bind {
+        key: "Mod+Space",
+        title: "Open Launchpad",
+        action: Action::Launchpad,
+    },
+    Bind {
         key: "Mod+T",
         title: "Open terminal",
         action: Action::Terminal,
@@ -65,7 +70,8 @@ fn subcommand(action: &Action) -> &'static str {
         Action::Terminal => "terminal",
         Action::Lazygit => "lazygit",
         Action::Just => "just",
-        Action::Cwd { .. } => unreachable!("no key starts this action"),
+        Action::Launchpad => "launchpad",
+        _ => unreachable!("no key starts this action"),
     }
 }
 

@@ -5,7 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::git;
+use serde::{Deserialize, Serialize};
+
+use crate::git::{self, Repo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
@@ -21,11 +23,21 @@ pub enum Place {
 }
 
 /// One worktree of a repository.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkout {
     pub path: PathBuf,
     pub repo: String,
     pub branch: String,
+}
+
+impl From<Repo> for Checkout {
+    fn from(repo: Repo) -> Self {
+        Self {
+            path: repo.root,
+            repo: repo.name,
+            branch: repo.branch,
+        }
+    }
 }
 
 impl Place {
@@ -41,11 +53,7 @@ impl Place {
         let path = home.join(relative).canonicalize().ok();
 
         if let Some(repo) = path.as_deref().and_then(git::find) {
-            return Self::Checkout(Checkout {
-                path: repo.root,
-                repo: repo.name,
-                branch: repo.branch,
-            });
+            return Self::Checkout(repo.into());
         }
         Self::Named {
             name: name.to_owned(),

@@ -1,10 +1,14 @@
 mod action;
+mod apps;
 mod compositor;
+mod config;
 mod core;
 mod git;
 mod ipc;
+mod layout;
 mod niri_config;
 mod place;
+mod projects;
 mod shell;
 mod theme;
 
@@ -49,7 +53,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Core => core::run(),
         Cmd::Shell => shell::run(),
-        Cmd::Ctl { action } => ipc::call(action),
+        Cmd::Ctl { action } => ipc::call(&ipc::Request::Action(action)),
         Cmd::NiriConfig { program } => {
             print!("{}", niri_config::generate(&program));
             Ok(())

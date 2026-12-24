@@ -6,15 +6,19 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, bail};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::action::{self, Action};
+use crate::apps;
 use crate::compositor::niri::Niri;
 use crate::compositor::{Compositor, Snapshot, Workspace};
+use crate::config::{Config, state_dir};
 use crate::ipc::{self, Event, Osd, OsdKind, Reply, Request};
+use crate::layout::Layout;
 use crate::place::Place;
 
-type ActionRequest = (Action, oneshot::Sender<Reply>);
+/// A request that has one reply.
+type Call = (Request, oneshot::Sender<Reply>);
 
 #[tokio::main]
 pub async fn run() -> Result<()> {
@@ -37,13 +41,17 @@ fn listen(path: &Path) -> Result<UnixListener> {
 
 async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Compositor) -> Result<()> {
     let (events, _) = broadcast::channel(16);
-    let (actions, mut requests) = mpsc::channel(16);
+    let (calls, mut requests) = mpsc::channel(16);
     let mut snapshots = compositor.watch()?;
+    // Fill the icon cache, so that the Launchpad opens quickly the first time.
+    tokio::task::spawn_blocking(apps::list);
+
     let mut core = Core {
         home,
         compositor: Arc::new(compositor),
         events: events.clone(),
         snapshot: Snapshot::default(),
+        live: watch::Sender::default(),
         shown: None,
     };
 
@@ -53,12 +61,18 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
                 Some(snapshot) => core.update(snapshot),
                 None => bail!("the compositor closed the connection"),
             },
-            Some((action, reply)) = requests.recv() => core.start(action, reply),
+            Some((request, reply)) = requests.recv() => match request {
+                Request::Action(action) => core.start(action, reply),
+                Request::SaveLayout(layout) => {
+                    let _ = reply.send(core.save(&layout));
+                }
+                Request::Subscribe => unreachable!("serve_client handles this request"),
+            },
             client = listener.accept() => {
                 let (stream, _) = client?;
-                let (actions, events) = (actions.clone(), events.clone());
+                let (calls, events) = (calls.clone(), events.clone());
                 tokio::spawn(async move {
-                    if let Err(error) = serve_client(stream, actions, events).await {
+                    if let Err(error) = serve_client(stream, calls, events).await {
                         tracing::debug!("a client disconnected: {error:#}");
                     }
                 });
@@ -69,18 +83,13 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
 
 async fn serve_client(
     stream: UnixStream,
-    actions: mpsc::Sender<ActionRequest>,
+    calls: mpsc::Sender<Call>,
     events: broadcast::Sender<Event>,
 ) -> Result<()> {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
     stream.read_line(&mut line).await?;
     match serde_json::from_str(&line)? {
-        Request::Action(action) => {
-            let (sender, reply) = oneshot::channel();
-            actions.send((action, sender)).await?;
-            write_line(&mut stream, &reply.await?).await
-        }
         Request::Subscribe => {
             let mut events = events.subscribe();
             loop {
@@ -91,6 +100,11 @@ async fn serve_client(
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
+        }
+        request => {
+            let (sender, reply) = oneshot::channel();
+            calls.send((request, sender)).await?;
+            write_line(&mut stream, &reply.await?).await
         }
     }
 }
@@ -109,12 +123,15 @@ struct Core<C> {
     compositor: Arc<C>,
     events: broadcast::Sender<Event>,
     snapshot: Snapshot,
+    /// The same data as `snapshot`, for the running actions.
+    live: watch::Sender<Snapshot>,
     /// The ID and the name of the workspace that had the focus in the last snapshot.
     shown: Option<(u64, Option<String>)>,
 }
 
 impl<C: Compositor> Core<C> {
     fn update(&mut self, snapshot: Snapshot) {
+        self.live.send_replace(snapshot.clone());
         self.snapshot = snapshot;
         let Some(workspace) = self.snapshot.focused_workspace() else {
             return;
@@ -132,11 +149,20 @@ impl<C: Compositor> Core<C> {
         self.shown = current;
     }
 
+    fn save(&self, layout: &Layout) -> Reply {
+        layout
+            .save(&state_dir(&self.home).join("launchpad.json"))
+            .map_err(|error| format!("{error:#}"))
+    }
+
     /// Runs the action in its own task, because an action can wait for the user.
     fn start(&self, action: Action, reply: oneshot::Sender<Reply>) {
         let context = action::Context {
             home: self.home.clone(),
+            config: Config::load(&self.home),
             snapshot: self.snapshot.clone(),
+            live: self.live.subscribe(),
+            events: self.events.clone(),
         };
         let compositor = self.compositor.clone();
         let events = self.events.clone();
@@ -151,10 +177,7 @@ impl<C: Compositor> Core<C> {
                         kind: OsdKind::Error,
                         title: message.clone(),
                         detail: None,
-                        output: context
-                            .snapshot
-                            .focused_workspace()
-                            .and_then(|workspace| workspace.output.clone()),
+                        output: context.output(),
                     }));
                 }
                 message
@@ -224,11 +247,14 @@ mod tests {
             compositor: Arc::new(Nothing),
             events,
             snapshot: Snapshot::default(),
+            live: watch::Sender::default(),
             shown: None,
         };
         let mut osd_after = |snapshot| {
             core.update(snapshot);
-            let Event::Osd(osd) = received.try_recv().ok()?;
+            let Ok(Event::Osd(osd)) = received.try_recv() else {
+                return None;
+            };
             Some((osd.title, osd.detail))
         };
 

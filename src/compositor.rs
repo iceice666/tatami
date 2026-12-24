@@ -3,6 +3,7 @@
 pub mod niri;
 
 use std::future::Future;
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::mpsc;
@@ -29,6 +30,9 @@ pub struct Window {
     pub app_id: Option<String>,
     pub workspace: Option<u64>,
     pub focused: bool,
+    pub floating: bool,
+    /// The time of the last focus, on the monotonic clock.
+    pub focused_at: Option<Duration>,
 }
 
 impl Snapshot {
@@ -53,12 +57,16 @@ pub enum Command {
         workspace: u64,
         name: String,
     },
+    UnnameWorkspace(u64),
+    FocusWorkspace(u64),
     /// Moves a window. The focus stays on the current workspace.
     MoveWindow {
         window: u64,
         workspace: u64,
     },
     FocusWindow(u64),
+    /// Asks the window to close. The app can refuse, or ask the user.
+    CloseWindow(u64),
     /// Sets the size of a floating window, as percentages of the output.
     ResizeWindow {
         window: u64,

@@ -1,0 +1,47 @@
+//! The settings from `~/.config/tatami/config.json`.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// The desktop IDs of the apps that open in the project directory of the workspace.
+    pub dev_tools: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            dev_tools: vec!["com.mitchellh.ghostty".into(), "med".into()],
+        }
+    }
+}
+
+impl Config {
+    pub fn load(home: &Path) -> Self {
+        let path = config_dir(home).join("config.json");
+        let Ok(json) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&json).unwrap_or_else(|error| {
+            tracing::warn!("cannot read {}: {error}", path.display());
+            Self::default()
+        })
+    }
+}
+
+pub fn config_dir(home: &Path) -> PathBuf {
+    xdg_dir("XDG_CONFIG_HOME", home, ".config")
+}
+
+pub fn state_dir(home: &Path) -> PathBuf {
+    xdg_dir("XDG_STATE_HOME", home, ".local/state")
+}
+
+fn xdg_dir(variable: &str, home: &Path, default: &str) -> PathBuf {
+    std::env::var_os(variable)
+        .map_or_else(|| home.join(default), PathBuf::from)
+        .join("tatami")
+}

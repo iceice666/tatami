@@ -1,9 +1,9 @@
 //! The colors, from a file that themegen writes.
 
-use std::path::PathBuf;
-
 use iced::Color;
 use serde::{Deserialize, Deserializer};
+
+use crate::config::config_dir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct Theme {
@@ -42,9 +42,10 @@ impl Theme {
 
     /// Reads `~/.config/tatami/theme.json`. Uses the default colors if the file does not exist.
     pub fn load() -> Self {
-        let Some(path) = path() else {
+        let Some(home) = std::env::home_dir() else {
             return Self::default();
         };
+        let path = config_dir(&home).join("theme.json");
         let Ok(json) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
@@ -53,13 +54,6 @@ impl Theme {
             Self::default()
         })
     }
-}
-
-fn path() -> Option<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| Some(std::env::home_dir()?.join(".config")))?;
-    Some(config.join("tatami/theme.json"))
 }
 
 fn color<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Color, D::Error> {

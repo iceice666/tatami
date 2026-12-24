@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use niri_ipc::socket::{SOCKET_PATH_ENV, Socket};
@@ -106,6 +107,10 @@ fn snapshot(state: &EventStreamState) -> Snapshot {
             app_id: window.app_id.clone(),
             workspace: window.workspace_id,
             focused: window.is_focused,
+            floating: window.is_floating,
+            focused_at: window
+                .focus_timestamp
+                .map(|time| Duration::new(time.secs, time.nanos)),
         })
         .collect();
     windows.sort_by_key(|window| window.id);
@@ -127,7 +132,14 @@ fn actions(command: Command) -> Vec<Action> {
             reference: WorkspaceReferenceArg::Id(workspace),
             focus: false,
         }],
+        Command::UnnameWorkspace(id) => vec![Action::UnsetWorkspaceName {
+            reference: Some(WorkspaceReferenceArg::Id(id)),
+        }],
+        Command::FocusWorkspace(id) => vec![Action::FocusWorkspace {
+            reference: WorkspaceReferenceArg::Id(id),
+        }],
         Command::FocusWindow(id) => vec![Action::FocusWindow { id }],
+        Command::CloseWindow(id) => vec![Action::CloseWindow { id: Some(id) }],
         Command::ResizeWindow {
             window,
             width,

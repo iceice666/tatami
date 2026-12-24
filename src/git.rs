@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 pub struct Repo {
     /// The root of the worktree that contains the path.
     pub root: PathBuf,
+    /// The root of the main worktree. It is the same as `root` if this is the main worktree.
+    pub main_root: PathBuf,
     /// The directory name of the main worktree. All linked worktrees have the same name.
     pub name: String,
     /// The branch, or `@` and a short commit hash if no branch is checked out.
@@ -20,7 +22,22 @@ pub fn find(path: &Path) -> Option<Repo> {
     path.ancestors().find_map(open)
 }
 
-fn open(root: &Path) -> Option<Repo> {
+/// The linked worktrees of the repository that has its main worktree at `main_root`.
+pub fn worktrees(main_root: &Path) -> Vec<Repo> {
+    let Ok(dirs) = fs::read_dir(main_root.join(".git/worktrees")) else {
+        return Vec::new();
+    };
+    dirs.filter_map(|dir| {
+        let dir = dir.ok()?.path();
+        // The file has the path of the `.git` file in the worktree.
+        let dot_git = dir.join(fs::read_to_string(dir.join("gitdir")).ok()?.trim());
+        open(dot_git.canonicalize().ok()?.parent()?)
+    })
+    .collect()
+}
+
+/// Reads the worktree that has its root at `root`.
+pub fn open(root: &Path) -> Option<Repo> {
     let git_dir = git_dir(root)?;
     let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let common_dir = match fs::read_to_string(git_dir.join("commondir")) {
@@ -37,6 +54,7 @@ fn open(root: &Path) -> Option<Repo> {
 
     Some(Repo {
         root: root.to_owned(),
+        main_root: main_root.to_owned(),
         name: main_root.file_name()?.to_string_lossy().into_owned(),
         branch: branch(head.trim()),
     })
@@ -102,6 +120,7 @@ pub mod tests {
         let root = golem(dir.path());
         let expected = Repo {
             root: root.clone(),
+            main_root: root.clone(),
             name: "golem".into(),
             branch: "main".into(),
         };
@@ -115,6 +134,7 @@ pub mod tests {
         let worktree = golem(dir.path()).join(".worktrees/fix-auth");
         let repo = find(&worktree).unwrap();
         assert_eq!(repo.root, worktree);
+        assert_eq!(repo.main_root, dir.path().join("golem"));
         assert_eq!((&*repo.name, &*repo.branch), ("golem", "fix-auth"));
     }
 

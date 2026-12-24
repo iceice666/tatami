@@ -1,16 +1,22 @@
 //! The actions that `tatami ctl` can start.
 
+mod launch;
+mod worktree;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as Process;
+use tokio::sync::{broadcast, watch};
 
-use crate::compositor::{Command, Compositor, Snapshot};
+use crate::compositor::{Command, Compositor, Snapshot, Workspace};
+use crate::config::Config;
 use crate::git;
+use crate::ipc::Event;
 use crate::place::{Checkout, Place, workspace_name};
 
 /// Repositories in this directory (relative to `$HOME`) are bound automatically.
@@ -31,13 +37,54 @@ pub enum Action {
     /// Select a just recipe of the project and run it
     Just,
     /// Report that the shell in the focused terminal changed its directory
-    Cwd { path: PathBuf },
+    Cwd {
+        #[arg(value_parser = absolute)]
+        path: PathBuf,
+    },
+    /// Open or close the Launchpad
+    Launchpad,
+    /// Open an app, or go to its window
+    Launch {
+        /// The desktop ID, for example org.gnome.Nautilus
+        id: String,
+        /// Open a new window, even if the app already has one
+        #[arg(long)]
+        new_window: bool,
+    },
+    /// Go to the workspace of a worktree, or create the workspace
+    Open {
+        #[arg(value_parser = absolute)]
+        path: PathBuf,
+    },
+    /// Create a worktree for a branch, and open it
+    NewWorktree {
+        #[arg(value_parser = absolute)]
+        repo: PathBuf,
+        branch: String,
+    },
+    /// Close the windows of a worktree, and remove the worktree
+    CloseWorktree {
+        #[arg(value_parser = absolute)]
+        path: PathBuf,
+    },
+    /// Let direnv load an `.envrc` file with this content. Only the shell uses this action.
+    #[command(skip)]
+    AllowEnvrc { path: PathBuf, content: String },
+}
+
+/// The core has a different working directory from the client.
+fn absolute(path: &str) -> std::io::Result<PathBuf> {
+    std::path::absolute(path)
 }
 
 /// The state at the moment when the user started the action.
 pub struct Context {
     pub home: PathBuf,
+    pub config: Config,
     pub snapshot: Snapshot,
+    /// The current state, for the actions that wait for a change.
+    pub live: watch::Receiver<Snapshot>,
+    pub events: broadcast::Sender<Event>,
 }
 
 impl Context {
@@ -48,6 +95,32 @@ impl Context {
             .and_then(|workspace| workspace.name.as_deref());
         Place::from_workspace_name(name, &self.home)
     }
+
+    fn code_dir(&self) -> PathBuf {
+        self.home.join(CODE_DIR)
+    }
+
+    /// The output that has the focus.
+    pub fn output(&self) -> Option<String> {
+        self.snapshot.focused_workspace()?.output.clone()
+    }
+
+    /// The workspace of a worktree. One worktree has only one workspace.
+    fn workspace_of(&self, root: &Path) -> Option<&Workspace> {
+        self.snapshot.workspaces.iter().find(|workspace| {
+            matches!(
+                Place::from_workspace_name(workspace.name.as_deref(), &self.home),
+                Place::Checkout(checkout) if checkout.path == root
+            )
+        })
+    }
+
+    fn send(&self, event: Event) -> Result<()> {
+        self.events
+            .send(event)
+            .map(drop)
+            .map_err(|_| anyhow!("`tatami shell` is not running"))
+    }
 }
 
 pub async fn run(action: Action, context: &Context, compositor: &impl Compositor) -> Result<()> {
@@ -56,12 +129,26 @@ pub async fn run(action: Action, context: &Context, compositor: &impl Compositor
         Action::Lazygit => lazygit(context, compositor).await,
         Action::Just => just(context, compositor).await,
         Action::Cwd { path } => bind(&path, context, compositor).await,
+        Action::Launchpad => launch::launchpad(context),
+        Action::Launch { id, new_window } => {
+            launch::launch(&id, new_window, context, compositor).await
+        }
+        Action::Open { path } => worktree::open(&path, context, compositor).await,
+        Action::NewWorktree { repo, branch } => {
+            worktree::create(&repo, &branch, context, compositor).await
+        }
+        Action::CloseWorktree { path } => worktree::close(&path, context, compositor).await,
+        Action::AllowEnvrc { path, content } => worktree::allow_envrc(&path, &content).await,
     }
 }
 
 async fn terminal(context: &Context, compositor: &impl Compositor) -> Result<()> {
+    open_terminal(context.place().dir(), compositor).await
+}
+
+async fn open_terminal(dir: Option<&Path>, compositor: &impl Compositor) -> Result<()> {
     let mut command = vec![program("ghostty")?];
-    if let Some(dir) = context.place().dir() {
+    if let Some(dir) = dir {
         command.push(format!("--working-directory={}", dir.display()));
     }
     compositor.run(Command::Spawn(command)).await
@@ -73,7 +160,7 @@ async fn lazygit(context: &Context, compositor: &impl Compositor) -> Result<()> 
         Place::Named { name, .. } => bail!("Workspace \"{name}\" is not a Git repository"),
         Place::Unbound => bail!(UNBOUND),
     };
-    let app_id = lazygit_app_id(&checkout);
+    let app_id = lazygit_app_id(&checkout.path);
     let snapshot = &context.snapshot;
     let workspace = snapshot
         .focused_workspace()
@@ -145,11 +232,10 @@ async fn spawn_lazygit(
 }
 
 /// Each worktree has its own app ID, so each worktree has its own lazygit window.
-fn lazygit_app_id(checkout: &Checkout) -> String {
+fn lazygit_app_id(root: &Path) -> String {
     // FNV-1a. The result must stay the same after an update of Tatami or Rust, because the core
     // must find the windows that it opened before.
-    let hash = checkout
-        .path
+    let hash = root
         .as_os_str()
         .as_encoded_bytes()
         .iter()
@@ -285,7 +371,7 @@ async fn bind(path: &Path, context: &Context, compositor: &impl Compositor) -> R
         return Ok(());
     }
 
-    let code = context.home.join(CODE_DIR).canonicalize()?;
+    let code = context.code_dir().canonicalize()?;
     let Some(repo) = git::find(&path.canonicalize()?) else {
         return Ok(());
     };
@@ -293,15 +379,13 @@ async fn bind(path: &Path, context: &Context, compositor: &impl Compositor) -> R
         return Ok(());
     }
 
-    let name = workspace_name(&repo.root, &context.home);
-    // One worktree has only one workspace.
-    if snapshot.workspace_named(&name).is_some() {
+    if context.workspace_of(&repo.root).is_some() {
         return Ok(());
     }
     compositor
         .run(Command::NameWorkspace {
             workspace: workspace.id,
-            name,
+            name: workspace_name(&repo.root, &context.home),
         })
         .await
 }
@@ -312,21 +396,37 @@ const UNBOUND: &str =
 /// `direnv exec` stops immediately if the user did not allow the `.envrc` file. The terminal would
 /// close before the user can read the reason.
 async fn check_envrc(dir: &Path) -> Result<()> {
+    match envrc(dir).await? {
+        Some(envrc) if !envrc.is_allowed() => bail!(
+            "direnv is not allowed to load {}. Run `direnv allow` first.",
+            envrc.path.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
+#[derive(Deserialize)]
+struct Envrc {
+    allowed: u8,
+    path: PathBuf,
+}
+
+impl Envrc {
+    fn is_allowed(&self) -> bool {
+        self.allowed == 0
+    }
+}
+
+/// The `.envrc` file that direnv uses in this directory.
+async fn envrc(dir: &Path) -> Result<Option<Envrc>> {
     #[derive(Deserialize)]
     struct Status {
         state: State,
     }
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
     struct State {
         #[serde(rename = "foundRC")]
-        found_rc: Option<Rc>,
-    }
-    #[derive(Deserialize)]
-    struct Rc {
-        /// 0 means that the file is allowed.
-        allowed: u8,
-        path: PathBuf,
+        found_rc: Option<Envrc>,
     }
 
     let status = output(
@@ -337,13 +437,7 @@ async fn check_envrc(dir: &Path) -> Result<()> {
     .await?;
     let status: Status =
         serde_json::from_str(&status).context("cannot read the output of direnv")?;
-    match status.state.found_rc {
-        Some(rc) if rc.allowed != 0 => bail!(
-            "direnv is not allowed to load {}. Run `direnv allow` first.",
-            rc.path.display()
-        ),
-        _ => Ok(()),
-    }
+    Ok(status.state.found_rc)
 }
 
 /// Runs a program and returns its standard output. If it fails, the error has the first line of
@@ -352,13 +446,22 @@ async fn output(command: &mut Process) -> Result<String> {
     let output = command.stdin(Stdio::null()).output().await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("{}", stderr.lines().next().unwrap_or("The command failed"));
+        // Git shows its progress before the error.
+        let error = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("fatal: "))
+            .or_else(|| stderr.lines().next())
+            .unwrap_or("The command failed");
+        bail!("{error}");
     }
     Ok(String::from_utf8(output.stdout)?)
 }
 
 /// Finds the absolute path of a program. The compositor can have a different `PATH`.
 fn program(name: &str) -> Result<String> {
+    if name.starts_with('/') {
+        return Ok(name.to_owned());
+    }
     std::env::var_os("PATH")
         .iter()
         .flat_map(std::env::split_paths)
@@ -415,11 +518,19 @@ mod tests {
                 app_id: Some(TERMINAL_APP_ID.into()),
                 workspace: Some(1),
                 focused: true,
+                floating: false,
+                focused_at: None,
             }],
         };
         Fixture {
             _dir: dir,
-            context: Context { home, snapshot },
+            context: Context {
+                home,
+                config: Config::default(),
+                live: watch::channel(snapshot.clone()).1,
+                snapshot,
+                events: broadcast::channel(16).0,
+            },
         }
     }
 
@@ -433,6 +544,15 @@ mod tests {
         Action::Cwd {
             path: context.home.join(path),
         }
+    }
+
+    #[tokio::test]
+    async fn shows_the_error_of_git_and_not_its_progress() {
+        let script = "echo Preparing >&2; echo 'fatal: no space' >&2; exit 1";
+        let error = output(Process::new("sh").args(["-c", script]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "no space");
     }
 
     #[tokio::test]
@@ -485,9 +605,11 @@ mod tests {
         };
         context.snapshot.windows.push(Window {
             id: 11,
-            app_id: Some(lazygit_app_id(&checkout)),
+            app_id: Some(lazygit_app_id(&checkout.path)),
             workspace: Some(1),
             focused: false,
+            floating: true,
+            focused_at: None,
         });
         let hide = Command::MoveWindow {
             window: 11,

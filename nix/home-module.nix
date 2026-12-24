@@ -8,6 +8,7 @@
 
 let
   cfg = config.programs.tatami;
+  json = pkgs.formats.json { };
 
   mkService = description: subcommand: {
     Unit = {
@@ -33,6 +34,14 @@ in
       defaultText = lib.literalExpression "tatami.packages.\${system}.tatami";
       description = "The Tatami package.";
     };
+    settings = lib.mkOption {
+      inherit (json) type;
+      default = { };
+      example = {
+        dev_tools = [ "com.mitchellh.ghostty" ];
+      };
+      description = "The content of `~/.config/tatami/config.json`.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -47,6 +56,10 @@ in
     xdg.configFile."niri/tatami.kdl".source = pkgs.runCommand "tatami.kdl" { } ''
       ${lib.getExe cfg.package} niri-config --program ${lib.getExe cfg.package} > $out
     '';
+
+    xdg.configFile."tatami/config.json" = lib.mkIf (cfg.settings != { }) {
+      source = json.generate "tatami-config.json" cfg.settings;
+    };
 
     programs.fish.interactiveShellInit = builtins.readFile ./cwd-hook.fish;
     programs.git.ignores = [ ".worktrees/" ];

@@ -4,8 +4,8 @@ Tatami is a personal desktop environment in one Rust binary. It runs on
 [niri](https://github.com/niri-wm/niri). The design is in the
 [specification](https://claude.ai/artifact/GyoDgKmC2bCAUSHrdbHNU9).
 
-Stage 1 of the specification is implemented: the core, and the message that shows the project after
-each workspace switch.
+Stages 1 and 2 of the specification are implemented: the core, the message that shows the project
+after each workspace switch, and the Launchpad.
 
 ## Processes
 
@@ -33,11 +33,56 @@ because all Ghostty windows are in one process.
 
 | Key | Action |
 |---|---|
+| Mod+Space | Opens or closes the Launchpad. |
 | Mod+T | Opens a terminal in the project directory. |
 | Alt+G | Shows or hides lazygit. Hidden windows are on the workspace `scratch`. |
 | Alt+J | Shows the `just` recipes in fuzzel, and runs the selected recipe. |
 
 lazygit and `just` start with `direnv exec`. If an action is not possible, Tatami shows the reason.
+
+## Launchpad
+
+Page 0 has the repositories in `~/code` and their worktrees. The other pages have the apps. The
+Launchpad opens on the first page of apps.
+
+| Input | Function |
+|---|---|
+| Type a text | Searches the apps and the projects. |
+| Arrow keys, Enter | Selects and opens an item. |
+| Shift+Enter | Opens a new window of the app. |
+| PageUp, PageDown, wheel, swipe | Changes the page. |
+| Drag an icon | Changes the order. Drop it on a different app to create a folder. |
+| Drag an icon out of the folder panel | Removes the app from the folder. |
+| Click the name of an open folder | Changes the name. |
+| Ctrl+N on a project | Asks for a branch name, and creates a worktree. |
+| Delete, two times, on a worktree | Closes the worktree. |
+| Esc, or a click on an empty area | Clears the search. If there is no search, closes the Launchpad. |
+
+If an app already has a window, the Launchpad goes to this window. Development tools are different:
+they always open a new window, in the project directory of the workspace, with `direnv exec`. The
+default development tools are Ghostty and med. To change them, write their desktop IDs to
+`~/.config/tatami/config.json`, or use `programs.tatami.settings` in Home Manager:
+
+```json
+{ "dev_tools": ["com.mitchellh.ghostty", "med"] }
+```
+
+The order of the apps is in `~/.local/state/tatami/launchpad.json`. The file has only desktop IDs, so
+the order does not change after a system update. New apps are at the end. An app that you remove stays
+in the file, and returns to its position when you install it again.
+
+### Worktrees
+
+A new worktree is in `<repository>/.worktrees/<branch>`. Tatami creates the branch if it does not
+exist, names an empty workspace, and opens a terminal there. If the branch already has a worktree,
+Tatami goes to its workspace.
+
+Tatami allows the `.envrc` file of the new worktree only if the main worktree has the same file and
+direnv already allows that file. If not, a dialog shows the content and asks you.
+
+Tatami does not close a worktree that has uncommitted changes, or that has no branch. If a window asks
+a question before it closes, Tatami waits 30 seconds for your answer. Git also deletes the ignored
+files in the worktree, for example `target/` or `.env`. The branch stays.
 
 ## Installation
 

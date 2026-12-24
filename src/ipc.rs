@@ -8,13 +8,18 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 use crate::action::Action;
+use crate::apps::App;
+use crate::layout::Layout;
+use crate::projects::Project;
 
 pub const SOCKET_ENV: &str = "TATAMI_SOCKET";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     /// Runs an action. The core sends one `Reply` when the action is finished.
     Action(Action),
+    /// Saves the order of the apps in the Launchpad. The core sends one `Reply`.
+    SaveLayout(Layout),
     /// Sends each `Event` to this client until the client disconnects.
     Subscribe,
 }
@@ -24,6 +29,26 @@ pub type Reply = Result<(), String>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Osd(Osd),
+    /// Opens the Launchpad, or closes it if it is open.
+    Launchpad(Launchpad),
+    AskEnvrc(AskEnvrc),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Launchpad {
+    pub apps: Vec<App>,
+    pub layout: Layout,
+    pub projects: Vec<Project>,
+    /// The output that has the focus.
+    pub output: Option<String>,
+}
+
+/// Asks the user whether direnv can load a new `.envrc` file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskEnvrc {
+    pub path: PathBuf,
+    pub content: String,
+    pub output: Option<String>,
 }
 
 /// A short message on the screen.
@@ -50,8 +75,8 @@ pub fn socket_path() -> Result<PathBuf> {
     Ok(PathBuf::from(dir).join("tatami.sock"))
 }
 
-/// Sends an action to the core, and waits until it is finished.
-pub fn call(action: Action) -> Result<()> {
+/// Sends a request to the core, and waits for the reply.
+pub fn call(request: &Request) -> Result<()> {
     let path = socket_path()?;
     let mut stream = UnixStream::connect(&path).with_context(|| {
         format!(
@@ -59,7 +84,7 @@ pub fn call(action: Action) -> Result<()> {
             path.display()
         )
     })?;
-    let mut line = serde_json::to_string(&Request::Action(action))?;
+    let mut line = serde_json::to_string(request)?;
     line.push('\n');
     stream.write_all(line.as_bytes())?;
 
