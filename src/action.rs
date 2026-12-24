@@ -1,0 +1,545 @@
+//! The actions that `tatami ctl` can start.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command as Process;
+
+use crate::compositor::{Command, Compositor, Snapshot};
+use crate::git;
+use crate::place::{Checkout, Place, workspace_name};
+
+/// Repositories in this directory (relative to `$HOME`) are bound automatically.
+const CODE_DIR: &str = "code";
+const TERMINAL_APP_ID: &str = "com.mitchellh.ghostty";
+/// Hidden lazygit windows are on this workspace.
+const SCRATCH_WORKSPACE: &str = "scratch";
+pub const LAZYGIT_APP_ID_PREFIX: &str = "dev.iceice666.lazygit.";
+pub const LAZYGIT_WIDTH: f64 = 90.0;
+pub const LAZYGIT_HEIGHT: f64 = 89.0;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, clap::Subcommand)]
+pub enum Action {
+    /// Open a terminal in the project directory
+    Terminal,
+    /// Show or hide lazygit for the project
+    Lazygit,
+    /// Select a just recipe of the project and run it
+    Just,
+    /// Report that the shell in the focused terminal changed its directory
+    Cwd { path: PathBuf },
+}
+
+/// The state at the moment when the user started the action.
+pub struct Context {
+    pub home: PathBuf,
+    pub snapshot: Snapshot,
+}
+
+impl Context {
+    fn place(&self) -> Place {
+        let name = self
+            .snapshot
+            .focused_workspace()
+            .and_then(|workspace| workspace.name.as_deref());
+        Place::from_workspace_name(name, &self.home)
+    }
+}
+
+pub async fn run(action: Action, context: &Context, compositor: &impl Compositor) -> Result<()> {
+    match action {
+        Action::Terminal => terminal(context, compositor).await,
+        Action::Lazygit => lazygit(context, compositor).await,
+        Action::Just => just(context, compositor).await,
+        Action::Cwd { path } => bind(&path, context, compositor).await,
+    }
+}
+
+async fn terminal(context: &Context, compositor: &impl Compositor) -> Result<()> {
+    let mut command = vec![program("ghostty")?];
+    if let Some(dir) = context.place().dir() {
+        command.push(format!("--working-directory={}", dir.display()));
+    }
+    compositor.run(Command::Spawn(command)).await
+}
+
+async fn lazygit(context: &Context, compositor: &impl Compositor) -> Result<()> {
+    let checkout = match context.place() {
+        Place::Checkout(checkout) => checkout,
+        Place::Named { name, .. } => bail!("Workspace \"{name}\" is not a Git repository"),
+        Place::Unbound => bail!(UNBOUND),
+    };
+    let app_id = lazygit_app_id(&checkout);
+    let snapshot = &context.snapshot;
+    let workspace = snapshot
+        .focused_workspace()
+        .context("No workspace has the focus")?;
+
+    let window = snapshot
+        .windows
+        .iter()
+        .find(|window| window.app_id.as_deref() == Some(&*app_id));
+    let Some(window) = window else {
+        return spawn_lazygit(&checkout, &app_id, compositor).await;
+    };
+
+    if window.workspace == Some(workspace.id) {
+        let scratch = snapshot
+            .workspace_named(SCRATCH_WORKSPACE)
+            .with_context(|| {
+                format!("There is no workspace with the name \"{SCRATCH_WORKSPACE}\"")
+            })?;
+        return compositor
+            .run(Command::MoveWindow {
+                window: window.id,
+                workspace: scratch.id,
+            })
+            .await;
+    }
+
+    compositor
+        .run(Command::MoveWindow {
+            window: window.id,
+            workspace: workspace.id,
+        })
+        .await?;
+    compositor.run(Command::FocusWindow(window.id)).await?;
+    // The window can come from an output with a different size.
+    compositor
+        .run(Command::ResizeWindow {
+            window: window.id,
+            width: LAZYGIT_WIDTH,
+            height: LAZYGIT_HEIGHT,
+        })
+        .await?;
+    // The compositor can center the window only after the window has its new size.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    compositor.run(Command::CenterWindow(window.id)).await
+}
+
+async fn spawn_lazygit(
+    checkout: &Checkout,
+    app_id: &str,
+    compositor: &impl Compositor,
+) -> Result<()> {
+    check_envrc(&checkout.path).await?;
+    let path = checkout.path.display();
+    let command = vec![
+        program("ghostty")?,
+        "--gtk-single-instance=false".into(),
+        format!("--class={app_id}"),
+        "--confirm-close-surface=false".into(),
+        format!("--title=lazygit: {} · {}", checkout.repo, checkout.branch),
+        format!("--working-directory={path}"),
+        "-e".into(),
+        program("direnv")?,
+        "exec".into(),
+        path.to_string(),
+        program("lazygit")?,
+    ];
+    compositor.run(Command::Spawn(command)).await
+}
+
+/// Each worktree has its own app ID, so each worktree has its own lazygit window.
+fn lazygit_app_id(checkout: &Checkout) -> String {
+    // FNV-1a. The result must stay the same after an update of Tatami or Rust, because the core
+    // must find the windows that it opened before.
+    let hash = checkout
+        .path
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("{LAZYGIT_APP_ID_PREFIX}repo{hash:016x}")
+}
+
+async fn just(context: &Context, compositor: &impl Compositor) -> Result<()> {
+    let place = context.place();
+    let Some(dir) = place.dir() else {
+        match place {
+            Place::Named { name, .. } => bail!("Workspace \"{name}\" has no directory"),
+            _ => bail!(UNBOUND),
+        }
+    };
+
+    let just = program("just")?;
+    let dump = output(
+        Process::new(&just)
+            .args(["--dump", "--dump-format", "json"])
+            .current_dir(dir),
+    )
+    .await?;
+    let dump: Dump = serde_json::from_str(&dump).context("cannot read the output of just")?;
+    let justfile = dump.source.canonicalize()?;
+    // just also searches the parent directories. In a linked worktree without a justfile, it
+    // finds the justfile of the main worktree, and the recipe would run there.
+    if !justfile.starts_with(dir) {
+        bail!(
+            "The justfile is outside this worktree: {}",
+            justfile.display()
+        );
+    }
+    let just_dir = justfile
+        .parent()
+        .context("the justfile has no parent directory")?;
+
+    // The JSON object is sorted by name. The summary has the order of the file.
+    let order = output(
+        Process::new(&just)
+            .arg("--justfile")
+            .arg(&justfile)
+            .args(["--summary", "--unsorted"]),
+    )
+    .await?;
+    let menu = dump.menu(&order);
+    if menu.is_empty() {
+        bail!("The justfile has no public recipes");
+    }
+    let Some(recipe) = select("Just: ", &menu).await? else {
+        return Ok(());
+    };
+
+    check_envrc(just_dir).await?;
+    let command = vec![
+        program("ghostty")?,
+        "--gtk-single-instance=false".into(),
+        format!("--title=just {recipe}: {}", just_dir.display()),
+        format!("--working-directory={}", just_dir.display()),
+        "-e".into(),
+        program("direnv")?,
+        "exec".into(),
+        just_dir.display().to_string(),
+        just,
+        "--justfile".into(),
+        justfile.display().to_string(),
+        "--working-directory".into(),
+        just_dir.display().to_string(),
+        recipe,
+    ];
+    compositor.run(Command::Spawn(command)).await
+}
+
+/// The part of `just --dump --dump-format json` that Tatami uses.
+#[derive(Deserialize)]
+struct Dump {
+    source: PathBuf,
+    recipes: std::collections::HashMap<String, Recipe>,
+}
+
+#[derive(Deserialize)]
+struct Recipe {
+    doc: Option<String>,
+    private: bool,
+}
+
+impl Dump {
+    /// One line for each public recipe: the name, a tab, and the description.
+    fn menu(&self, order: &str) -> String {
+        order
+            .split_whitespace()
+            .filter_map(|name| Some((name, self.recipes.get(name)?)))
+            .filter(|(_, recipe)| !recipe.private)
+            .map(|(name, recipe)| format!("{name}\t{}\n", recipe.doc.as_deref().unwrap_or("")))
+            .collect()
+    }
+}
+
+/// Shows a menu. Returns the first column of the selected line, or `None` if the user cancels.
+async fn select(prompt: &str, menu: &str) -> Result<Option<String>> {
+    let mut child = Process::new(program("fuzzel")?)
+        .args(["--dmenu", "--no-sort", "--prompt", prompt])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("cannot start fuzzel")?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    stdin.write_all(menu.as_bytes()).await?;
+    drop(stdin);
+
+    let output = child.wait_with_output().await?;
+    let line = String::from_utf8_lossy(&output.stdout);
+    let selected = line.trim_end().split('\t').next().unwrap_or("");
+    Ok((output.status.success() && !selected.is_empty()).then(|| selected.to_owned()))
+}
+
+/// Gives the focused workspace the name of the repository that contains `path`.
+///
+/// This does nothing if the workspace already has a name.
+async fn bind(path: &Path, context: &Context, compositor: &impl Compositor) -> Result<()> {
+    let snapshot = &context.snapshot;
+    let Some(workspace) = snapshot.focused_workspace() else {
+        return Ok(());
+    };
+    // All Ghostty windows have the same process, so the core cannot find the window of the shell.
+    // It uses the focused window, because the user normally types `cd` in that window.
+    let in_terminal = snapshot
+        .focused_window()
+        .is_some_and(|window| window.app_id.as_deref() == Some(TERMINAL_APP_ID));
+    if workspace.name.is_some() || !in_terminal {
+        return Ok(());
+    }
+
+    let code = context.home.join(CODE_DIR).canonicalize()?;
+    let Some(repo) = git::find(&path.canonicalize()?) else {
+        return Ok(());
+    };
+    if repo.root == code || !repo.root.starts_with(&code) {
+        return Ok(());
+    }
+
+    let name = workspace_name(&repo.root, &context.home);
+    // One worktree has only one workspace.
+    if snapshot.workspace_named(&name).is_some() {
+        return Ok(());
+    }
+    compositor
+        .run(Command::NameWorkspace {
+            workspace: workspace.id,
+            name,
+        })
+        .await
+}
+
+const UNBOUND: &str =
+    "This workspace has no project. To bind it, use cd to open a repository in ~/code.";
+
+/// `direnv exec` stops immediately if the user did not allow the `.envrc` file. The terminal would
+/// close before the user can read the reason.
+async fn check_envrc(dir: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Status {
+        state: State,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct State {
+        #[serde(rename = "foundRC")]
+        found_rc: Option<Rc>,
+    }
+    #[derive(Deserialize)]
+    struct Rc {
+        /// 0 means that the file is allowed.
+        allowed: u8,
+        path: PathBuf,
+    }
+
+    let status = output(
+        Process::new(program("direnv")?)
+            .args(["status", "--json"])
+            .current_dir(dir),
+    )
+    .await?;
+    let status: Status =
+        serde_json::from_str(&status).context("cannot read the output of direnv")?;
+    match status.state.found_rc {
+        Some(rc) if rc.allowed != 0 => bail!(
+            "direnv is not allowed to load {}. Run `direnv allow` first.",
+            rc.path.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Runs a program and returns its standard output. If it fails, the error has the first line of
+/// its standard error.
+async fn output(command: &mut Process) -> Result<String> {
+    let output = command.stdin(Stdio::null()).output().await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("{}", stderr.lines().next().unwrap_or("The command failed"));
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Finds the absolute path of a program. The compositor can have a different `PATH`.
+fn program(name: &str) -> Result<String> {
+    std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+        .map(|path| path.display().to_string())
+        .with_context(|| format!("The program {name} is not installed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compositor::{Window, Workspace};
+    use crate::git::tests::golem;
+    use std::sync::Mutex;
+    use tokio::sync::mpsc;
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<Command>>);
+
+    impl Compositor for Recorder {
+        fn watch(&self) -> Result<mpsc::UnboundedReceiver<Snapshot>> {
+            unreachable!()
+        }
+
+        async fn run(&self, command: Command) -> Result<()> {
+            self.0.lock().unwrap().push(command);
+            Ok(())
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        context: Context,
+    }
+
+    /// The home directory has `code/golem`. Workspace 1 has the focus and `name`. Workspace 2 is
+    /// `scratch`. A focused terminal is on workspace 1.
+    fn fixture(name: Option<&str>) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        golem(&home.join("code"));
+        let workspace = |id, name: Option<&str>| Workspace {
+            id,
+            index: id as u8,
+            name: name.map(Into::into),
+            output: Some("eDP-1".into()),
+            focused: id == 1,
+        };
+        let snapshot = Snapshot {
+            workspaces: vec![workspace(1, name), workspace(2, Some(SCRATCH_WORKSPACE))],
+            windows: vec![Window {
+                id: 10,
+                app_id: Some(TERMINAL_APP_ID.into()),
+                workspace: Some(1),
+                focused: true,
+            }],
+        };
+        Fixture {
+            _dir: dir,
+            context: Context { home, snapshot },
+        }
+    }
+
+    async fn commands(action: Action, context: &Context) -> Vec<Command> {
+        let recorder = Recorder::default();
+        run(action, context, &recorder).await.unwrap();
+        recorder.0.into_inner().unwrap()
+    }
+
+    fn cd(context: &Context, path: &str) -> Action {
+        Action::Cwd {
+            path: context.home.join(path),
+        }
+    }
+
+    #[tokio::test]
+    async fn cd_binds_a_workspace_without_a_name() {
+        let Fixture { context, _dir } = fixture(None);
+        for (path, name) in [
+            ("code/golem/src", "code/golem"),
+            (
+                "code/golem/.worktrees/fix-auth",
+                "code/golem/.worktrees/fix-auth",
+            ),
+        ] {
+            assert_eq!(
+                commands(cd(&context, path), &context).await,
+                [Command::NameWorkspace {
+                    workspace: 1,
+                    name: name.into()
+                }]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cd_does_not_bind() {
+        // The workspace already has a name.
+        let Fixture { context, _dir } = fixture(Some("home"));
+        assert_eq!(commands(cd(&context, "code/golem"), &context).await, []);
+
+        // The directory is not a repository in ~/code.
+        let Fixture { mut context, _dir } = fixture(None);
+        golem(&context.home.join("other"));
+        assert_eq!(commands(cd(&context, "code"), &context).await, []);
+        assert_eq!(commands(cd(&context, "other/golem"), &context).await, []);
+
+        // A different workspace already has this worktree.
+        context.snapshot.workspaces[1].name = Some("code/golem".into());
+        assert_eq!(commands(cd(&context, "code/golem"), &context).await, []);
+
+        // The focused window is not a terminal.
+        let Fixture { mut context, _dir } = fixture(None);
+        context.snapshot.windows[0].app_id = Some("helium".into());
+        assert_eq!(commands(cd(&context, "code/golem"), &context).await, []);
+    }
+
+    #[tokio::test]
+    async fn lazygit_hides_and_shows_its_window() {
+        let Fixture { mut context, _dir } = fixture(Some("code/golem"));
+        let Place::Checkout(checkout) = context.place() else {
+            panic!("the workspace must have a checkout");
+        };
+        context.snapshot.windows.push(Window {
+            id: 11,
+            app_id: Some(lazygit_app_id(&checkout)),
+            workspace: Some(1),
+            focused: false,
+        });
+        let hide = Command::MoveWindow {
+            window: 11,
+            workspace: 2,
+        };
+        assert_eq!(commands(Action::Lazygit, &context).await, [hide]);
+
+        context.snapshot.windows[1].workspace = Some(2);
+        let show = commands(Action::Lazygit, &context).await;
+        assert_eq!(
+            show[..2],
+            [
+                Command::MoveWindow {
+                    window: 11,
+                    workspace: 1
+                },
+                Command::FocusWindow(11)
+            ]
+        );
+        assert_eq!(show.last(), Some(&Command::CenterWindow(11)));
+    }
+
+    #[tokio::test]
+    async fn actions_give_the_reason_when_there_is_no_project() {
+        let Fixture { context, _dir } = fixture(None);
+        for action in [Action::Lazygit, Action::Just] {
+            let error = run(action, &context, &Recorder::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), UNBOUND);
+        }
+        let Fixture { context, _dir } = fixture(Some("home"));
+        for action in [Action::Lazygit, Action::Just] {
+            let error = run(action, &context, &Recorder::default())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("\"home\""), "{error}");
+        }
+    }
+
+    #[test]
+    fn menu_has_the_order_of_the_file_and_no_private_recipes() {
+        let dump: Dump = serde_json::from_str(
+            r#"{"source": "/x/justfile", "recipes": {
+                "build": {"doc": "Build all", "private": false},
+                "_help": {"doc": null, "private": true},
+                "test": {"doc": null, "private": false}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            dump.menu("test _help build mod::other\n"),
+            "test\t\nbuild\tBuild all\n"
+        );
+    }
+}

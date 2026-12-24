@@ -1,0 +1,148 @@
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, anyhow, bail};
+use niri_ipc::socket::{SOCKET_PATH_ENV, Socket};
+use niri_ipc::state::{EventStreamState, EventStreamStatePart};
+use niri_ipc::{Action, Reply, Request, Response, SizeChange, WorkspaceReferenceArg};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+
+use super::{Command, Compositor, Snapshot, Window, Workspace};
+
+pub struct Niri {
+    socket: PathBuf,
+}
+
+impl Niri {
+    pub fn from_env() -> Result<Self> {
+        let socket = std::env::var_os(SOCKET_PATH_ENV)
+            .with_context(|| format!("{SOCKET_PATH_ENV} is not set. Is niri running?"))?;
+        Ok(Self {
+            socket: socket.into(),
+        })
+    }
+}
+
+impl Compositor for Niri {
+    fn watch(&self) -> Result<mpsc::UnboundedReceiver<Snapshot>> {
+        let mut socket = Socket::connect_to(&self.socket)
+            .with_context(|| format!("cannot connect to niri at {}", self.socket.display()))?;
+        match socket.send(Request::EventStream)? {
+            Ok(Response::Handled) => {}
+            Ok(other) => bail!("niri sent an unexpected response: {other:?}"),
+            Err(message) => bail!("niri refused the event stream: {message}"),
+        }
+
+        let (sender, receiver) = mpsc::unbounded_channel();
+        std::thread::Builder::new()
+            .name("niri-events".into())
+            .spawn(move || {
+                let mut next_event = socket.read_events();
+                let mut state = EventStreamState::default();
+                let mut last = None;
+                // niri sends all workspaces first, and then all windows. Wait for both, so that
+                // the first snapshot is complete.
+                let mut complete = false;
+                loop {
+                    let event = match next_event() {
+                        Ok(event) => event,
+                        Err(error) => {
+                            tracing::info!("the niri event stream ended: {error}");
+                            return;
+                        }
+                    };
+                    complete |= matches!(event, niri_ipc::Event::WindowsChanged { .. });
+                    state.apply(event);
+                    let snapshot = snapshot(&state);
+                    // Many events change only data that is not in the snapshot, such as titles.
+                    if complete && last.as_ref() != Some(&snapshot) {
+                        last = Some(snapshot.clone());
+                        if sender.send(snapshot).is_err() {
+                            return;
+                        }
+                    }
+                }
+            })?;
+        Ok(receiver)
+    }
+
+    async fn run(&self, command: Command) -> Result<()> {
+        for action in actions(command) {
+            let mut stream = BufReader::new(UnixStream::connect(&self.socket).await?);
+            let mut line = serde_json::to_string(&Request::Action(action))?;
+            line.push('\n');
+            stream.write_all(line.as_bytes()).await?;
+            line.clear();
+            stream.read_line(&mut line).await?;
+            serde_json::from_str::<Reply>(&line)?
+                .map_err(|message| anyhow!("niri refused the action: {message}"))?;
+        }
+        Ok(())
+    }
+}
+
+fn snapshot(state: &EventStreamState) -> Snapshot {
+    let mut workspaces: Vec<_> = state
+        .workspaces
+        .workspaces
+        .values()
+        .map(|workspace| Workspace {
+            id: workspace.id,
+            index: workspace.idx,
+            name: workspace.name.clone(),
+            output: workspace.output.clone(),
+            focused: workspace.is_focused,
+        })
+        .collect();
+    workspaces.sort_by_key(|workspace| workspace.id);
+
+    let mut windows: Vec<_> = state
+        .windows
+        .windows
+        .values()
+        .map(|window| Window {
+            id: window.id,
+            app_id: window.app_id.clone(),
+            workspace: window.workspace_id,
+            focused: window.is_focused,
+        })
+        .collect();
+    windows.sort_by_key(|window| window.id);
+
+    Snapshot {
+        workspaces,
+        windows,
+    }
+}
+
+fn actions(command: Command) -> Vec<Action> {
+    match command {
+        Command::NameWorkspace { workspace, name } => vec![Action::SetWorkspaceName {
+            name,
+            workspace: Some(WorkspaceReferenceArg::Id(workspace)),
+        }],
+        Command::MoveWindow { window, workspace } => vec![Action::MoveWindowToWorkspace {
+            window_id: Some(window),
+            reference: WorkspaceReferenceArg::Id(workspace),
+            focus: false,
+        }],
+        Command::FocusWindow(id) => vec![Action::FocusWindow { id }],
+        Command::ResizeWindow {
+            window,
+            width,
+            height,
+        } => vec![
+            Action::SetWindowWidth {
+                id: Some(window),
+                change: SizeChange::SetProportion(width),
+            },
+            Action::SetWindowHeight {
+                id: Some(window),
+                change: SizeChange::SetProportion(height),
+            },
+        ],
+        Command::CenterWindow(id) => vec![Action::CenterWindow { id: Some(id) }],
+        Command::Spawn(command) => vec![Action::Spawn { command }],
+    }
+}

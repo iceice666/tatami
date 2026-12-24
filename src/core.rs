@@ -1,0 +1,249 @@
+//! The process that holds the state. The other processes connect to its socket.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, bail};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::action::{self, Action};
+use crate::compositor::niri::Niri;
+use crate::compositor::{Compositor, Snapshot, Workspace};
+use crate::ipc::{self, Event, Osd, OsdKind, Reply, Request};
+use crate::place::Place;
+
+type ActionRequest = (Action, oneshot::Sender<Reply>);
+
+#[tokio::main]
+pub async fn run() -> Result<()> {
+    let home = std::env::home_dir()
+        .context("the home directory is not known")?
+        .canonicalize()?;
+    let compositor = Niri::from_env()?;
+    let listener = listen(&ipc::socket_path()?)?;
+    serve(listener, home, compositor).await
+}
+
+fn listen(path: &Path) -> Result<UnixListener> {
+    if std::os::unix::net::UnixStream::connect(path).is_ok() {
+        bail!("another core is running at {}", path.display());
+    }
+    // The socket file of a stopped core stays on the disk.
+    let _ = std::fs::remove_file(path);
+    UnixListener::bind(path).with_context(|| format!("cannot create {}", path.display()))
+}
+
+async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Compositor) -> Result<()> {
+    let (events, _) = broadcast::channel(16);
+    let (actions, mut requests) = mpsc::channel(16);
+    let mut snapshots = compositor.watch()?;
+    let mut core = Core {
+        home,
+        compositor: Arc::new(compositor),
+        events: events.clone(),
+        snapshot: Snapshot::default(),
+        shown: None,
+    };
+
+    loop {
+        tokio::select! {
+            snapshot = snapshots.recv() => match snapshot {
+                Some(snapshot) => core.update(snapshot),
+                None => bail!("the compositor closed the connection"),
+            },
+            Some((action, reply)) = requests.recv() => core.start(action, reply),
+            client = listener.accept() => {
+                let (stream, _) = client?;
+                let (actions, events) = (actions.clone(), events.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = serve_client(stream, actions, events).await {
+                        tracing::debug!("a client disconnected: {error:#}");
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn serve_client(
+    stream: UnixStream,
+    actions: mpsc::Sender<ActionRequest>,
+    events: broadcast::Sender<Event>,
+) -> Result<()> {
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    stream.read_line(&mut line).await?;
+    match serde_json::from_str(&line)? {
+        Request::Action(action) => {
+            let (sender, reply) = oneshot::channel();
+            actions.send((action, sender)).await?;
+            write_line(&mut stream, &reply.await?).await
+        }
+        Request::Subscribe => {
+            let mut events = events.subscribe();
+            loop {
+                match events.recv().await {
+                    Ok(event) => write_line(&mut stream, &event).await?,
+                    // The client is slow. It continues with the next event.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
+}
+
+async fn write_line(
+    stream: &mut BufReader<UnixStream>,
+    value: &impl serde::Serialize,
+) -> Result<()> {
+    let mut line = serde_json::to_string(value)?;
+    line.push('\n');
+    Ok(stream.write_all(line.as_bytes()).await?)
+}
+
+struct Core<C> {
+    home: PathBuf,
+    compositor: Arc<C>,
+    events: broadcast::Sender<Event>,
+    snapshot: Snapshot,
+    /// The ID and the name of the workspace that had the focus in the last snapshot.
+    shown: Option<(u64, Option<String>)>,
+}
+
+impl<C: Compositor> Core<C> {
+    fn update(&mut self, snapshot: Snapshot) {
+        self.snapshot = snapshot;
+        let Some(workspace) = self.snapshot.focused_workspace() else {
+            return;
+        };
+        let current = Some((workspace.id, workspace.name.clone()));
+        if self.shown == current {
+            return;
+        }
+        // Do not show a message when the core starts.
+        if self.shown.is_some() {
+            let _ = self
+                .events
+                .send(Event::Osd(workspace_osd(workspace, &self.home)));
+        }
+        self.shown = current;
+    }
+
+    /// Runs the action in its own task, because an action can wait for the user.
+    fn start(&self, action: Action, reply: oneshot::Sender<Reply>) {
+        let context = action::Context {
+            home: self.home.clone(),
+            snapshot: self.snapshot.clone(),
+        };
+        let compositor = self.compositor.clone();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let result = action::run(action.clone(), &context, &*compositor).await;
+            let result = result.map_err(|error| {
+                let message = format!("{error:#}");
+                tracing::warn!("{action:?} failed: {message}");
+                // The user did not start `Cwd` directly, so its errors are only in the log.
+                if !matches!(action, Action::Cwd { .. }) {
+                    let _ = events.send(Event::Osd(Osd {
+                        kind: OsdKind::Error,
+                        title: message.clone(),
+                        detail: None,
+                        output: context
+                            .snapshot
+                            .focused_workspace()
+                            .and_then(|workspace| workspace.output.clone()),
+                    }));
+                }
+                message
+            });
+            let _ = reply.send(result);
+        });
+    }
+}
+
+fn workspace_osd(workspace: &Workspace, home: &Path) -> Osd {
+    let (title, detail) = match Place::from_workspace_name(workspace.name.as_deref(), home) {
+        Place::Checkout(checkout) => (checkout.repo, Some(checkout.branch)),
+        Place::Named { name, .. } => (name, None),
+        Place::Unbound => (format!("Workspace {}", workspace.index), None),
+    };
+    Osd {
+        kind: OsdKind::Workspace,
+        title,
+        detail,
+        output: workspace.output.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compositor::Command;
+    use crate::git::tests::golem;
+
+    struct Nothing;
+
+    impl Compositor for Nothing {
+        fn watch(&self) -> Result<mpsc::UnboundedReceiver<Snapshot>> {
+            unreachable!()
+        }
+
+        async fn run(&self, _: Command) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    fn snapshot(focused: u64, names: &[Option<&str>]) -> Snapshot {
+        let workspaces = (1..)
+            .zip(names)
+            .map(|(id, name)| Workspace {
+                id,
+                index: id as u8,
+                name: name.map(Into::into),
+                output: Some("eDP-1".into()),
+                focused: id == focused,
+            })
+            .collect();
+        Snapshot {
+            workspaces,
+            windows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn osd_shows_the_project_after_a_switch() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        golem(&home.join("code"));
+        let (events, mut received) = broadcast::channel(16);
+        let mut core = Core {
+            home,
+            compositor: Arc::new(Nothing),
+            events,
+            snapshot: Snapshot::default(),
+            shown: None,
+        };
+        let mut osd_after = |snapshot| {
+            core.update(snapshot);
+            let Event::Osd(osd) = received.try_recv().ok()?;
+            Some((osd.title, osd.detail))
+        };
+
+        let names = [None, Some("home"), Some("code/golem/.worktrees/fix-auth")];
+        let golem = |branch: &str| Some(("golem".into(), Some(branch.into())));
+        assert_eq!(osd_after(snapshot(1, &names)), None, "the core starts");
+        assert_eq!(osd_after(snapshot(3, &names)), golem("fix-auth"));
+        assert_eq!(osd_after(snapshot(3, &names)), None, "no change");
+        assert_eq!(osd_after(snapshot(2, &names)), Some(("home".into(), None)));
+        assert_eq!(
+            osd_after(snapshot(1, &names)),
+            Some(("Workspace 1".into(), None))
+        );
+        // The focused workspace gets a name.
+        let names = [Some("code/golem"), Some("home")];
+        assert_eq!(osd_after(snapshot(1, &names)), golem("main"));
+    }
+}

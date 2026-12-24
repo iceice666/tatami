@@ -1,0 +1,58 @@
+mod action;
+mod compositor;
+mod core;
+mod git;
+mod ipc;
+mod niri_config;
+mod place;
+mod shell;
+mod theme;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+/// A personal desktop environment
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the process that holds the state
+    Core,
+    /// Run the process that draws
+    Shell,
+    /// Start an action
+    Ctl {
+        #[command(subcommand)]
+        action: action::Action,
+    },
+    /// Print the niri configuration for the keys of Tatami
+    NiriConfig {
+        /// The command that starts Tatami
+        #[arg(long, default_value = "tatami")]
+        program: String,
+    },
+}
+
+fn main() -> Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("TATAMI_LOG")
+        .unwrap_or_else(|_| "tatami=info,warn".into());
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+
+    match Cli::parse().command {
+        Cmd::Core => core::run(),
+        Cmd::Shell => shell::run(),
+        Cmd::Ctl { action } => ipc::call(action),
+        Cmd::NiriConfig { program } => {
+            print!("{}", niri_config::generate(&program));
+            Ok(())
+        }
+    }
+}
