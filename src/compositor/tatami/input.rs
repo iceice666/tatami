@@ -1,26 +1,41 @@
 //! The keys, the pointer, and the gestures.
 //!
 //! A window of a different compositor does not get swipes with three fingers: the outer compositor
-//! uses them. In the window, two fingers together with Alt do the same.
+//! uses them. In the window, two fingers together with Alt do the same. Mod is Alt in the window, and
+//! Super on a console.
 
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-    KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
+    GestureEndEvent, GesturePinchUpdateEvent as _, GestureSwipeUpdateEvent, InputBackend,
+    InputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+    PointerMotionEvent,
 };
-use smithay::desktop::WindowSurfaceType;
+use smithay::desktop::{Window, WindowSurfaceType};
 use smithay::input::keyboard::{FilterResult, Keysym, KeysymHandle, ModifiersState};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, GestureHoldBeginEvent,
+    GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
+    GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent as AppSwipeUpdate,
+    MotionEvent,
+};
+use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 
-use super::State;
-use super::monitor::Placement;
+use super::monitor::{Monitor, Placement};
 use super::workspace::Side;
+use super::{Backend, State};
 
-/// niri makes the movement of two fingers smaller, with `scroll-factor 0.4`.
-const FINGER_SCALE: f64 = 2.5;
+/// Makes the movement of two fingers smaller for the apps.
+const SCROLL_FACTOR: f64 = 0.4;
+/// niri does the same in its settings, so the gestures in the window need this.
+const FINGER_SCALE: f64 = 1.0 / SCROLL_FACTOR;
 /// The movement of two fingers that makes a window two times as wide.
 const PINCH_DISTANCE: f64 = 400.0;
+/// The code of the left button in Linux.
+const BTN_LEFT: u32 = 0x110;
+/// The pointer must move this far before the window follows it.
+const DRAG_THRESHOLD: f64 = 8.0;
 /// One step of the wheel, in pixels.
 const WHEEL_STEP: f64 = 15.0;
 
@@ -34,12 +49,28 @@ enum Key {
     Narrower,
     Close,
     Start,
+    Quit,
+    Overview,
+    CloseOverview,
+    Console(i32),
 }
 
-/// The action of a key together with Mod. In the window, Mod is Alt.
-fn key(modifiers: &ModifiersState, symbol: Keysym) -> Option<Key> {
-    if !modifiers.alt || modifiers.logo {
+fn has_mod(modifiers: &ModifiersState, is_nested: bool) -> bool {
+    if is_nested {
+        modifiers.alt && !modifiers.logo
+    } else {
+        modifiers.logo && !modifiers.alt
+    }
+}
+
+/// The action of a key together with Mod.
+fn key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Key> {
+    if !has_mod(modifiers, is_nested) {
         return None;
+    }
+    if modifiers.shift {
+        let is_quit = symbol == Keysym::e && !modifiers.ctrl;
+        return is_quit.then_some(Key::Quit);
     }
     let action = match (symbol, modifiers.ctrl) {
         (Keysym::h, false) => Key::Focus(Side::Left),
@@ -52,18 +83,61 @@ fn key(modifiers: &ModifiersState, symbol: Keysym) -> Option<Key> {
         (Keysym::k | Keysym::i, true) => Key::MoveToWorkspace { down: false },
         (Keysym::equal, false) => Key::Wider,
         (Keysym::minus, false) => Key::Narrower,
+        (Keysym::o, false) => Key::Overview,
         (Keysym::q, false) => Key::Close,
         (Keysym::t, false) => Key::Start,
         _ => return None,
     };
-    (!modifiers.shift).then_some(action)
+    Some(action)
+}
+
+/// The keys without Mod in the overview.
+fn overview_key(modifiers: &ModifiersState, symbol: Keysym) -> Option<Key> {
+    // The user can still hold Mod after the start of a drag.
+    if symbol == Keysym::Escape {
+        return Some(Key::CloseOverview);
+    }
+    if modifiers.logo || modifiers.alt || modifiers.ctrl || modifiers.shift {
+        return None;
+    }
+    Some(match symbol {
+        Keysym::Return => Key::CloseOverview,
+        Keysym::Left => Key::Focus(Side::Left),
+        Keysym::Right => Key::Focus(Side::Right),
+        Keysym::Up => Key::FocusWorkspace { down: false },
+        Keysym::Down => Key::FocusWorkspace { down: true },
+        _ => return None,
+    })
+}
+
+/// Ctrl+Alt+F1 to F12 go to a different console. The keyboard layout has symbols for this.
+fn console(symbol: Keysym) -> Option<Key> {
+    let first = Keysym::XF86_Switch_VT_1.raw();
+    let number = symbol
+        .raw()
+        .checked_sub(first)
+        .filter(|number| *number < 12)?;
+    Some(Key::Console(number as i32 + 1))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Gesture {
     Swipe,
-    /// The movement of the fingers since the start.
+    Overview,
+    /// The movement of the fingers since the start, in the window.
     Pinch(f64),
+    /// The app gets this gesture.
+    App,
+}
+
+/// A press of the left button that the compositor uses, and not the app.
+#[derive(Debug, Clone)]
+pub struct Press {
+    /// The window under the pointer.
+    window: Option<Window>,
+    position: Point<f64, Logical>,
+    /// The output where the drag started.
+    home: Option<Output>,
 }
 
 impl State {
@@ -72,13 +146,59 @@ impl State {
         match event {
             InputEvent::Keyboard { event } => self.keyboard::<B>(person, &event),
             InputEvent::PointerMotionAbsolute { event } => {
-                let output = &self.screens[self.people[person].screen].output;
-                let size = super::logical_size(output).to_i32_round();
-                let position = event.position_transformed(size);
+                let area = self.screens[self.people[person].screen].area();
+                let position = event.position_transformed(area.size.to_i32_round());
+                self.pointer_motion(person, area.loc + position, event.time_msec());
+            }
+            InputEvent::PointerMotion { event } => {
+                let pointer = self.people[person].seat.get_pointer();
+                let pointer = pointer.expect("each seat has a pointer");
+                let position = pointer.current_location() + event.delta();
                 self.pointer_motion(person, position, event.time_msec());
             }
             InputEvent::PointerButton { event } => self.pointer_button::<B>(person, &event),
             InputEvent::PointerAxis { event } => self.pointer_axis::<B>(person, &event),
+            InputEvent::GestureSwipeBegin { event } => {
+                self.swipe_begin(person, event.fingers(), event.time_msec());
+            }
+            InputEvent::GestureSwipeEnd { event } => {
+                self.swipe_end(person, event.cancelled(), event.time_msec());
+            }
+            InputEvent::GesturePinchBegin { event } => {
+                self.pinch_begin(person, event.fingers(), event.time_msec());
+            }
+            InputEvent::GesturePinchUpdate { event } => {
+                let update = GesturePinchUpdateEvent {
+                    time: event.time_msec(),
+                    delta: event.delta(),
+                    scale: event.scale(),
+                    rotation: event.rotation(),
+                };
+                self.pinch_update(person, &update);
+            }
+            InputEvent::GesturePinchEnd { event } => {
+                self.pinch_end(person, event.cancelled(), event.time_msec());
+            }
+            InputEvent::GestureHoldBegin { event } => {
+                let hold = GestureHoldBeginEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: event.time_msec(),
+                    fingers: event.fingers(),
+                };
+                let pointer = self.people[person].seat.get_pointer();
+                let pointer = pointer.expect("each seat has a pointer");
+                pointer.gesture_hold_begin(self, &hold);
+            }
+            InputEvent::GestureHoldEnd { event } => {
+                let hold = GestureHoldEndEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: event.time_msec(),
+                    cancelled: event.cancelled(),
+                };
+                let pointer = self.people[person].seat.get_pointer();
+                let pointer = pointer.expect("each seat has a pointer");
+                pointer.gesture_hold_end(self, &hold);
+            }
             _ => {}
         }
     }
@@ -89,6 +209,7 @@ impl State {
         let (code, key_state) = (event.key_code(), event.state());
         let serial = SERIAL_COUNTER.next_serial();
         let filter = |state: &mut Self, modifiers: &ModifiersState, handle: KeysymHandle<'_>| {
+            let is_overview = state.is_overview();
             let used = &mut state.people[person].used_keys;
             if key_state == KeyState::Released {
                 let count = used.len();
@@ -99,8 +220,14 @@ impl State {
                     FilterResult::Forward
                 };
             }
+            let is_nested = state.backend.is_nested();
             let symbol = handle.raw_latin_sym_or_raw_current_sym();
-            match symbol.and_then(|symbol| key(modifiers, symbol)) {
+            let in_overview = symbol.filter(|_| is_overview);
+            let in_overview = in_overview.and_then(|symbol| overview_key(modifiers, symbol));
+            let action = symbol.and_then(|symbol| key(modifiers, is_nested, symbol));
+            let action = in_overview.or(action);
+            let console = console(handle.modified_sym()).filter(|_| !is_nested);
+            match action.or(console) {
                 Some(action) => {
                     used.push(code);
                     FilterResult::Intercept(Some(action))
@@ -109,7 +236,7 @@ impl State {
             }
         };
         let action = keyboard.input(self, code, key_state, serial, event.time_msec(), filter);
-        if !keyboard.modifier_state().alt {
+        if self.backend.is_nested() && !keyboard.modifier_state().alt {
             self.end_gesture(person);
         }
         if let Some(action) = action.flatten() {
@@ -119,7 +246,7 @@ impl State {
 
     fn run_key(&mut self, person: usize, action: Key) {
         let now = self.now();
-        self.people[person].gesture = None;
+        self.end_gesture(person);
         let monitor = &mut self.screens[self.people[person].screen].monitor;
         match action {
             Key::Focus(side) => monitor.focus_side(side, now),
@@ -134,18 +261,37 @@ impl State {
                 }
             }
             Key::Start => self.start_command(),
+            Key::Quit => self.signal.stop(),
+            Key::Overview => {
+                self.stop_drag(false);
+                self.show_overview(!self.is_overview());
+            }
+            // The first press stops only the drag.
+            Key::CloseOverview => {
+                if !self.stop_drag(false) {
+                    self.show_overview(false);
+                }
+            }
+            Key::Console(number) => {
+                if let Backend::Tty(tty) = &mut self.backend {
+                    tty.change_console(number);
+                }
+            }
         }
         self.update_windows();
     }
 
-    /// The window at this position of a screen.
-    fn window_at(
-        &self,
-        screen: usize,
-        position: Point<f64, Logical>,
-    ) -> Option<Placement<smithay::desktop::Window>> {
-        let monitor = &self.screens[screen].monitor;
-        let mut placements = monitor.placements(self.now()).into_iter();
+    /// The screen at this position.
+    fn screen_at(&self, position: Point<f64, Logical>) -> Option<usize> {
+        let mut screens = self.screens.iter();
+        screens.position(|screen| screen.area().contains(position))
+    }
+
+    /// The window at this position.
+    fn window_at(&self, position: Point<f64, Logical>) -> Option<Placement<Window>> {
+        let screen = &self.screens[self.screen_at(position)?];
+        let position = position - screen.position;
+        let mut placements = screen.monitor.placements(self.now()).into_iter();
         placements.find(|place| place.rect.contains(position.x, position.y))
     }
 
@@ -153,19 +299,25 @@ impl State {
     /// window.
     fn surface_at(
         &self,
-        screen: usize,
         position: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        let placements = self.screens[screen].monitor.placements(self.now());
+        let screen = &self.screens[self.screen_at(position)?];
+        if screen.monitor.is_overview() {
+            return None;
+        }
+        let position = position - screen.position;
+        let placements = screen.monitor.placements(self.now());
         let find = |kind: WindowSurfaceType, inside: bool| {
             placements.iter().find_map(|place| {
                 if inside && !place.rect.contains(position.x, position.y) {
                     return None;
                 }
-                let corner = Point::from((place.rect.x, place.rect.y))
-                    - place.window.geometry().loc.to_f64();
+                let corner = Point::from((place.rect.x, place.rect.y));
+                // The overview can still be on its way back to the full size.
+                let position = corner + (position - corner).downscale(place.zoom);
+                let corner = corner - place.window.geometry().loc.to_f64();
                 let (surface, offset) = place.window.surface_under(position - corner, kind)?;
-                Some((surface, corner + offset.to_f64()))
+                Some((surface, screen.position + corner + offset.to_f64()))
             })
         };
         let popup = WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE;
@@ -173,15 +325,141 @@ impl State {
         find(popup, false).or_else(|| find(window, true))
     }
 
-    fn pointer_motion(&mut self, person: usize, position: Point<f64, Logical>, time: u32) {
-        let screen = self.people[person].screen;
+    /// Finds the surface under the pointer again after a change of the layout.
+    pub fn update_pointer(&mut self, person: usize) {
         let pointer = self.people[person].seat.get_pointer();
         let pointer = pointer.expect("each seat has a pointer");
+        if !pointer.is_grabbed() {
+            let time = self.now().as_millis() as u32;
+            self.pointer_motion(person, pointer.current_location(), time);
+        }
+    }
+
+    /// Moves the dragged window, or starts to drag it.
+    fn drag(&mut self, person: usize, position: Point<f64, Logical>) {
+        let Some(Press {
+            window: Some(window),
+            position: start,
+            home,
+        }) = self.people[person].press.clone()
+        else {
+            return;
+        };
+        let now = self.now();
+        let screen = self.people[person].screen;
+        let corner = self.screens[screen].position;
+        if home.is_none() {
+            let distance = position - start;
+            if distance.x.hypot(distance.y) < DRAG_THRESHOLD {
+                return;
+            }
+            let start = start - corner;
+            let monitor = &mut self.screens[screen].monitor;
+            if !monitor.drag_begin(&window, (start.x, start.y), now) {
+                self.people[person].press = None;
+                return;
+            }
+            if let Some(press) = &mut self.people[person].press {
+                press.home = Some(self.screens[screen].output.clone());
+            }
+            self.cursor
+                .set(CursorImageStatus::Named(CursorIcon::Grabbing));
+            if !self.is_overview() {
+                self.show_overview(true);
+            }
+            self.update_windows();
+        }
+        let position = position - corner;
+        self.screens[screen].monitor.drag_to(position.x, position.y);
+        self.backend.request_redraw(None);
+    }
+
+    /// Drops the dragged window, or puts it back. Returns whether there was one.
+    pub fn stop_drag(&mut self, drop: bool) -> bool {
+        let now = self.now();
+        let mut screens = self.screens.iter();
+        let Some(screen) = screens.position(|screen| screen.monitor.is_dragging()) else {
+            return false;
+        };
+        let mut home = None;
+        for person in &mut self.people {
+            if let Some(press) = &mut person.press {
+                home = home.or(press.home.take());
+                // The release of the button must do nothing.
+                press.window = None;
+            }
+        }
+        if drop {
+            self.screens[screen].monitor.drop_here(now);
+        } else {
+            let mut screens = self.screens.iter();
+            let home = screens.position(|screen| Some(&screen.output) == home.as_ref());
+            let home = home.unwrap_or(screen);
+            if let Some(drag) = self.screens[screen].monitor.give_drag(now) {
+                self.screens[home].monitor.take_drag(drag);
+            }
+            self.screens[home].monitor.cancel_drag(now);
+        }
+        let mut closes = false;
+        for screen in &mut self.screens {
+            closes |= screen.monitor.drag_end(now);
+        }
+        self.cursor.set(CursorImageStatus::default_named());
+        if closes {
+            self.show_overview(false);
+        }
+        self.update_windows();
+        true
+    }
+
+    /// The user released the left button after `press`.
+    fn release(&mut self, person: usize, press: &Press) {
+        if self.stop_drag(true) {
+            return;
+        }
+        let now = self.now();
+        let screen = self.people[person].screen;
+        let position = press.position - self.screens[screen].position;
+        let monitor = &mut self.screens[screen].monitor;
+        if monitor.is_overview() {
+            if press.home.is_none() && monitor.select(position.x, position.y, now) {
+                self.show_overview(false);
+            }
+        } else if let Some(window) = &press.window {
+            monitor.focus_window(window, now);
+            self.update_windows();
+        }
+    }
+
+    fn pointer_motion(&mut self, person: usize, position: Point<f64, Logical>, time: u32) {
+        let area = self.screens[self.people[person].screen].area();
+        let is_free = self.screen_at(position).is_some();
+        let position = if is_free {
+            position
+        } else {
+            let end = area.loc + area.size.to_point();
+            let x = position.x.clamp(area.loc.x, end.x - 1.0);
+            (x, position.y.clamp(area.loc.y, end.y - 1.0)).into()
+        };
+        let pointer = self.people[person].seat.get_pointer();
+        let pointer = pointer.expect("each seat has a pointer");
+        let can_change_focus = self.people[person].gesture.is_none() && !pointer.is_grabbed();
+        let screen = self.screen_at(position);
+        let screen = screen.unwrap_or(self.people[person].screen);
+        if can_change_focus && screen != self.people[person].screen {
+            let now = self.now();
+            let old = std::mem::replace(&mut self.people[person].screen, screen);
+            if let Some(drag) = self.screens[old].monitor.give_drag(now) {
+                self.screens[screen].monitor.take_drag(drag);
+            }
+            self.update_windows();
+        }
+        self.drag(person, position);
         // The focus follows the mouse to a different window, if all of this window is visible.
-        let last = self.window_at(screen, pointer.current_location());
-        if self.people[person].gesture.is_none()
-            && !pointer.is_grabbed()
-            && let Some(place) = self.window_at(screen, position)
+        let last = self.window_at(pointer.current_location());
+        if can_change_focus
+            && !self.is_overview()
+            && let Some(place) = self.window_at(position)
             && last.is_none_or(|last| last.window != place.window)
         {
             let monitor = &mut self.screens[screen].monitor;
@@ -190,7 +468,7 @@ impl State {
                 self.update_windows();
             }
         }
-        let under = self.surface_at(screen, position);
+        let under = self.surface_at(position);
         let motion = MotionEvent {
             location: position,
             serial: SERIAL_COUNTER.next_serial(),
@@ -198,15 +476,46 @@ impl State {
         };
         pointer.motion(self, under, &motion);
         pointer.frame(self);
+        // The window shows the pointer of the outer compositor.
+        if !self.backend.is_nested() {
+            self.backend.request_redraw(None);
+        }
     }
 
     fn pointer_button<B: InputBackend>(&mut self, person: usize, event: &B::PointerButtonEvent) {
         let screen = self.people[person].screen;
-        let pointer = self.people[person].seat.get_pointer();
-        let pointer = pointer.expect("each seat has a pointer");
+        let seat = &self.people[person].seat;
+        let pointer = seat.get_pointer().expect("each seat has a pointer");
+        let keyboard = seat.get_keyboard().expect("each seat has a keyboard");
+        let is_left = event.button_code() == BTN_LEFT;
+        if is_left
+            && event.state() == ButtonState::Released
+            && let Some(press) = self.people[person].press.take()
+        {
+            self.release(person, &press);
+            return;
+        }
+        self.update_pointer(person);
+        if !pointer.is_grabbed() && event.state() == ButtonState::Pressed {
+            let has_mod = has_mod(&keyboard.modifier_state(), self.backend.is_nested());
+            let position = pointer.current_location();
+            let window = self.window_at(position).map(|place| place.window);
+            if is_left && (self.is_overview() || (has_mod && window.is_some())) {
+                self.people[person].press = Some(Press {
+                    window,
+                    position,
+                    home: None,
+                });
+                return;
+            }
+        }
+        // The overview has no use for the other buttons.
+        if !pointer.is_grabbed() && self.is_overview() {
+            return;
+        }
         if event.state() == ButtonState::Pressed
             && !pointer.is_grabbed()
-            && let Some(place) = self.window_at(screen, pointer.current_location())
+            && let Some(place) = self.window_at(pointer.current_location())
         {
             let now = self.now();
             self.screens[screen]
@@ -229,11 +538,17 @@ impl State {
         let pointer = seat.get_pointer().expect("each seat has a pointer");
         let keyboard = seat.get_keyboard().expect("each seat has a keyboard");
         let modifiers = keyboard.modifier_state();
-        if event.source() != AxisSource::Wheel
-            && (modifiers.alt || self.people[person].gesture.is_some())
-        {
+        let is_nested = self.backend.is_nested();
+        if self.is_overview() && event.source() == AxisSource::Wheel {
+            let steps = |axis| event.amount_v120(axis).unwrap_or_default() / 120.0;
+            self.overview_wheel(person, steps(Axis::Horizontal), steps(Axis::Vertical));
+            return;
+        }
+        let is_gesture = is_nested && (modifiers.alt || self.people[person].gesture.is_some());
+        if event.source() != AxisSource::Wheel && (is_gesture || self.is_overview()) {
+            let scale = if is_nested { FINGER_SCALE } else { 1.0 };
             // The numbers are the movement of the view, and the fingers go the other way.
-            let amount = |axis| -event.amount(axis).unwrap_or_default() * FINGER_SCALE;
+            let amount = |axis| -event.amount(axis).unwrap_or_default() * scale;
             let movement = (amount(Axis::Horizontal), amount(Axis::Vertical));
             self.two_fingers(person, modifiers, movement);
             return;
@@ -244,6 +559,12 @@ impl State {
             let steps = event.amount_v120(axis);
             let amount = event.amount(axis);
             let amount = amount.unwrap_or_else(|| steps.unwrap_or_default() / 120.0 * WHEEL_STEP);
+            // The outer compositor already did this for the window.
+            let amount = if event.source() == AxisSource::Finger && !is_nested {
+                amount * SCROLL_FACTOR
+            } else {
+                amount
+            };
             if amount != 0.0 {
                 frame = frame.value(axis, amount);
                 if let Some(steps) = steps {
@@ -257,8 +578,24 @@ impl State {
         pointer.frame(self);
     }
 
-    /// Two fingers do the gestures of three fingers in the window. Shift moves the focused window,
-    /// and Ctrl changes its width.
+    /// Each step of the wheel goes to the next workspace or window.
+    fn overview_wheel(&mut self, person: usize, x: f64, y: f64) {
+        let wheel = &mut self.people[person].wheel;
+        *wheel = (wheel.0 + x, wheel.1 + y);
+        let (x, y) = *wheel;
+        let action = if y.abs() >= 1.0 {
+            Key::FocusWorkspace { down: y > 0.0 }
+        } else if x.abs() >= 1.0 {
+            Key::Focus(if x > 0.0 { Side::Right } else { Side::Left })
+        } else {
+            return;
+        };
+        *wheel = (0.0, 0.0);
+        self.run_key(person, action);
+    }
+
+    /// Two fingers do the gestures of three fingers in the window and in the overview. In the
+    /// window, Shift opens the overview, and Ctrl changes the width of the focused window.
     fn two_fingers(&mut self, person: usize, modifiers: ModifiersState, (x, y): (f64, f64)) {
         // The outer compositor sends a movement of 0 when the fingers leave the touchpad.
         if x == 0.0 && y == 0.0 {
@@ -266,13 +603,18 @@ impl State {
             return;
         }
         let now = self.now();
+        let has_mod = modifiers.alt && self.backend.is_nested();
+        if self.people[person].gesture.is_none() && has_mod && modifiers.shift {
+            self.overview_begin(person);
+        }
+        let height = self.pointer_height(person);
         let monitor = &mut self.screens[self.people[person].screen].monitor;
         let gesture = self.people[person].gesture.get_or_insert_with(|| {
-            if modifiers.ctrl {
+            if has_mod && modifiers.ctrl {
                 monitor.pinch_begin(now);
                 Gesture::Pinch(0.0)
             } else {
-                monitor.swipe_begin(modifiers.shift, now);
+                monitor.swipe_begin(height, now);
                 Gesture::Swipe
             }
         });
@@ -282,15 +624,180 @@ impl State {
                 *distance += x;
                 monitor.pinch_update((*distance / PINCH_DISTANCE).exp2(), now);
             }
+            Gesture::Overview => self.overview_update(y),
+            Gesture::App => return,
         }
         self.update_windows();
     }
 
-    fn end_gesture(&mut self, person: usize) {
-        if self.people[person].gesture.take().is_some() {
+    /// The position of the pointer on its screen.
+    fn pointer_height(&self, person: usize) -> f64 {
+        let pointer = self.people[person].seat.get_pointer();
+        let pointer = pointer.expect("each seat has a pointer");
+        pointer.current_location().y - self.screens[self.people[person].screen].position.y
+    }
+
+    fn overview_begin(&mut self, person: usize) {
+        let now = self.now();
+        self.close_menus();
+        for screen in &mut self.screens {
+            screen.monitor.overview_begin(now);
+        }
+        self.people[person].gesture = Some(Gesture::Overview);
+        self.update_windows();
+        self.update_pointer(person);
+    }
+
+    fn overview_update(&mut self, y: f64) {
+        let now = self.now();
+        for screen in &mut self.screens {
+            screen.monitor.overview_update(y, now);
+        }
+    }
+
+    /// Three fingers move the screen, and four fingers open the overview. The apps get the other
+    /// gestures.
+    fn swipe_begin(&mut self, person: usize, fingers: u32, time: u32) {
+        self.end_gesture(person);
+        let mut monitors = self.screens.iter().map(|screen| &screen.monitor);
+        if monitors.any(Monitor::is_dragging) {
+            return;
+        }
+        let pointer = self.people[person].seat.get_pointer();
+        let pointer = pointer.expect("each seat has a pointer");
+        let gesture = match fingers {
+            3 => {
+                let now = self.now();
+                let height = self.pointer_height(person);
+                let monitor = &mut self.screens[self.people[person].screen].monitor;
+                monitor.swipe_begin(height, now);
+                Gesture::Swipe
+            }
+            4 => {
+                self.overview_begin(person);
+                return;
+            }
+            _ => {
+                let begin = GestureSwipeBeginEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    fingers,
+                };
+                pointer.gesture_swipe_begin(self, &begin);
+                Gesture::App
+            }
+        };
+        self.people[person].gesture = Some(gesture);
+    }
+
+    /// `movement` is the movement of the fingers without acceleration.
+    pub fn swipe_update<B: InputBackend>(
+        &mut self,
+        person: usize,
+        movement: (f64, f64),
+        event: &impl GestureSwipeUpdateEvent<B>,
+    ) {
+        match self.people[person].gesture {
+            Some(Gesture::Swipe) => {
+                let now = self.now();
+                let monitor = &mut self.screens[self.people[person].screen].monitor;
+                monitor.swipe_update(movement.0, movement.1, now);
+                self.update_windows();
+            }
+            Some(Gesture::App) => {
+                let pointer = self.people[person].seat.get_pointer();
+                let pointer = pointer.expect("each seat has a pointer");
+                let update = AppSwipeUpdate {
+                    time: event.time_msec(),
+                    delta: event.delta(),
+                };
+                pointer.gesture_swipe_update(self, &update);
+            }
+            Some(Gesture::Overview) => {
+                self.overview_update(movement.1);
+                self.backend.request_redraw(None);
+            }
+            Some(Gesture::Pinch(_)) | None => {}
+        }
+    }
+
+    fn swipe_end(&mut self, person: usize, cancelled: bool, time: u32) {
+        if self.people[person].gesture == Some(Gesture::App) {
+            let pointer = self.people[person].seat.get_pointer();
+            let pointer = pointer.expect("each seat has a pointer");
+            let end = GestureSwipeEndEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+                cancelled,
+            };
+            pointer.gesture_swipe_end(self, &end);
+        }
+        self.end_gesture(person);
+    }
+
+    /// Two fingers with Mod change the width of the focused window.
+    fn pinch_begin(&mut self, person: usize, fingers: u32, time: u32) {
+        self.end_gesture(person);
+        let seat = &self.people[person].seat;
+        let pointer = seat.get_pointer().expect("each seat has a pointer");
+        let keyboard = seat.get_keyboard().expect("each seat has a keyboard");
+        let has_mod = has_mod(&keyboard.modifier_state(), self.backend.is_nested());
+        let gesture = if fingers == 2 && has_mod {
             let now = self.now();
             let monitor = &mut self.screens[self.people[person].screen].monitor;
-            monitor.gesture_end(now);
+            monitor.pinch_begin(now);
+            Gesture::Pinch(0.0)
+        } else if fingers == 4 {
+            return;
+        } else {
+            let begin = GesturePinchBeginEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+                fingers,
+            };
+            pointer.gesture_pinch_begin(self, &begin);
+            Gesture::App
+        };
+        self.people[person].gesture = Some(gesture);
+    }
+
+    fn pinch_update(&mut self, person: usize, update: &GesturePinchUpdateEvent) {
+        match self.people[person].gesture {
+            Some(Gesture::Pinch(_)) => {
+                let now = self.now();
+                let monitor = &mut self.screens[self.people[person].screen].monitor;
+                monitor.pinch_update(update.scale, now);
+                self.update_windows();
+            }
+            Some(Gesture::App) => {
+                let pointer = self.people[person].seat.get_pointer();
+                let pointer = pointer.expect("each seat has a pointer");
+                pointer.gesture_pinch_update(self, update);
+            }
+            Some(Gesture::Swipe | Gesture::Overview) | None => {}
+        }
+    }
+
+    fn pinch_end(&mut self, person: usize, cancelled: bool, time: u32) {
+        if self.people[person].gesture == Some(Gesture::App) {
+            let pointer = self.people[person].seat.get_pointer();
+            let pointer = pointer.expect("each seat has a pointer");
+            let end = GesturePinchEndEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+                cancelled,
+            };
+            pointer.gesture_pinch_end(self, &end);
+        }
+        self.end_gesture(person);
+    }
+
+    pub fn end_gesture(&mut self, person: usize) {
+        if self.people[person].gesture.take().is_some() {
+            let now = self.now();
+            for screen in &mut self.screens {
+                screen.monitor.gesture_end(now);
+            }
             self.update_windows();
         }
     }
@@ -307,13 +814,36 @@ mod tests {
             ..Default::default()
         };
         let with_ctrl = ModifiersState { ctrl: true, ..alt };
-        assert_eq!(key(&ModifiersState::default(), Keysym::h), None);
-        assert_eq!(key(&alt, Keysym::h), Some(Key::Focus(Side::Left)));
-        assert_eq!(key(&with_ctrl, Keysym::l), Some(Key::Move(Side::Right)));
+        let logo = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        assert_eq!(key(&ModifiersState::default(), true, Keysym::h), None);
+        assert_eq!(key(&logo, true, Keysym::h), None);
+        assert_eq!(key(&logo, false, Keysym::h), Some(Key::Focus(Side::Left)));
+        assert_eq!(key(&alt, false, Keysym::h), None);
+        let with_shift = ModifiersState {
+            shift: true,
+            ..logo
+        };
+        assert_eq!(key(&with_shift, false, Keysym::e), Some(Key::Quit));
+        assert_eq!(key(&with_shift, false, Keysym::h), None);
+        assert_eq!(console(Keysym::XF86_Switch_VT_3), Some(Key::Console(3)));
+        assert_eq!(console(Keysym::h), None);
         assert_eq!(
-            key(&with_ctrl, Keysym::i),
+            overview_key(&logo, Keysym::Escape),
+            Some(Key::CloseOverview)
+        );
+        assert_eq!(overview_key(&logo, Keysym::Left), None);
+        assert_eq!(key(&alt, true, Keysym::h), Some(Key::Focus(Side::Left)));
+        assert_eq!(
+            key(&with_ctrl, true, Keysym::l),
+            Some(Key::Move(Side::Right))
+        );
+        assert_eq!(
+            key(&with_ctrl, true, Keysym::i),
             Some(Key::MoveToWorkspace { down: false })
         );
-        assert_eq!(key(&alt, Keysym::a), None);
+        assert_eq!(key(&alt, true, Keysym::a), None);
     }
 }

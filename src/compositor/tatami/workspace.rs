@@ -1,5 +1,6 @@
 //! The windows of one workspace: a row of tiles with the full height, and a view that scrolls.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::motion::Motion;
@@ -18,6 +19,8 @@ pub struct Tile<W> {
     pub width: f64,
     /// The distance from the place of the tile. It is not 0 while the tile moves to its place.
     pub offset: Motion,
+    /// The same for the height, after the user drops the tile.
+    pub lift: Motion,
 }
 
 impl<W> Tile<W> {
@@ -26,6 +29,7 @@ impl<W> Tile<W> {
             window,
             width: DEFAULT_WIDTH,
             offset: Motion::Rest(0.0),
+            lift: Motion::Rest(0.0),
         }
     }
 
@@ -50,21 +54,27 @@ struct Stop {
 
 #[derive(Debug)]
 pub struct Workspace<W> {
+    pub id: u64,
     pub place: Place,
     pub tiles: Vec<Tile<W>>,
     /// The index of the focused tile. It is 0 if there are no tiles.
     pub focus: usize,
     /// The position of the left edge of the output. The first tile is at 0.
     pub view: Motion,
+    /// The distance from the place of the workspace in the overview, as a number of workspaces.
+    pub shift: Motion,
 }
 
 impl<W: Clone + PartialEq> Workspace<W> {
     pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             place: Place::Unbound,
             tiles: Vec::new(),
             focus: 0,
             view: Motion::Rest(-GAP),
+            shift: Motion::Rest(0.0),
         }
     }
 
@@ -240,6 +250,15 @@ impl<W: Clone + PartialEq> Workspace<W> {
         });
     }
 
+    /// Adds a tile where the user dropped it. The view moves only if the tile is not visible.
+    pub fn insert_here(&mut self, index: usize, tile: Tile<W>, output_width: f64, now: Duration) {
+        self.rearrange(output_width, now, |row| {
+            row.tiles.insert(index, tile);
+            row.focus = index;
+            row.show_focus(None, output_width);
+        });
+    }
+
     pub fn remove(&mut self, window: &W, output_width: f64, now: Duration) -> Option<Tile<W>> {
         let index = self.position(window)?;
         Some(self.rearrange(output_width, now, |row| {
@@ -275,6 +294,13 @@ impl<W: Clone + PartialEq> Workspace<W> {
         });
     }
 
+    /// Finds the places again after the width of the output changed.
+    pub fn fit(&mut self, output_width: f64, now: Duration) {
+        if let Some(tile) = self.tiles.get(self.focus) {
+            self.resize_focused(tile.width, output_width, now);
+        }
+    }
+
     fn next_to_focus(&self, side: Side) -> Option<usize> {
         let index = match side {
             Side::Left => self.focus.checked_sub(1)?,
@@ -300,9 +326,9 @@ impl<W: Clone + PartialEq> Workspace<W> {
 
     /// Stops the movements that are at their end. Returns whether something still moves.
     pub fn settle(&mut self, now: Duration) -> bool {
-        let mut moves = self.view.settle(now);
+        let mut moves = self.view.settle(now) | self.shift.settle(now);
         for tile in &mut self.tiles {
-            moves |= tile.offset.settle(now);
+            moves |= tile.offset.settle(now) | tile.lift.settle(now);
         }
         moves
     }
@@ -411,6 +437,16 @@ mod tests {
         let end = LATER * 2;
         assert!(row.on_screen(2, WIDTH, end) > before);
         assert!(!row.settle(end));
+    }
+
+    #[test]
+    fn the_view_moves_as_little_as_possible_for_a_dropped_tile() {
+        let mut row = workspace(&[0.5, 0.5, 0.5]);
+        assert_eq!((row.focus, row.view.target()), (2, 485.0));
+        row.insert_here(0, Tile::new(7), WIDTH, LATER);
+        assert_eq!((row.focus, row.view.target()), (0, -GAP));
+        row.insert_here(1, Tile::new(8), WIDTH, LATER);
+        assert_eq!((row.focus, row.view.target()), (1, -GAP));
     }
 
     #[test]

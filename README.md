@@ -14,7 +14,7 @@ control of an external display.
 | `tatami core` | Holds the state. It reads the niri event stream and runs the actions. |
 | `tatami shell` | Draws. It can restart at any time. |
 | `tatami ctl <action>` | Sends one action to the core. The niri keys use this command. |
-| `tatami compositor` | Runs the compositor of Tatami in a window. It is not complete. |
+| `tatami compositor` | Runs the compositor of Tatami, on a console or in a window. It is not complete. |
 | `tatami niri-config` | Prints the keys and the window rule for niri. |
 
 The processes communicate on `$XDG_RUNTIME_DIR/tatami.sock`, with one JSON value in each line.
@@ -187,26 +187,46 @@ and "Do not disturb".
 
 ## Compositor
 
-Tatami will replace niri with its own compositor. At this time, the compositor runs only in a window
-of niri, so that you can try the gestures. This command starts it with one terminal:
+Tatami will replace niri with its own compositor. It is not complete, but you can try it next to
+niri. You do not need to log out of niri:
 
-```sh
-tatami compositor -- ghostty --gtk-single-instance=false
-```
+1. Press `Ctrl+Alt+F3` to go to a different console, and log in.
+2. Start the compositor with one terminal:
 
-niri uses the swipes with three fingers itself, and does not send them to a window. In the window,
-two fingers together with Alt do the same. Mod is Alt in the window.
+   ```sh
+   tatami compositor -- ghostty --gtk-single-instance=false 2> /tmp/tatami-compositor.log
+   ```
 
-| Operation | Touchpad, in the window | Keys |
+3. Press `Mod+Shift+E` to stop it. Then press `Ctrl+Alt+F1` to go back to niri. The number of the
+   console can be different.
+
+`Ctrl+Alt+F1` also works while the compositor runs, and both continue. Mod is the Super key.
+
+| Operation | Touchpad | Keys |
 |---|---|---|
-| Go to the window on the left or right | Alt and two fingers, left or right | `Mod+H`, `Mod+L` |
-| Go to the workspace below or above | Alt and two fingers, up or down | `Mod+J`, `Mod+K` |
-| Move the window in its workspace | Alt+Shift and two fingers, left or right | `Mod+Ctrl+H`, `Mod+Ctrl+L` |
-| Move the window to a different workspace | Alt+Shift and two fingers, up or down | `Mod+Ctrl+J`, `Mod+Ctrl+K` |
-| Change the width of the window | Alt+Ctrl and two fingers, left or right | `Mod+-`, `Mod+=` |
+| Go to the window on the left or right | Three fingers, left or right | `Mod+H`, `Mod+L` |
+| Go to the workspace below or above | Three fingers, up or down | `Mod+J`, `Mod+K` |
+| Open or close the overview | Four fingers, up or down | `Mod+O` |
+| Move the window in its workspace | Drag it in the overview, or drag it with Mod | `Mod+Ctrl+H`, `Mod+Ctrl+L` |
+| Move the window to a different workspace | The same | `Mod+Ctrl+J`, `Mod+Ctrl+K` |
+| Change the width of the window | Mod and a pinch with two fingers | `Mod+-`, `Mod+=` |
 
-`Mod+T` starts the command again, and `Mod+Q` closes the window. The bar, the Launchpad, floating
-windows, and X11 apps do not work in this compositor yet.
+To drag on the touchpad, tap, and then move the finger immediately. A mark shows where the window
+will go: between two windows, or between two workspaces, which makes a new workspace. Near an edge of
+the screen, the view scrolls. `Esc` cancels.
+
+The overview stays open after a drag. Tap a window or press `Esc` to close it. When you drag with Mod
+outside the overview, the view is small only during the drag, and then goes back to the same
+workspace. In the overview, two fingers also scroll.
+
+`Mod+T` starts the command again, and `Mod+Q` closes the window. When you remove a display, its
+windows go to a different display. The bar, the Launchpad, floating windows, and X11 apps do not work
+in this compositor yet.
+
+The same command also works in a window of niri. niri uses the swipes with three fingers itself, and
+does not send them to a window. In the window, Mod is Alt, and two fingers do the operations: together
+with Alt, they go to a window or workspace. With Alt+Shift, they open the overview. With Alt+Ctrl,
+they change the width of the window.
 
 ## Installation
 

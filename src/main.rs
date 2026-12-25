@@ -33,7 +33,7 @@ enum Cmd {
     Core,
     /// Run the process that draws
     Shell,
-    /// Run the compositor of Tatami in a window of the current compositor
+    /// Run the compositor of Tatami: on a console, or in a window of the current compositor
     Compositor {
         /// The program that starts in the compositor. Mod+T starts it again.
         #[arg(last = true)]

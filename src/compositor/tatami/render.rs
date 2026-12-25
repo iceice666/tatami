@@ -1,0 +1,246 @@
+//! The parts of the picture on a screen. The first part is in front of the others.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+use smithay::backend::egl::EGLDevice;
+use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
+use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+use smithay::backend::renderer::element::surface::{
+    WaylandSurfaceRenderElement, render_elements_from_surface_tree,
+};
+use smithay::backend::renderer::element::utils::{CropRenderElement, RescaleRenderElement};
+use smithay::backend::renderer::element::{Id, Kind};
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::utils::CommitCounter;
+use smithay::backend::renderer::{Color32F, ImportDma};
+use smithay::desktop::{PopupManager, Window};
+use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::utils::{Physical, Point, Rectangle};
+use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufState};
+
+use super::cursor::Cursor;
+use super::monitor::{Placement, Rect};
+use super::{Scene, State};
+use crate::theme::Theme;
+
+/// The width of the line around the focused window.
+const RING: f64 = 3.0;
+
+smithay::backend::renderer::element::render_elements! {
+    pub Part<=GlesRenderer>;
+    Surface = WaylandSurfaceRenderElement<GlesRenderer>,
+    Window = CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+    SmallSurface = RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+    SmallWindow = RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
+    Line = SolidColorRenderElement,
+    Image = MemoryRenderBufferRenderElement<GlesRenderer>,
+}
+
+/// The IDs of the four lines around a window. The renderer uses them to find changes.
+struct Ring([Id; 4]);
+
+impl Default for Ring {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| Id::new()))
+    }
+}
+
+/// The IDs of the shapes that are not windows.
+#[derive(Default)]
+pub struct Shapes {
+    rows: HashMap<u64, Id>,
+    mark: Option<Id>,
+}
+
+/// How much of the dragged window hides the things behind it.
+const DRAG_ALPHA: f32 = 0.75;
+const MARK_ALPHA: f32 = 0.5;
+
+/// Lets the apps draw with the GPU.
+pub fn share_gpu_buffers(
+    renderer: &GlesRenderer,
+    display: &DisplayHandle,
+) -> Result<(DmabufState, DmabufGlobal)> {
+    let mut state = DmabufState::new();
+    let formats = renderer.dmabuf_formats();
+    let device = EGLDevice::device_for_display(renderer.egl_context().display());
+    let node = device.and_then(|device| device.try_get_render_node());
+    let global = match node {
+        Ok(Some(node)) => {
+            let feedback = DmabufFeedbackBuilder::new(node.dev_id(), formats).build();
+            let feedback = feedback.context("cannot describe the GPU to the apps")?;
+            state.create_global_with_default_feedback::<State>(display, &feedback)
+        }
+        _ => state.create_global::<State>(display, formats),
+    };
+    Ok((state, global))
+}
+
+pub fn parts(
+    renderer: &mut GlesRenderer,
+    scene: &Scene,
+    cursor: &mut Cursor,
+    shapes: &mut Shapes,
+    theme: &Theme,
+) -> Vec<Part> {
+    let scale = scene.scale;
+    let mut parts = Vec::new();
+    if let Some(pointer) = scene.pointer {
+        cursor.add(&mut parts, renderer, pointer, scale);
+    }
+    for place in &scene.placements {
+        add_popups(&mut parts, renderer, place, scale);
+    }
+    let is_dragged = |place: &&Placement<Window>| place.dragged;
+    for place in scene.placements.iter().filter(is_dragged) {
+        add_window(&mut parts, renderer, place, scale);
+    }
+    if let Some(mark) = scene.mark {
+        let id = shapes.mark.get_or_insert_with(Id::new).clone();
+        add_rect(
+            &mut parts,
+            id,
+            mark,
+            scale,
+            color(theme.primary) * MARK_ALPHA,
+        );
+    }
+    for place in scene.placements.iter().filter(|place| !place.dragged) {
+        add_window(&mut parts, renderer, place, scale);
+        if place.focused {
+            let color = color(theme.primary);
+            add_ring(&mut parts, place, scale, color);
+        }
+    }
+    shapes
+        .rows
+        .retain(|id, _| scene.rows.iter().any(|(row, _)| row == id));
+    for (row, rect) in &scene.rows {
+        let id = shapes.rows.entry(*row).or_insert_with(Id::new).clone();
+        add_rect(&mut parts, id, *rect, scale, color(theme.surface));
+    }
+    parts
+}
+
+/// The color behind everything. In the overview, it is darker than the workspaces.
+pub fn background(scene: &Scene, theme: &Theme) -> Color32F {
+    let color = color(theme.surface);
+    if scene.rows.is_empty() {
+        return color;
+    }
+    let [red, green, blue, _] = color.components();
+    Color32F::new(red * 0.5, green * 0.5, blue * 0.5, 1.0)
+}
+
+fn add_rect(parts: &mut Vec<Part>, id: Id, rect: Rect, scale: f64, color: Color32F) {
+    let commit = CommitCounter::default();
+    let rect = physical(rect, scale);
+    parts.push(SolidColorRenderElement::new(id, rect, commit, color, Kind::Unspecified).into());
+}
+
+pub fn color(color: iced::Color) -> Color32F {
+    Color32F::new(color.r, color.g, color.b, 1.0)
+}
+
+/// The edges are on full pixels, so there is no space between things that touch.
+fn physical(rect: Rect, scale: f64) -> Rectangle<i32, Physical> {
+    let point = |x: f64, y: f64| -> Point<i32, Physical> {
+        ((x * scale).round() as i32, (y * scale).round() as i32).into()
+    };
+    let start = point(rect.x, rect.y);
+    let end = point(rect.x + rect.width, rect.y + rect.height);
+    Rectangle::from_extremities(start, end)
+}
+
+/// The position of the buffer of a window. Some apps draw a shadow outside the window.
+fn buffer_place(place: &Placement<Window>, scale: f64) -> Point<i32, Physical> {
+    let shadow = place.window.geometry().loc.to_f64().to_physical(scale);
+    physical(place.rect, scale).loc - shadow.to_i32_round()
+}
+
+fn add_popups(
+    parts: &mut Vec<Part>,
+    renderer: &mut GlesRenderer,
+    place: &Placement<Window>,
+    scale: f64,
+) {
+    let Some(toplevel) = place.window.toplevel() else {
+        return;
+    };
+    let window = physical(place.rect, scale).loc;
+    for (popup, offset) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+        let offset = (offset - popup.geometry().loc).to_f64().to_physical(scale);
+        let corner = window + offset.to_i32_round();
+        let surface = popup.wl_surface();
+        let kind = Kind::Unspecified;
+        let popup: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+            render_elements_from_surface_tree(renderer, surface, corner, scale, 1.0, kind);
+        parts.extend(popup.into_iter().map(|part| {
+            if place.zoom == 1.0 {
+                Part::from(part)
+            } else {
+                Part::from(RescaleRenderElement::from_element(part, window, place.zoom))
+            }
+        }));
+    }
+}
+
+/// A window can be larger than its tile until the app draws the new size.
+fn add_window(
+    parts: &mut Vec<Part>,
+    renderer: &mut GlesRenderer,
+    place: &Placement<Window>,
+    scale: f64,
+) {
+    let Some(toplevel) = place.window.toplevel() else {
+        return;
+    };
+    // The parts have the full size first, and then the same corner with the size of the overview.
+    let small = physical(place.rect, scale);
+    let size = small.size.to_f64().downscale(place.zoom).to_i32_ceil();
+    let tile = Rectangle::new(small.loc, size);
+    let alpha = if place.dragged { DRAG_ALPHA } else { 1.0 };
+    let corner = buffer_place(place, scale);
+    let surface = toplevel.wl_surface();
+    let kind = Kind::Unspecified;
+    let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+        render_elements_from_surface_tree(renderer, surface, corner, scale, alpha, kind);
+    let cropped = surfaces.into_iter().filter_map(|surface| {
+        let part = CropRenderElement::from_element(surface, scale, tile)?;
+        Some(if place.zoom == 1.0 {
+            Part::from(part)
+        } else {
+            Part::from(RescaleRenderElement::from_element(
+                part, tile.loc, place.zoom,
+            ))
+        })
+    });
+    parts.extend(cropped);
+}
+
+fn add_ring(parts: &mut Vec<Part>, place: &Placement<Window>, scale: f64, color: Color32F) {
+    let line = RING * place.zoom;
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = place.rect;
+    let lines = [
+        (x - line, y - line, width + 2.0 * line, line),
+        (x - line, y + height, width + 2.0 * line, line),
+        (x - line, y, line, height),
+        (x + width, y, line, height),
+    ];
+    let ring = place.window.user_data().get_or_insert(Ring::default);
+    for (id, (x, y, width, height)) in ring.0.iter().zip(lines) {
+        let line = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        add_rect(parts, id.clone(), line, scale, color);
+    }
+}

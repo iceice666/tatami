@@ -1,0 +1,573 @@
+//! Shows the screens of the computer, without a different compositor. It starts on a console.
+//!
+//! All screens must be on the first GPU.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
+use smithay::backend::drm::compositor::{FrameFlags, PrimaryPlaneElement};
+use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
+use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode};
+use smithay::backend::egl::context::ContextPriority;
+use smithay::backend::egl::{EGLContext, EGLDisplay};
+use smithay::backend::input::InputEvent;
+use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::session::libseat::{LibSeatSession, LibSeatSessionNotifier};
+use smithay::backend::session::{Event as SessionEvent, Session};
+use smithay::backend::udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu};
+use smithay::input::keyboard::LedState;
+use smithay::output::{Mode, Output, PhysicalProperties, Scale};
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
+use smithay::reexports::drm::control::{Mode as DisplayMode, ModeTypeFlags, connector, crtc};
+use smithay::reexports::input::event::gesture::GestureEventCoordinates;
+use smithay::reexports::input::{Device, DeviceCapability, DragLockState, Libinput};
+use smithay::reexports::rustix::fs::OFlags;
+use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::reexports::wayland_server::backend::GlobalId;
+use smithay::utils::{DeviceFd, Physical, Raw, Size};
+use smithay_drm_extras::display_info;
+use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
+
+use super::render::Part;
+use super::{Backend, State, render};
+
+/// The first format that the screen can use wins.
+const FORMATS: [Fourcc; 4] = [
+    Fourcc::Xrgb8888,
+    Fourcc::Xbgr8888,
+    Fourcc::Argb8888,
+    Fourcc::Abgr8888,
+];
+
+type Allocator = GbmAllocator<DrmDeviceFd>;
+type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
+
+/// The order is important at the end: the surfaces close first, then the device, and the session is
+/// the last one, because the device needs its permission.
+pub struct Tty {
+    /// The events of the device. They also keep the device open.
+    device_events: Option<RegistrationToken>,
+    surfaces: Vec<Surface>,
+    device: DrmOutputManager<Allocator, Exporter, (), DrmDeviceFd>,
+    scanner: DrmScanner,
+    renderer: GlesRenderer,
+    keyboards: Vec<Device>,
+    libinput: Libinput,
+    events: LoopHandle<'static, State>,
+    display: DisplayHandle,
+    session: LibSeatSession,
+}
+
+/// A connected display.
+struct Surface {
+    crtc: crtc::Handle,
+    output: Output,
+    global: GlobalId,
+    drm: DrmOutput<Allocator, Exporter, (), DrmDeviceFd>,
+    /// Something changed after the last frame.
+    needs_frame: bool,
+    wait: Wait,
+}
+
+/// What must happen before the next frame.
+enum Wait {
+    Nothing,
+    /// The display shows the last frame.
+    Display,
+    /// The last frame had no changes, so the display does not tell when it is ready.
+    Timer(RegistrationToken),
+}
+
+pub struct Sources {
+    session: LibSeatSessionNotifier,
+    udev: UdevBackend,
+    device: smithay::backend::drm::DrmDeviceNotifier,
+}
+
+impl Drop for Tty {
+    fn drop(&mut self) {
+        if let Some(token) = self.device_events.take() {
+            self.events.remove(token);
+        }
+    }
+}
+
+impl Tty {
+    pub fn open(
+        events: &LoopHandle<'static, State>,
+        display: &DisplayHandle,
+    ) -> Result<(Self, Sources)> {
+        let (mut session, session_events) =
+            LibSeatSession::new().context("cannot use the console; is a session active on it?")?;
+        let seat = session.seat();
+        let path = match primary_gpu(&seat)? {
+            Some(path) => path,
+            None => all_gpus(&seat)?
+                .into_iter()
+                .next()
+                .context("no GPU found")?,
+        };
+        tracing::info!("the GPU is {}", path.display());
+        let udev = UdevBackend::new(&seat)?;
+
+        let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK;
+        let file = session.open(&path, flags);
+        let file = file.map_err(|error| anyhow!("cannot open the GPU: {error}"))?;
+        let file = DrmDeviceFd::new(DeviceFd::from(file));
+        let (device, device_events) = DrmDevice::new(file.clone(), true)?;
+        let gbm = GbmDevice::new(file)?;
+        let renderer = open_renderer(&gbm).context("cannot draw with the GPU")?;
+        let formats = renderer.egl_context().dmabuf_render_formats().clone();
+        let node = DrmNode::from_path(&path)?;
+        let device = DrmOutputManager::new(
+            device,
+            GbmAllocator::new(
+                gbm.clone(),
+                GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+            ),
+            GbmFramebufferExporter::new(gbm.clone(), node.into()),
+            Some(gbm),
+            FORMATS,
+            formats,
+        );
+
+        let interface = LibinputSessionInterface::from(session.clone());
+        let mut libinput = Libinput::new_with_udev(interface);
+        if libinput.udev_assign_seat(&seat).is_err() {
+            bail!("cannot use the input devices");
+        }
+        let tty = Self {
+            device_events: None,
+            session,
+            events: events.clone(),
+            display: display.clone(),
+            libinput,
+            keyboards: Vec::new(),
+            renderer,
+            surfaces: Vec::new(),
+            device,
+            scanner: DrmScanner::new(),
+        };
+        let sources = Sources {
+            session: session_events,
+            udev,
+            device: device_events,
+        };
+        Ok((tty, sources))
+    }
+
+    pub fn renderer(&mut self) -> &mut GlesRenderer {
+        &mut self.renderer
+    }
+
+    pub fn change_console(&mut self, number: i32) {
+        if let Err(error) = self.session.change_vt(number) {
+            tracing::warn!("cannot go to console {number}: {error}");
+        }
+    }
+
+    pub fn show_leds(&mut self, leds: LedState) {
+        for keyboard in &mut self.keyboards {
+            keyboard.led_update(leds.into());
+        }
+    }
+
+    /// Draws a screen again as soon as it is ready. `None` means all screens.
+    pub fn request_redraw(&mut self, output: Option<&Output>) {
+        for surface in &mut self.surfaces {
+            surface.needs_frame |= output.is_none_or(|output| *output == surface.output);
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.device.device().is_active()
+    }
+
+    /// Turns on a display with its preferred mode.
+    fn connect(&mut self, connector: &connector::Info, crtc: crtc::Handle) -> Result<Output> {
+        let modes = connector.modes();
+        let is_preferred =
+            |mode: &&DisplayMode| mode.mode_type().contains(ModeTypeFlags::PREFERRED);
+        let mode = modes.iter().find(is_preferred).or(modes.first());
+        let mode = *mode.context("the display has no modes")?;
+
+        let name = format!(
+            "{}-{}",
+            connector.interface().as_str(),
+            connector.interface_id()
+        );
+        let info = display_info::for_connector(self.device.device(), connector.handle());
+        let info = info.as_ref();
+        let unknown = || "Unknown".to_owned();
+        let (width, height) = connector.size().unwrap_or_default();
+        let size = Size::<i32, Raw>::from((width as i32, height as i32));
+        let output = Output::new(
+            name,
+            PhysicalProperties {
+                size,
+                subpixel: connector.subpixel().into(),
+                make: info.and_then(|info| info.make()).unwrap_or_else(unknown),
+                model: info.and_then(|info| info.model()).unwrap_or_else(unknown),
+                serial_number: info.and_then(|info| info.serial()).unwrap_or_else(unknown),
+            },
+        );
+        let wayland_mode = Mode::from(mode);
+        let scale = Scale::Fractional(guess_scale(size, wayland_mode.size));
+        output.set_preferred(wayland_mode);
+        output.change_current_state(Some(wayland_mode), None, Some(scale), None);
+
+        let connectors = [connector.handle()];
+        let mut device = self.device.lock();
+        let drm = device.initialize_output::<_, Part>(
+            crtc,
+            mode,
+            &connectors,
+            &output,
+            None,
+            &mut self.renderer,
+            &DrmOutputRenderElements::default(),
+        );
+        let drm = drm.map_err(|error| anyhow!("cannot turn on the display: {error}"))?;
+        drop(device);
+        self.surfaces.push(Surface {
+            crtc,
+            global: output.create_global::<State>(&self.display),
+            output: output.clone(),
+            drm,
+            needs_frame: true,
+            wait: Wait::Nothing,
+        });
+        Ok(output)
+    }
+
+    fn disconnect(&mut self, crtc: crtc::Handle) -> Option<Output> {
+        let is_removed = |surface: &Surface| surface.crtc == crtc;
+        let index = self.surfaces.iter().position(is_removed)?;
+        let surface = self.surfaces.remove(index);
+        if let Wait::Timer(token) = surface.wait {
+            self.events.remove(token);
+        }
+        self.display.remove_global::<State>(surface.global);
+        surface.output.leave_all();
+        Some(surface.output)
+    }
+
+    /// Waits for the time of one frame.
+    fn wait_for_timer(&mut self, index: usize) {
+        let surface = &mut self.surfaces[index];
+        let crtc = surface.crtc;
+        let refresh = surface.output.current_mode().map(|mode| mode.refresh);
+        let refresh = f64::from(refresh.filter(|refresh| *refresh > 0).unwrap_or(60_000));
+        let timer = Timer::from_duration(Duration::from_secs_f64(1000.0 / refresh));
+        let token = self.events.insert_source(timer, move |_, (), state| {
+            if let Backend::Tty(tty) = &mut state.backend
+                && let Some(surface) = tty.surface(crtc)
+            {
+                surface.wait = Wait::Nothing;
+            }
+            TimeoutAction::Drop
+        });
+        match token {
+            Ok(token) => surface.wait = Wait::Timer(token),
+            Err(error) => tracing::warn!("cannot start a timer: {error}"),
+        }
+    }
+
+    fn surface(&mut self, crtc: crtc::Handle) -> Option<&mut Surface> {
+        self.surfaces
+            .iter_mut()
+            .find(|surface| surface.crtc == crtc)
+    }
+}
+
+fn open_renderer(gbm: &GbmDevice<DrmDeviceFd>) -> Result<GlesRenderer> {
+    // SAFETY: the display stays as long as the renderer, and only this thread uses them.
+    unsafe {
+        let display = EGLDisplay::new(gbm.clone())?;
+        let context = EGLContext::new_with_priority(&display, ContextPriority::High)?;
+        Ok(GlesRenderer::new(context)?)
+    }
+}
+
+/// The scale that makes things on a display about as large as on other computers.
+///
+/// This is the calculation of niri 26.04 (`utils/scale.rs`), which comes from Mutter. Copyright:
+/// Ivan Molodetskikh and the niri contributors, GPL-3.0-or-later.
+fn guess_scale(millimeters: Size<i32, Raw>, pixels: Size<i32, Physical>) -> f64 {
+    const MIN_LOGICAL_AREA: f64 = 800.0 * 480.0;
+    if millimeters.w == 0 || millimeters.h == 0 {
+        return 1.0;
+    }
+    let diagonal = |width: i32, height: i32| f64::from(width).hypot(f64::from(height));
+    let inches = diagonal(millimeters.w, millimeters.h) / 25.4;
+    let target = if inches < 20.0 { 135.0 } else { 110.0 };
+    let perfect = diagonal(pixels.w, pixels.h) / inches / target;
+    let area = f64::from(pixels.w) * f64::from(pixels.h);
+    let scales = (4..=16).map(|step| f64::from(step) / 4.0);
+    scales
+        .filter(|scale| area / scale / scale >= MIN_LOGICAL_AREA)
+        .min_by(|a, b| (a - perfect).abs().total_cmp(&(b - perfect).abs()))
+        .unwrap_or(1.0)
+}
+
+/// Uses the settings that the user has in niri.
+fn configure(device: &mut Device) {
+    // Only a touchpad can tap.
+    if device.config_tap_finger_count() == 0 {
+        return;
+    }
+    let results = [
+        device.config_tap_set_enabled(true),
+        device.config_tap_set_drag_enabled(true),
+        device.config_tap_set_drag_lock_enabled(DragLockState::EnabledTimeout),
+        device.config_scroll_set_natural_scroll_enabled(true),
+    ];
+    for error in results.into_iter().filter_map(Result::err) {
+        tracing::warn!("cannot change a setting of the touchpad: {error:?}");
+    }
+}
+
+pub fn listen(events: &LoopHandle<'static, State>, tty: &mut Tty, sources: Sources) -> Result<()> {
+    let input = LibinputInputBackend::new(tty.libinput.clone());
+    let input = events.insert_source(input, |event, (), state| state.tty_input(event));
+    input.map_err(|error| error.error)?;
+
+    let session = events.insert_source(sources.session, |event, (), state| match event {
+        SessionEvent::PauseSession => state.pause(),
+        SessionEvent::ActivateSession => state.resume(),
+    });
+    session.map_err(|error| error.error)?;
+
+    let gpu = tty.device.device().device_id();
+    let udev = events.insert_source(sources.udev, move |event, _, state| match event {
+        UdevEvent::Changed { device_id } if device_id == gpu => state.scan_displays(),
+        UdevEvent::Added { path, .. } => warn_about_gpu(&path),
+        UdevEvent::Changed { .. } | UdevEvent::Removed { .. } => {}
+    });
+    udev.map_err(|error| error.error)?;
+
+    let device = events.insert_source(sources.device, |event, _, state| match event {
+        DrmEvent::VBlank(crtc) => {
+            if let Backend::Tty(tty) = &mut state.backend
+                && let Some(surface) = tty.surface(crtc)
+            {
+                if let Err(error) = surface.drm.frame_submitted() {
+                    tracing::warn!("the display did not show a frame: {error}");
+                }
+                surface.wait = Wait::Nothing;
+            }
+        }
+        DrmEvent::Error(error) => tracing::warn!("error of the GPU: {error}"),
+    });
+    tty.device_events = Some(device.map_err(|error| error.error)?);
+    Ok(())
+}
+
+fn warn_about_gpu(path: &Path) {
+    tracing::warn!("Tatami uses only one GPU, and not {}", path.display());
+}
+
+impl State {
+    /// Finds the displays that the user connected or removed.
+    pub fn scan_displays(&mut self) {
+        let Backend::Tty(tty) = &mut self.backend else {
+            return;
+        };
+        let result = match tty.scanner.scan_connectors(tty.device.device()) {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!("cannot look for displays: {error}");
+                return;
+            }
+        };
+        for event in result {
+            let Backend::Tty(tty) = &mut self.backend else {
+                return;
+            };
+            match event {
+                DrmScanEvent::Connected {
+                    connector,
+                    crtc: Some(crtc),
+                } => match tty.connect(&connector, crtc) {
+                    Ok(output) => {
+                        tracing::info!("connected {}", output.name());
+                        self.add_screen(output);
+                    }
+                    Err(error) => tracing::warn!("cannot use a display: {error:#}"),
+                },
+                DrmScanEvent::Disconnected {
+                    crtc: Some(crtc), ..
+                } => {
+                    if let Some(output) = tty.disconnect(crtc) {
+                        tracing::info!("disconnected {}", output.name());
+                        self.remove_screen(&output);
+                    }
+                }
+                DrmScanEvent::Connected { .. }
+                | DrmScanEvent::Disconnected { .. }
+                | DrmScanEvent::Changed { .. } => {}
+            }
+        }
+    }
+
+    /// The user went to a different console, or the computer goes to sleep.
+    fn pause(&mut self) {
+        tracing::info!("the console is not active");
+        self.end_gesture(0);
+        if let Backend::Tty(tty) = &mut self.backend {
+            tty.libinput.suspend();
+            tty.device.pause();
+        }
+    }
+
+    fn resume(&mut self) {
+        tracing::info!("the console is active");
+        let Backend::Tty(tty) = &mut self.backend else {
+            return;
+        };
+        if tty.libinput.resume().is_err() {
+            tracing::warn!("cannot use the input devices");
+        }
+        if let Err(error) = tty.device.lock().activate(false) {
+            tracing::warn!("cannot use the GPU: {error}");
+        }
+        for surface in &mut tty.surfaces {
+            if let Wait::Timer(token) = std::mem::replace(&mut surface.wait, Wait::Nothing) {
+                tty.events.remove(token);
+            }
+            surface.needs_frame = true;
+        }
+        self.scan_displays();
+    }
+
+    /// Draws the displays that need a new frame and are ready for it.
+    pub fn draw_displays(&mut self) {
+        let mut index = 0;
+        while let Backend::Tty(tty) = &self.backend
+            && let Some(surface) = tty.surfaces.get(index)
+        {
+            if surface.needs_frame && matches!(surface.wait, Wait::Nothing) && tty.is_active() {
+                self.draw_display(index);
+            }
+            index += 1;
+        }
+    }
+
+    fn draw_display(&mut self, index: usize) {
+        let Backend::Tty(tty) = &self.backend else {
+            return;
+        };
+        let output = &tty.surfaces[index].output;
+        let screen = self
+            .screens
+            .iter()
+            .position(|other| other.output == *output);
+        let Some(screen) = screen else {
+            return;
+        };
+        let scene = self.scene(screen);
+        let Backend::Tty(tty) = &mut self.backend else {
+            return;
+        };
+        let parts = render::parts(
+            &mut tty.renderer,
+            &scene,
+            &mut self.cursor,
+            &mut self.shapes,
+            &self.theme,
+        );
+        let surface = &mut tty.surfaces[index];
+        surface.needs_frame = scene.moves;
+        let background = render::background(&scene, &self.theme);
+        match draw(&mut surface.drm, &mut tty.renderer, &parts, background) {
+            Ok(true) => surface.wait = Wait::Display,
+            Ok(false) => tty.wait_for_timer(index),
+            Err(error) => {
+                tracing::warn!("cannot draw on {}: {error:#}", surface.output.name());
+                surface.needs_frame = true;
+                // A different program can leave the GPU in a state that does not fit.
+                if let Err(error) = tty.device.device_mut().reset_state() {
+                    tracing::warn!("cannot reset the GPU: {error}");
+                }
+                tty.wait_for_timer(index);
+            }
+        }
+        self.send_frames(screen, &scene);
+    }
+
+    fn tty_input(&mut self, event: InputEvent<LibinputInputBackend>) {
+        match event {
+            InputEvent::DeviceAdded { mut device } => {
+                configure(&mut device);
+                if device.has_capability(DeviceCapability::Keyboard) {
+                    let keyboard = self.people[0].seat.get_keyboard();
+                    let leds = keyboard.map(|keyboard| keyboard.led_state());
+                    device.led_update(leds.unwrap_or_default().into());
+                    if let Backend::Tty(tty) = &mut self.backend {
+                        tty.keyboards.push(device);
+                    }
+                }
+            }
+            InputEvent::DeviceRemoved { device } => {
+                if let Backend::Tty(tty) = &mut self.backend {
+                    tty.keyboards.retain(|keyboard| *keyboard != device);
+                }
+            }
+            InputEvent::GestureSwipeUpdate { event } => {
+                // The speed of the pointer has no effect on the gestures.
+                let movement = (event.dx_unaccelerated(), event.dy_unaccelerated());
+                self.swipe_update(0, movement, &event);
+            }
+            event => self.input(0, event),
+        }
+    }
+}
+
+/// Returns whether there is something new to show.
+fn draw(
+    display: &mut DrmOutput<Allocator, Exporter, (), DrmDeviceFd>,
+    renderer: &mut GlesRenderer,
+    parts: &[Part],
+    background: smithay::backend::renderer::Color32F,
+) -> Result<bool> {
+    let flags = FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
+    let frame = display
+        .render_frame(renderer, parts, background, flags)
+        .map_err(|error| anyhow!("{error}"))?;
+    if frame.needs_sync()
+        && let PrimaryPlaneElement::Swapchain(element) = &frame.primary_element
+        && element.sync.wait().is_err()
+    {
+        tracing::warn!("the GPU did not finish a frame");
+    }
+    if frame.is_empty {
+        return Ok(false);
+    }
+    drop(frame);
+    display
+        .queue_frame(())
+        .map_err(|error| anyhow!("{error}"))?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scale_depends_on_the_size_of_the_display() {
+        let scale = |millimeters: (i32, i32), pixels: (i32, i32)| {
+            guess_scale(millimeters.into(), pixels.into())
+        };
+        assert_eq!(scale((280, 190), (2256, 1504)), 1.5);
+        assert_eq!(scale((600, 340), (1920, 1080)), 1.0);
+        assert_eq!(scale((600, 340), (3840, 2160)), 1.5);
+        assert_eq!(scale((0, 0), (3840, 2160)), 1.0);
+    }
+}

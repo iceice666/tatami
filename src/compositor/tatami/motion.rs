@@ -61,6 +61,14 @@ impl Motion {
         }
     }
 
+    /// Changes the scale of the numbers, and moves nothing.
+    pub fn shift(&mut self, by: f64) {
+        match self {
+            Self::Rest(value) | Self::Fingers(value) => *value += by,
+            Self::Spring(spring) => spring.to += by,
+        }
+    }
+
     /// Starts a spring that continues the current movement.
     pub fn go_to(&mut self, to: f64, now: Duration) {
         let velocity = match self {

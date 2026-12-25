@@ -1,11 +1,13 @@
 //! What the compositor does with the requests of the apps.
 
 use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::renderer::ImportDma;
 use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
 use smithay::desktop::{
     PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Window, find_popup_root_surface, get_popup_toplevel_coords,
 };
 use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
+use smithay::input::keyboard::LedState;
 use smithay::input::pointer::{CursorImageStatus, Focus};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
@@ -13,14 +15,14 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client as WaylandClient, Resource};
-use smithay::utils::{Rectangle, Serial, Transform};
+use smithay::utils::{Rectangle, Serial};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     CompositorClientState, CompositorHandler, CompositorState, get_parent, is_sync_subsurface,
-    send_surface_state, with_states,
+    with_states,
 };
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
-use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
+use smithay::wayland::fractional_scale::{FractionalScaleHandler};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::data_device::{
@@ -36,7 +38,7 @@ use smithay::wayland::shell::xdg::{
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::tablet_manager::TabletSeatHandler;
 
-use super::{Client, State, configure, find};
+use super::{Backend, Client, State, configure, find, send_scale};
 
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -49,7 +51,7 @@ impl CompositorHandler for State {
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
-        self.send_scale(surface);
+        self.send_first_scale(surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -71,11 +73,31 @@ impl CompositorHandler for State {
         {
             tracing::warn!("cannot open a menu: {error}");
         }
-        self.nested.request_redraw();
+        self.redraw_surface(surface);
     }
 }
 
 impl State {
+    /// Draws the screen with this surface again. A surface that is not in a window can be anywhere,
+    /// for example the image of the pointer.
+    fn redraw_surface(&mut self, surface: &WlSurface) {
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some(popup) = self.popups.find_popup(&root)
+            && let Ok(window) = find_popup_root_surface(&popup)
+        {
+            root = window;
+        }
+        let screen = self.screens.iter().find(|screen| {
+            let mut windows = screen.monitor.windows().map(|(window, _)| window);
+            find(&mut windows, &root).is_some()
+        });
+        self.backend
+            .request_redraw(screen.map(|screen| &screen.output));
+    }
+
     /// Adds a window to the layout when it has content, and removes it when it has none.
     fn show_or_hide(&mut self, surface: &WlSurface) {
         let has_content = with_renderer_surface_state(surface, |state| state.buffer().is_some());
@@ -117,17 +139,10 @@ impl State {
         Some(window.toplevel()?.wl_surface().clone())
     }
 
-    fn send_scale(&self, surface: &WlSurface) {
-        let Some(screen) = self.screens.first() else {
-            return;
-        };
-        let scale = screen.output.current_scale();
-        with_states(surface, |data| {
-            send_surface_state(surface, data, scale.integer_scale(), Transform::Normal);
-            with_fractional_scale(data, |fractional| {
-                fractional.set_preferred_scale(scale.fractional_scale());
-            });
-        });
+    /// A new window opens on the screen of the user, so its surfaces get the scale of this screen.
+    fn send_first_scale(&self, surface: &WlSurface) {
+        let output = &self.screens[self.people[0].screen].output;
+        with_states(surface, |data| send_scale(output, surface, data));
     }
 
     /// Moves a menu so that all of it is on the screen.
@@ -144,7 +159,7 @@ impl State {
             let Some(place) = placements.find(|place| place.window == window) else {
                 continue;
             };
-            let size = super::logical_size(&screen.output).to_i32_round();
+            let size = screen.size().to_i32_round();
             let mut area = Rectangle::from_size(size);
             area.loc -= (place.rect.x as i32, place.rect.y as i32).into();
             area.loc -= get_popup_toplevel_coords(&kind);
@@ -258,8 +273,14 @@ impl SeatHandler for State {
     }
 
     fn cursor_image(&mut self, _: &Seat<Self>, image: CursorImageStatus) {
-        self.nested.show_cursor(&image);
-        self.cursor = image;
+        self.cursor.set(image);
+        self.backend.request_redraw(None);
+    }
+
+    fn led_state_changed(&mut self, _: &Seat<Self>, leds: LedState) {
+        if let Backend::Tty(tty) = &mut self.backend {
+            tty.show_leds(leds);
+        }
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
@@ -273,11 +294,11 @@ impl TabletSeatHandler for State {}
 
 impl DmabufHandler for State {
     fn dmabuf_state(&mut self) -> &mut DmabufState {
-        self.nested.dmabuf_state()
+        &mut self.dmabuf.0
     }
 
     fn dmabuf_imported(&mut self, _: &DmabufGlobal, buffer: Dmabuf, notifier: ImportNotifier) {
-        if self.nested.can_import(&buffer) {
+        if self.backend.renderer().import_dmabuf(&buffer, None).is_ok() {
             if let Err(error) = notifier.successful::<Self>() {
                 tracing::warn!("cannot use a buffer: {error}");
             }
@@ -335,7 +356,7 @@ impl ShmHandler for State {
 
 impl FractionalScaleHandler for State {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        self.send_scale(&surface);
+        self.send_first_scale(&surface);
     }
 }
 
@@ -351,6 +372,7 @@ smithay::delegate_data_device!(State);
 smithay::delegate_dmabuf!(State);
 smithay::delegate_fractional_scale!(State);
 smithay::delegate_output!(State);
+smithay::delegate_pointer_gestures!(State);
 smithay::delegate_primary_selection!(State);
 smithay::delegate_seat!(State);
 smithay::delegate_shm!(State);

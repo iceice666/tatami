@@ -4,8 +4,13 @@
   git,
   makeWrapper,
   pkg-config,
+  libdisplay-info_0_3,
+  libgbm,
   libGL,
+  libinput,
   libxkbcommon,
+  seatd,
+  udev,
   vulkan-loader,
   wayland,
 }:
@@ -33,14 +38,23 @@ rustPlatform.buildRustPackage {
   };
   cargoLock = {
     lockFile = ../Cargo.lock;
-    outputHashes."smithay-0.7.0" = "sha256-TV/GTfSvgfVwIFUGoASU7xm38opIBLjLMf1HeNTW07U=";
+    outputHashes = {
+      "smithay-0.7.0" = "sha256-TV/GTfSvgfVwIFUGoASU7xm38opIBLjLMf1HeNTW07U=";
+      "smithay-drm-extras-0.1.0" = "sha256-TV/GTfSvgfVwIFUGoASU7xm38opIBLjLMf1HeNTW07U=";
+    };
   };
 
   nativeBuildInputs = [
     makeWrapper
     pkg-config
   ];
-  buildInputs = guiRuntimeLibs;
+  buildInputs = guiRuntimeLibs ++ [
+    libdisplay-info_0_3
+    libgbm
+    libinput
+    seatd
+    udev
+  ];
   nativeCheckInputs = [ git ];
 
   postFixup = ''
