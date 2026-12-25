@@ -14,6 +14,7 @@ control of an external display.
 | `tatami core` | Holds the state. It reads the niri event stream and runs the actions. |
 | `tatami shell` | Draws. It can restart at any time. |
 | `tatami ctl <action>` | Sends one action to the core. The niri keys use this command. |
+| `tatami compositor` | Runs the compositor of Tatami in a window. It is not complete. |
 | `tatami niri-config` | Prints the keys and the window rule for niri. |
 
 The processes communicate on `$XDG_RUNTIME_DIR/tatami.sock`, with one JSON value in each line.
@@ -183,6 +184,29 @@ In the modes "Mirror" and "Extend", the menu has more tools:
 
 When you disconnect the display, Tatami turns on the laptop screen. It also restores the sound output
 and "Do not disturb".
+
+## Compositor
+
+Tatami will replace niri with its own compositor. At this time, the compositor runs only in a window
+of niri, so that you can try the gestures. This command starts it with one terminal:
+
+```sh
+tatami compositor -- ghostty --gtk-single-instance=false
+```
+
+niri uses the swipes with three fingers itself, and does not send them to a window. In the window,
+two fingers together with Alt do the same. Mod is Alt in the window.
+
+| Operation | Touchpad, in the window | Keys |
+|---|---|---|
+| Go to the window on the left or right | Alt and two fingers, left or right | `Mod+H`, `Mod+L` |
+| Go to the workspace below or above | Alt and two fingers, up or down | `Mod+J`, `Mod+K` |
+| Move the window in its workspace | Alt+Shift and two fingers, left or right | `Mod+Ctrl+H`, `Mod+Ctrl+L` |
+| Move the window to a different workspace | Alt+Shift and two fingers, up or down | `Mod+Ctrl+J`, `Mod+Ctrl+K` |
+| Change the width of the window | Alt+Ctrl and two fingers, left or right | `Mod+-`, `Mod+=` |
+
+`Mod+T` starts the command again, and `Mod+Q` closes the window. The bar, the Launchpad, floating
+windows, and X11 apps do not work in this compositor yet.
 
 ## Installation
 

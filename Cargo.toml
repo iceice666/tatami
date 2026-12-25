@@ -23,6 +23,8 @@ nucleo-matcher = "0.3.1"
 pulseaudio = "0.3.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The same version as niri 26.04, because Tatami uses parts of niri.
+smithay = { git = "https://github.com/Smithay/smithay.git", rev = "ff5fa7df392cecfba049ffed55cdaa4e98a8e7ef", default-features = false, features = ["backend_drm", "backend_winit", "desktop", "renderer_gl", "wayland_frontend"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

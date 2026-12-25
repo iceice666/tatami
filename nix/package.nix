@@ -31,7 +31,10 @@ rustPlatform.buildRustPackage {
       ../src
     ];
   };
-  cargoLock.lockFile = ../Cargo.lock;
+  cargoLock = {
+    lockFile = ../Cargo.lock;
+    outputHashes."smithay-0.7.0" = "sha256-TV/GTfSvgfVwIFUGoASU7xm38opIBLjLMf1HeNTW07U=";
+  };
 
   nativeBuildInputs = [
     makeWrapper

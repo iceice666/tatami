@@ -1,6 +1,7 @@
 //! The interface between the core and the compositor.
 
 pub mod niri;
+pub mod tatami;
 
 use std::future::Future;
 use std::time::Duration;
