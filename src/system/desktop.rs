@@ -1,4 +1,4 @@
-//! The brightness, the dark style, "do not disturb", and the sleep of a closed laptop.
+//! The brightness, the dark style, and the sleep of a closed laptop.
 
 use std::fs;
 use std::path::PathBuf;
@@ -6,12 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use futures_util::StreamExt;
-use tokio::process::Command;
 use tokio::sync::Mutex;
-use zbus::message::Type;
+use zbus::Connection;
 use zbus::zvariant::OwnedFd;
-use zbus::{Connection, MatchRule, MessageStream};
 
 use super::dbus;
 use super::{CONFIRM, State};
@@ -19,8 +16,6 @@ use super::{CONFIRM, State};
 const LOGIN: &str = "org.freedesktop.login1";
 const DARKMAN: &str = "nl.whynothugo.darkman";
 const DARKMAN_TARGET: (&str, &str, &str) = (DARKMAN, "/nl/whynothugo/darkman", DARKMAN);
-/// AGS shows the notifications until stage 4 of Tatami. It reads this key at each notification.
-const DO_NOT_DISTURB: &str = "/io/astal/notifd/dont-disturb";
 /// Replaces `/sys/class/backlight`, for tests.
 const BACKLIGHT_ENV: &str = "TATAMI_BACKLIGHT";
 
@@ -103,40 +98,6 @@ pub async fn set_dark(state: &State, on: bool) -> Result<()> {
         bail!("darkman did not change the style");
     }
     Ok(())
-}
-
-pub async fn watch_do_not_disturb(state: State) -> Result<()> {
-    let connection = Connection::session().await?;
-    let rule = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .interface("ca.desrt.dconf.Writer")?
-        .build();
-    let mut signals = MessageStream::for_match_rule(rule, &connection, None).await?;
-    loop {
-        let on = dconf(&["read", DO_NOT_DISTURB]).await? == "true";
-        state.update(|system| system.do_not_disturb = Some(on));
-        if signals.next().await.is_none() {
-            bail!("the D-Bus connection closed");
-        }
-    }
-}
-
-pub async fn set_do_not_disturb(state: &State, on: bool) -> Result<()> {
-    dconf(&["write", DO_NOT_DISTURB, &on.to_string()]).await?;
-    state.update(|system| system.do_not_disturb = Some(on));
-    Ok(())
-}
-
-async fn dconf(arguments: &[&str]) -> Result<String> {
-    let output = Command::new("dconf")
-        .args(arguments)
-        .output()
-        .await
-        .context("cannot run dconf")?;
-    if !output.status.success() {
-        bail!("dconf: {}", String::from_utf8_lossy(&output.stderr).trim());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().into())
 }
 
 /// Prevents the sleep of a closed laptop while the file is open.

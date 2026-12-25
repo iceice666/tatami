@@ -1,22 +1,27 @@
 //! The process that draws. It holds no state that the user can lose, so it can restart at any time.
 
+mod bar;
+mod clock;
 mod envrc;
 mod geometry;
 mod icons;
 mod launchpad;
+mod menu;
 mod panel;
 mod panel_view;
+mod popups;
 mod search;
 mod view;
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use iced::futures::channel::mpsc::Sender;
 use iced::futures::{SinkExt, Stream};
-use iced::widget::{Space, column, container, row, text};
+use iced::widget::{Space, column, container, progress_bar, row, text};
 use iced::window::Id;
-use iced::{Border, Color, Element, Length, Subscription, Task, keyboard, mouse};
+use iced::{Border, Color, Element, Length, Point, Subscription, Task, keyboard, mouse};
 use iced_exwlshell::reexport::{
     Anchor, BlurOption, KeyboardInteractivity, Layer, LayerSize, Margin, NewLayerShellSettings,
     OutputOption,
@@ -28,14 +33,29 @@ use tokio::net::UnixStream;
 
 use self::envrc::Question;
 use self::launchpad::Launchpad;
-use self::panel::Panel;
+use self::menu::Menu;
+use self::panel::{Page, Panel};
+use self::popups::Popups;
 use self::view::BOLD;
+use crate::bar::Bars;
+use crate::config::Config;
 use crate::ipc::{self, Event, Osd, OsdKind, Request};
+use crate::projection::Projection;
+use crate::system::audio::Level;
+use crate::system::notifications::{NotificationControl, Urgency};
+use crate::system::tray::TrayControl;
 use crate::system::{Control, System};
 use crate::theme::Theme;
 
 const OSD_WIDTH: u32 = 720;
 const OSD_HEIGHT: u32 = 160;
+const POPUP_TIME: Duration = Duration::from_secs(7);
+/// The time until the shell knows the name of an output that the compositor added.
+const OUTPUT_DELAY: Duration = Duration::from_millis(300);
+
+/// The last position of the mouse. A tray menu opens at this position. This is not in `Shell`,
+/// because a message for each movement draws all windows again.
+static CURSOR: Mutex<Point> = Mutex::new(Point::ORIGIN);
 
 pub fn run() -> Result<()> {
     iced_exwlshell::daemon(Shell::new, "tatami", Shell::update, Shell::view)
@@ -53,6 +73,9 @@ pub fn run() -> Result<()> {
                 iced::window::close_events().map(Message::Closed),
                 iced::event::listen_with(launchpad_input),
                 iced::event::listen_with(panel_input),
+                iced::event::listen_with(menu_input),
+                iced::event::listen_with(cursor),
+                Subscription::run(clock::minutes).map(|()| Message::Minute),
                 tick,
             ])
         })
@@ -83,6 +106,19 @@ struct Shell {
     panel: Option<Panel>,
     /// The black surface on an external display, and the name of its output.
     black: Option<(Id, String)>,
+    bars: Bars,
+    /// The surface of each bar, and the name of its output.
+    bar_windows: Vec<(Id, String)>,
+    tray_pinned: Vec<String>,
+    tray_open: bool,
+    /// The parts of a wheel step that are not complete, horizontal and vertical.
+    scrolled: (f32, f32),
+    /// The output and the position of the tray icon that the user clicked.
+    menu_place: Option<(String, f32)>,
+    menu: Option<Menu>,
+    popups: Popups,
+    /// The window with the popups, and its height.
+    popup_window: Option<(Id, u32)>,
 }
 
 struct OpenOsd {
@@ -99,6 +135,14 @@ enum Message {
     Closed(Id),
     Launchpad(Id, launchpad::Message),
     Panel(Id, panel::Message),
+    Bar(Id, bar::Message),
+    /// Opens the bars of new outputs.
+    OpenBars,
+    Menu(Id, menu::Message),
+    Popup(popups::Message),
+    PopupExpired(u64),
+    /// A new minute started.
+    Minute,
     /// One second passed.
     Tick,
     /// Whether direnv can load the file in the question.
@@ -121,6 +165,8 @@ impl Shell {
         };
         let shell = Self {
             warm_up: Some(OpenOsd { window, content }),
+            theme: Theme::load(),
+            tray_pinned: tray_pinned(),
             ..Default::default()
         };
         let open = Task::done(Message::NewLayerShell {
@@ -134,12 +180,48 @@ impl Shell {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        // Many messages can change the visible popups, so check them each time.
+        Task::batch([task, self.update_popups()])
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Core(Event::Bars(bars)) => {
+                self.bars = bars;
+                self.update_bars()
+            }
+            Message::OpenBars => self.open_bars(),
+            Message::Core(Event::Theme) => {
+                self.theme = Theme::load();
+                self.tray_pinned = tray_pinned();
+                Task::none()
+            }
+            Message::Core(Event::Popup(id)) => {
+                let Some(item) = self.system.notifications.get(id) else {
+                    return Task::none();
+                };
+                let must_stay = item.urgency == Urgency::Critical;
+                let count = self.popups.add(id);
+                if must_stay {
+                    return Task::none();
+                }
+                Task::perform(tokio::time::sleep(POPUP_TIME), move |()| {
+                    Message::PopupExpired(count)
+                })
+            }
+            Message::PopupExpired(count) => {
+                self.popups.expire(count);
+                Task::none()
+            }
+            Message::Popup(message) => self.update_popup(message),
+            Message::Bar(window, message) => self.update_bar(window, message),
+            Message::Menu(window, message) => self.update_menu(window, message),
             Message::Core(Event::Osd(osd)) => self.show(osd),
             Message::Core(Event::Launchpad(data)) => match self.launchpad.take() {
                 Some(launchpad) => iced::window::close(launchpad.window),
                 None => {
-                    let close = self.close_panel();
+                    let close = Task::batch([self.close_panel(), self.close_menu()]);
                     Task::batch([close, self.open_launchpad(data)])
                 }
             },
@@ -147,19 +229,29 @@ impl Shell {
                 let new_display = system.projection.ask_on.clone();
                 let was_asked = self.system.projection.ask_on == new_display;
                 self.system = system;
+                self.popups.update(&self.system.notifications);
                 if let Some(panel) = &mut self.panel {
                     panel.load_covers(&self.system);
                 }
-                let has_menu = self.panel.as_ref().is_some_and(|panel| panel.is_menu);
+                let has_menu = self
+                    .panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.first == Page::Projection);
                 let menu = if new_display.is_some() && !was_asked && !has_menu {
-                    self.toggle_panel(new_display, true)
+                    self.toggle_panel(new_display, Page::Projection)
                 } else {
                     Task::none()
                 };
-                Task::batch([self.keep_focus(), self.update_black(), menu])
+                Task::batch([
+                    self.keep_focus(),
+                    self.update_black(),
+                    self.update_bars(),
+                    self.show_menu(),
+                    menu,
+                ])
             }
-            Message::Core(Event::ControlCenter(output)) => self.toggle_panel(output, false),
-            Message::Core(Event::Projection(output)) => self.toggle_panel(output, true),
+            Message::Core(Event::ControlCenter(output)) => self.toggle_panel(output, Page::Home),
+            Message::Core(Event::Projection(output)) => self.toggle_panel(output, Page::Projection),
             Message::Panel(window, message) => self.update_panel(window, message),
             Message::Tick => match &self.panel {
                 Some(panel) => self.update_panel(panel.window, panel::Message::Tick),
@@ -203,9 +295,15 @@ impl Shell {
                 self.launchpad.take_if(|launchpad| launchpad.window == id);
                 self.question.take_if(|question| question.window == id);
                 self.black.take_if(|(window, _)| *window == id);
+                self.popup_window.take_if(|(window, _)| *window == id);
+                self.bar_windows.retain(|(window, _)| *window != id);
+                let bars = self.update_bars();
+                if self.menu.take_if(|menu| menu.window == id).is_some() {
+                    return Task::batch([bars, control(Control::Tray(TrayControl::CloseMenu))]);
+                }
                 match self.panel.take_if(|panel| panel.window == id) {
-                    Some(panel) => stop(&panel),
-                    None => Task::none(),
+                    Some(panel) => Task::batch([bars, stop(&panel)]),
+                    None => bars,
                 }
             }
             _ => Task::none(),
@@ -267,13 +365,13 @@ impl Shell {
         Task::batch([request, focus, timer])
     }
 
-    /// Closes the panel if it is open. If not, opens the control center or the projection menu.
-    fn toggle_panel(&mut self, output: Option<String>, is_menu: bool) -> Task<Message> {
+    /// Closes the panel if it shows this first page. If not, opens a panel with the page.
+    fn toggle_panel(&mut self, output: Option<String>, first: Page) -> Task<Message> {
         let was_open = self
             .panel
             .as_ref()
-            .is_some_and(|panel| panel.is_menu == is_menu);
-        let close = self.close_panel();
+            .is_some_and(|panel| panel.first == first);
+        let close = Task::batch([self.close_panel(), self.close_menu()]);
         if was_open {
             return close;
         }
@@ -282,7 +380,7 @@ impl Shell {
             iced::window::close(launchpad.window)
         });
         let window = Id::unique();
-        let mut panel = Panel::new(window, is_menu);
+        let mut panel = Panel::new(window, first);
         panel.load_covers(&self.system);
         self.panel = Some(panel);
         let settings = NewLayerShellSettings {
@@ -342,6 +440,249 @@ impl Shell {
         Task::batch(tasks)
     }
 
+    /// The outputs that must have a bar.
+    fn bar_outputs(&self) -> Vec<String> {
+        bar_outputs(&self.bars, &self.system.projection)
+    }
+
+    /// Closes the bars that are not necessary, and plans to open the new ones.
+    fn update_bars(&mut self) -> Task<Message> {
+        let outputs = self.bar_outputs();
+        let mut tasks = Vec::new();
+        self.bar_windows.retain(|(window, output)| {
+            let is_necessary = outputs.contains(output);
+            if !is_necessary {
+                tasks.push(iced::window::close(*window));
+            }
+            is_necessary
+        });
+        if self.bar_windows.len() < outputs.len() {
+            // The surface goes to a wrong output if the shell does not know the name yet.
+            tasks.push(Task::perform(tokio::time::sleep(OUTPUT_DELAY), |()| {
+                Message::OpenBars
+            }));
+        }
+        Task::batch(tasks)
+    }
+
+    fn open_bars(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for output in self.bar_outputs() {
+            if self.bar_windows.iter().any(|(_, name)| *name == output) {
+                continue;
+            }
+            let window = Id::unique();
+            let settings = NewLayerShellSettings {
+                size: LayerSize::fill_width(bar::HEIGHT),
+                layer: Layer::Top,
+                anchor: Anchor::Top | Anchor::Left | Anchor::Right,
+                exclusive_zone: Some(bar::HEIGHT as i32),
+                keyboard_interactivity: KeyboardInteractivity::None,
+                output_option: OutputOption::OutputName(output.clone()),
+                namespace: Some("tatami-bar".into()),
+                ..Default::default()
+            };
+            self.bar_windows.push((window, output));
+            tasks.push(Task::done(Message::NewLayerShell {
+                settings,
+                id: window,
+            }));
+        }
+        Task::batch(tasks)
+    }
+
+    fn update_bar(&mut self, window: Id, message: bar::Message) -> Task<Message> {
+        let mut bars = self.bar_windows.iter();
+        let output = bars.find(|(id, _)| *id == window);
+        let Some(output) = output.map(|(_, output)| output.clone()) else {
+            return Task::none();
+        };
+        match message {
+            bar::Message::Open(page) => self.toggle_panel(Some(output), page),
+            bar::Message::ToggleTray => {
+                self.tray_open = !self.tray_open;
+                Task::none()
+            }
+            bar::Message::Focus(target) => {
+                let close = Task::batch([self.close_panel(), self.close_menu()]);
+                Task::batch([close, send(Request::Focus(target))])
+            }
+            bar::Message::Press => Task::batch([self.close_panel(), self.close_menu()]),
+            bar::Message::Tray(click, item) => {
+                let close = self.close_panel();
+                // A second click on the icon closes its menu.
+                let menu = self.system.tray.menu.as_ref();
+                let is_open = menu.is_some_and(|menu| menu.item == item);
+                self.menu_place = Some((output, CURSOR.lock().unwrap().x));
+                let action = match click {
+                    bar::Click::Middle => TrayControl::Secondary(item),
+                    _ if is_open => TrayControl::CloseMenu,
+                    bar::Click::Left => TrayControl::Activate(item),
+                    bar::Click::Right => TrayControl::OpenMenu(item),
+                };
+                Task::batch([close, control(Control::Tray(action))])
+            }
+            bar::Message::Scroll(item, delta) => {
+                // Some apps expect 120 for each step of the wheel.
+                let (x, y) = match delta {
+                    mouse::ScrollDelta::Lines { x, y } => (x * 120.0, y * 120.0),
+                    mouse::ScrollDelta::Pixels { x, y } => (x * 8.0, y * 8.0),
+                };
+                let mut tasks = Vec::new();
+                for (sum, new, horizontal) in [
+                    (&mut self.scrolled.0, x, true),
+                    (&mut self.scrolled.1, y, false),
+                ] {
+                    *sum += new;
+                    let steps = (*sum / 120.0).trunc();
+                    *sum -= steps * 120.0;
+                    if steps != 0.0 {
+                        tasks.push(control(Control::Tray(TrayControl::Scroll {
+                            item: item.clone(),
+                            delta: steps as i32 * 120,
+                            horizontal,
+                        })));
+                    }
+                }
+                Task::batch(tasks)
+            }
+        }
+    }
+
+    /// Opens or closes the window of the tray menu. The core decides whether a menu is open.
+    fn show_menu(&mut self) -> Task<Message> {
+        match (&self.system.tray.menu, &self.menu) {
+            (None, Some(menu)) => {
+                let close = iced::window::close(menu.window);
+                self.menu = None;
+                close
+            }
+            (Some(_), None) => {
+                let Some((output, x)) = self.menu_place.take() else {
+                    // The menu is from a shell that does not run now.
+                    return control(Control::Tray(TrayControl::CloseMenu));
+                };
+                let window = Id::unique();
+                self.menu = Some(Menu::new(window, x));
+                let settings = NewLayerShellSettings {
+                    // The surface has the full size, so that a click outside closes the menu.
+                    size: LayerSize::FILL,
+                    layer: Layer::Overlay,
+                    anchor: Anchor::all(),
+                    exclusive_zone: Some(0),
+                    keyboard_interactivity: KeyboardInteractivity::Exclusive,
+                    output_option: OutputOption::OutputName(output),
+                    namespace: Some("tatami-menu".into()),
+                    ..Default::default()
+                };
+                Task::done(Message::NewLayerShell {
+                    settings,
+                    id: window,
+                })
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn close_menu(&mut self) -> Task<Message> {
+        self.menu_place = None;
+        self.menu.take().map_or_else(Task::none, |menu| {
+            Task::batch([
+                iced::window::close(menu.window),
+                control(Control::Tray(TrayControl::CloseMenu)),
+            ])
+        })
+    }
+
+    fn update_menu(&mut self, window: Id, message: menu::Message) -> Task<Message> {
+        let menu = self.menu.as_mut().filter(|menu| menu.window == window);
+        let Some((menu, content)) = menu.zip(self.system.tray.menu.as_ref()) else {
+            return Task::none();
+        };
+        let outcome = menu.update(message, content);
+        let scroll = outcome.scroll.map_or_else(Task::none, |(level, y)| {
+            let offset = iced::widget::operation::RelativeOffset { x: 0.0, y };
+            iced::widget::operation::snap_to(menu::list_id(level), offset)
+        });
+        match outcome.control {
+            Some(TrayControl::CloseMenu) => self.close_menu(),
+            Some(action) => Task::batch([scroll, control(Control::Tray(action))]),
+            None => scroll,
+        }
+    }
+
+    fn update_popup(&mut self, message: popups::Message) -> Task<Message> {
+        let action = match message {
+            popups::Message::Click(id) => {
+                self.popups.hide(id);
+                let item = self.system.notifications.get(id);
+                match item.is_some_and(|item| item.has_default()) {
+                    true => NotificationControl::Invoke {
+                        id,
+                        key: "default".into(),
+                    },
+                    false => NotificationControl::Read(id),
+                }
+            }
+            popups::Message::Close(id) => NotificationControl::Close(id),
+            popups::Message::Invoke(id, key) => NotificationControl::Invoke { id, key },
+        };
+        control(Control::Notification(action))
+    }
+
+    /// Opens, resizes, or closes the window with the popups.
+    fn update_popups(&mut self) -> Task<Message> {
+        let page = self.panel.as_ref().map(|panel| panel.page);
+        if page == Some(Page::Notifications) {
+            // The list already shows them.
+            self.popups.clear();
+        }
+        // The Launchpad covers the screen. Its background is also the background of the popups.
+        let height = match self.launchpad {
+            Some(_) => None,
+            None => self.popups.height(&self.system.notifications),
+        };
+        match (self.popup_window, height) {
+            (Some((_, old)), Some(new)) if old == new => Task::none(),
+            (Some((window, _)), Some(new)) => {
+                self.popup_window = Some((window, new));
+                Task::done(Message::LayoutChange {
+                    id: window,
+                    anchor: Anchor::Top | Anchor::Right,
+                    size: LayerSize::px(popups::WIDTH, new),
+                })
+            }
+            (Some((window, _)), None) => {
+                self.popup_window = None;
+                iced::window::close(window)
+            }
+            (None, Some(height)) => {
+                let window = Id::unique();
+                self.popup_window = Some((window, height));
+                let settings = NewLayerShellSettings {
+                    size: LayerSize::px(popups::WIDTH, height),
+                    layer: Layer::Overlay,
+                    anchor: Anchor::Top | Anchor::Right,
+                    exclusive_zone: Some(0),
+                    margin: Some(Margin {
+                        top: 8,
+                        right: 8,
+                        ..Default::default()
+                    }),
+                    keyboard_interactivity: KeyboardInteractivity::None,
+                    output_option: OutputOption::Active,
+                    namespace: Some("tatami-notifications".into()),
+                    ..Default::default()
+                };
+                Task::done(Message::NewLayerShell {
+                    settings,
+                    id: window,
+                })
+            }
+            (None, None) => Task::none(),
+        }
+    }
+
     /// A list with a new order loses the state of its text inputs, and so also the keyboard.
     fn keep_focus(&self) -> Task<Message> {
         let input = self.panel.as_ref().and_then(Panel::focused_input);
@@ -396,6 +737,7 @@ impl Shell {
         let count = self.count;
         let duration = match content.kind {
             OsdKind::Info => Duration::from_millis(1200),
+            OsdKind::Level(_) => Duration::from_millis(1500),
             OsdKind::Error => Duration::from_secs(4),
         };
         let timer = Task::perform(tokio::time::sleep(duration), move |()| {
@@ -451,12 +793,95 @@ impl Shell {
                 .style(|_| Color::BLACK.into())
                 .into();
         }
+        if let Some((_, output)) = self.bar_windows.iter().find(|(id, _)| *id == window) {
+            let Some(bar) = self.bars.iter().find(|bar| bar.output == *output) else {
+                return column![].into();
+            };
+            let options = bar::Options {
+                pinned: &self.tray_pinned,
+                tray_open: self.tray_open,
+            };
+            return bar::view(bar, &self.system, options, self.theme)
+                .map(move |message| Message::Bar(window, message));
+        }
+        if let Some(menu) = &self.menu
+            && menu.window == window
+            && let Some(content) = &self.system.tray.menu
+        {
+            return menu
+                .view(content, self.theme)
+                .map(move |message| Message::Menu(window, message));
+        }
+        if self.popup_window.is_some_and(|(id, _)| id == window) {
+            let popups = self.popups.view(&self.system.notifications, self.theme);
+            return popups.map(Message::Popup);
+        }
         match (&self.osd, &self.warm_up) {
             (Some(osd), _) if osd.window == window => view_osd(&osd.content, self.theme),
             (_, Some(osd)) if osd.window == window => view_osd(&osd.content, Theme::INVISIBLE),
             _ => column![].into(),
         }
     }
+}
+
+/// A new display shows only the wallpaper, until the user selects a mode.
+fn bar_outputs(bars: &Bars, projection: &Projection) -> Vec<String> {
+    let new_display = projection.display.as_ref();
+    let new_display = new_display.filter(|_| projection.mode.is_none());
+    let outputs = bars.iter().map(|bar| &bar.output);
+    outputs
+        .filter(|output| new_display.is_none_or(|display| display.output != **output))
+        .cloned()
+        .collect()
+}
+
+fn view_level<'a>(level: Level, theme: Theme) -> Element<'a, Message> {
+    let percent = level.percent.min(100);
+    let color = if level.muted {
+        theme.text.scale_alpha(0.4)
+    } else {
+        theme.primary
+    };
+    let rail = progress_bar(0.0..=100.0, f32::from(percent))
+        .length(220)
+        .girth(6)
+        .style(move |_| progress_bar::Style {
+            background: theme.text.scale_alpha(0.16).into(),
+            bar: color.into(),
+            border: Border {
+                radius: 3.0.into(),
+                ..Default::default()
+            },
+        });
+    let label = if level.muted {
+        "Muted".to_owned()
+    } else {
+        format!("{} %", level.percent)
+    };
+    row![rail, text(label).size(16).width(56)]
+        .spacing(12)
+        .align_y(iced::Alignment::Center)
+        .into()
+}
+
+fn tray_pinned() -> Vec<String> {
+    let home = std::env::home_dir();
+    home.map(|home| Config::load(&home).tray_pinned)
+        .unwrap_or_default()
+}
+
+/// Sends a control to the core, and shows an error in the OSD.
+fn control(control: Control) -> Task<Message> {
+    let call = tokio::task::spawn_blocking(move || ipc::call(&Request::Control(control)));
+    Task::perform(call, |result| match result {
+        Ok(Err(error)) => Message::Core(Event::Osd(Osd {
+            kind: OsdKind::Error,
+            title: format!("{error:#}"),
+            detail: None,
+            output: None,
+        })),
+        _ => Message::Sent,
+    })
 }
 
 /// Sends a request to the core. The core shows its errors in the OSD.
@@ -508,6 +933,23 @@ fn panel_input(event: iced::Event, _: iced::event::Status, window: Id) -> Option
     }
 }
 
+fn menu_input(event: iced::Event, _: iced::event::Status, window: Id) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => {
+            Some(Message::Menu(window, menu::Message::Key(key)))
+        }
+        _ => None,
+    }
+}
+
+/// Saves the position of the mouse.
+fn cursor(event: iced::Event, _: iced::event::Status, _: Id) -> Option<Message> {
+    if let iced::Event::Mouse(mouse::Event::CursorMoved { position }) = event {
+        *CURSOR.lock().unwrap() = position;
+    }
+    None
+}
+
 /// The Launchpad handles the keys and the mouse directly. The text input also gets these events.
 fn launchpad_input(event: iced::Event, _: iced::event::Status, window: Id) -> Option<Message> {
     use launchpad::Message as Input;
@@ -549,6 +991,7 @@ fn layer(output: Option<String>) -> NewLayerShellSettings {
 fn view_osd(osd: &Osd, theme: Theme) -> Element<'_, Message> {
     let (size, accent) = match osd.kind {
         OsdKind::Info => (26, theme.primary),
+        OsdKind::Level(_) => (18, theme.primary),
         OsdKind::Error => (16, theme.error),
     };
     let title = text(&osd.title).size(size).font(BOLD).color(accent);
@@ -557,9 +1000,15 @@ fn view_osd(osd: &Osd, theme: Theme) -> Element<'_, Message> {
         .as_ref()
         .map(|detail| row![text("·").size(size), text(detail).size(size)].spacing(12));
 
+    let level = match osd.kind {
+        OsdKind::Level(level) => Some(view_level(level, theme)),
+        _ => None,
+    };
+
     let card = container(
         row![title]
             .push(detail)
+            .push(level)
             .spacing(12)
             .align_y(iced::Alignment::Center),
     )
@@ -600,5 +1049,35 @@ async fn forward_events(sender: &mut Sender<Event>) -> Result<()> {
             bail!("the core closed the connection");
         }
         sender.send(serde_json::from_str(&line)?).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bar::Bar;
+    use crate::projection::{Display, Mode};
+
+    #[test]
+    fn a_new_display_has_no_bar() {
+        let bar = |output: &str| Bar {
+            output: output.into(),
+            workspaces: Vec::new(),
+        };
+        let bars = vec![bar("HDMI-A-1"), bar("eDP-1")];
+        let mut projection = Projection::default();
+        assert_eq!(bar_outputs(&bars, &projection).len(), 2);
+        projection.display = Some(Display {
+            output: "HDMI-A-1".into(),
+            name: "Projector".into(),
+            resolutions: Vec::new(),
+            resolution: None,
+            scale: None,
+        });
+        // The menu is on the laptop screen.
+        projection.ask_on = Some("eDP-1".into());
+        assert_eq!(bar_outputs(&bars, &projection), ["eDP-1"]);
+        projection.mode = Some(Mode::Extend);
+        assert_eq!(bar_outputs(&bars, &projection).len(), 2);
     }
 }

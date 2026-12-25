@@ -1,10 +1,12 @@
 mod action;
 mod apps;
+mod bar;
 mod compositor;
 mod config;
 mod core;
 mod git;
 mod ipc;
+mod keys;
 mod layout;
 mod niri_config;
 mod place;

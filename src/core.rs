@@ -2,22 +2,30 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 use crate::action::{self, Action};
 use crate::apps;
+use crate::bar::{self, Bars};
 use crate::compositor::niri::Niri;
-use crate::compositor::{Compositor, Snapshot, Workspace};
+use crate::compositor::{Command, Compositor, Snapshot, Workspace};
 use crate::config::{Config, state_dir};
-use crate::ipc::{self, Event, Osd, OsdKind, Reply, Request};
+use crate::ipc::{self, Event, Focus, Osd, OsdKind, Reply, Request};
+use crate::keys::{self, HardwareKey};
 use crate::layout::Layout;
 use crate::place::Place;
 use crate::projection;
+use crate::system::session::SessionAction;
 use crate::system::{Control, Services, State, System};
+
+/// The shortest time between two changes of the bars.
+const BARS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A request that has one reply.
 type Call = (Request, oneshot::Sender<Reply>);
@@ -43,14 +51,18 @@ fn listen(path: &Path) -> Result<UnixListener> {
 
 async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Compositor) -> Result<()> {
     let (events, _) = broadcast::channel(16);
-    let (calls, mut requests) = mpsc::channel(16);
+    let (calls, mut requests) = mpsc::channel::<Call>(16);
     let mut snapshots = compositor.watch()?;
     // Fill the icon cache, so that the Launchpad opens quickly the first time.
     tokio::task::spawn_blocking(apps::list);
 
     let compositor = Arc::new(compositor);
     let live = watch::Sender::default();
-    let services = Services::start(State::default());
+    let state = State::default();
+    let can_lock = !Config::load(&home).lock_command.is_empty();
+    state.update(|system| system.can_lock = can_lock);
+    let services = Services::start(state, events.clone(), &state_dir(&home));
+    let bars = bar::start(live.subscribe(), home.clone());
     let projection = projection::start(
         compositor.clone(),
         services.clone(),
@@ -74,9 +86,31 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
                 None => bail!("the compositor closed the connection"),
             },
             Some((request, reply)) = requests.recv() => match request {
+                Request::Action(Action::Key { key }) => {
+                    let (services, events) = (services.clone(), events.clone());
+                    let output = core.snapshot.focused_workspace();
+                    let output = output.and_then(|workspace| workspace.output.clone());
+                    tokio::spawn(async move {
+                        let _ = reply.send(press(key, &services, &events, output).await);
+                    });
+                }
                 Request::Action(action) => core.start(action, reply),
                 Request::SaveLayout(layout) => {
                     let _ = reply.send(core.save(&layout));
+                }
+                Request::Control(Control::Session(SessionAction::Lock)) => {
+                    let command = Command::Spawn(Config::load(&core.home).lock_command);
+                    core.tell_compositor(command, reply);
+                }
+                Request::Control(Control::Session(SessionAction::LogOut)) => {
+                    core.tell_compositor(Command::Quit, reply);
+                }
+                Request::Focus(target) => {
+                    let command = match target {
+                        Focus::Window(id) => Command::FocusWindow(id),
+                        Focus::Workspace(id) => Command::FocusWorkspace(id),
+                    };
+                    core.tell_compositor(command, reply);
                 }
                 Request::Control(control) => {
                     let (services, projection) = (services.clone(), projection.clone());
@@ -91,8 +125,9 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
                 let (stream, _) = client?;
                 let (calls, events) = (calls.clone(), events.clone());
                 let system = services.state.subscribe();
+                let bars = bars.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = serve_client(stream, calls, events, system).await {
+                    if let Err(error) = serve_client(stream, calls, events, system, bars).await {
                         tracing::debug!("a client disconnected: {error:#}");
                     }
                 });
@@ -106,6 +141,7 @@ async fn serve_client(
     calls: mpsc::Sender<Call>,
     events: broadcast::Sender<Event>,
     mut system: watch::Receiver<System>,
+    mut bars: watch::Receiver<Bars>,
 ) -> Result<()> {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
@@ -115,6 +151,8 @@ async fn serve_client(
             let mut events = events.subscribe();
             // Send the current state first.
             system.mark_changed();
+            bars.mark_changed();
+            let mut next_bars = Instant::now();
             loop {
                 let event = tokio::select! {
                     // The menus need the newest state, so this has the priority.
@@ -122,6 +160,15 @@ async fn serve_client(
                     changed = system.changed() => {
                         changed?;
                         Event::System(Box::new(system.borrow_and_update().clone()))
+                    }
+                    changed = async {
+                        // Some programs change the title of their window many times each second.
+                        tokio::time::sleep_until(next_bars).await;
+                        bars.changed().await
+                    } => {
+                        changed?;
+                        next_bars = Instant::now() + BARS_INTERVAL;
+                        Event::Bars(bars.borrow_and_update().clone())
                     }
                     event = events.recv() => match event {
                         Ok(event) => event,
@@ -139,6 +186,30 @@ async fn serve_client(
             write_line(&mut stream, &reply.await?).await
         }
     }
+}
+
+/// Runs the action of a hardware key, and shows the result.
+async fn press(
+    key: HardwareKey,
+    services: &Services,
+    events: &broadcast::Sender<Event>,
+    output: Option<String>,
+) -> Reply {
+    let result = keys::press(key, services).await;
+    let result = result.map_err(|error| format!("{error:#}"));
+    let osd = match &result {
+        Ok(osd) => osd.clone(),
+        Err(error) => Some(Osd {
+            kind: OsdKind::Error,
+            title: error.clone(),
+            detail: None,
+            output: None,
+        }),
+    };
+    if let Some(osd) = osd {
+        let _ = events.send(Event::Osd(Osd { output, ..osd }));
+    }
+    result.map(drop)
 }
 
 async fn run_control(
@@ -198,6 +269,14 @@ impl<C: Compositor> Core<C> {
         self.shown = current;
     }
 
+    fn tell_compositor(&self, command: Command, reply: oneshot::Sender<Reply>) {
+        let compositor = self.compositor.clone();
+        tokio::spawn(async move {
+            let result = compositor.run(command).await;
+            let _ = reply.send(result.map_err(|error| format!("{error:#}")));
+        });
+    }
+
     fn save(&self, layout: &Layout) -> Reply {
         layout
             .save(&state_dir(&self.home).join("launchpad.json"))
@@ -253,7 +332,7 @@ fn workspace_osd(workspace: &Workspace, home: &Path) -> Osd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compositor::{Command, Output};
+    use crate::compositor::Output;
     use crate::git::tests::golem;
 
     struct Nothing;
@@ -281,6 +360,7 @@ mod tests {
                 name: name.map(Into::into),
                 output: Some("eDP-1".into()),
                 focused: id == focused,
+                ..Workspace::default()
             })
             .collect();
         Snapshot {

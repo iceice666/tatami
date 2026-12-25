@@ -17,6 +17,7 @@ use crate::compositor::{Command, Compositor, Snapshot, Workspace};
 use crate::config::Config;
 use crate::git;
 use crate::ipc::Event;
+use crate::keys::HardwareKey;
 use crate::place::{Checkout, Place, workspace_name};
 
 /// Repositories in this directory (relative to `$HOME`) are bound automatically.
@@ -71,6 +72,10 @@ pub enum Action {
     ControlCenter,
     /// Open or close the menu for an external display
     Projection,
+    /// Do the action of a hardware key
+    Key { key: HardwareKey },
+    /// Read the colors again
+    ReloadTheme,
     /// Let direnv load an `.envrc` file with this content. Only the shell uses this action.
     #[command(skip)]
     AllowEnvrc { path: PathBuf, content: String },
@@ -144,6 +149,8 @@ pub async fn run(action: Action, context: &Context, compositor: &impl Compositor
         Action::CloseWorktree { path } => worktree::close(&path, context, compositor).await,
         Action::ControlCenter => context.send(Event::ControlCenter(context.output())),
         Action::Projection => context.send(Event::Projection(context.output())),
+        Action::ReloadTheme => context.send(Event::Theme),
+        Action::Key { .. } => unreachable!("the core handles this action"),
         Action::AllowEnvrc { path, content } => worktree::allow_envrc(&path, &content).await,
     }
 }
@@ -520,6 +527,7 @@ mod tests {
             name: name.map(Into::into),
             output: Some("eDP-1".into()),
             focused: id == 1,
+            ..Workspace::default()
         };
         let snapshot = Snapshot {
             workspaces: vec![workspace(1, name), workspace(2, Some(SCRATCH_WORKSPACE))],
@@ -529,7 +537,7 @@ mod tests {
                 workspace: Some(1),
                 focused: true,
                 floating: false,
-                focused_at: None,
+                ..Window::default()
             }],
         };
         Fixture {
@@ -619,7 +627,7 @@ mod tests {
             workspace: Some(1),
             focused: false,
             floating: true,
-            focused_at: None,
+            ..Window::default()
         });
         let hide = Command::MoveWindow {
             window: 11,

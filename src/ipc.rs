@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::Action;
 use crate::apps::App;
+use crate::bar::Bars;
 use crate::layout::Layout;
 use crate::projects::Project;
+use crate::system::audio::Level;
 use crate::system::{Control, System};
 
 pub const SOCKET_ENV: &str = "TATAMI_SOCKET";
@@ -21,6 +23,8 @@ pub enum Request {
     Action(Action),
     /// Saves the order of the apps in the Launchpad. The core sends one `Reply`.
     SaveLayout(Layout),
+    /// Gives the focus to a window or a workspace. The core sends one `Reply`.
+    Focus(Focus),
     /// Changes a system setting. The core sends one `Reply` when the system confirms the change.
     Control(Control),
     /// Sends the `System` state and each `Event` to this client until the client disconnects.
@@ -28,6 +32,12 @@ pub enum Request {
 }
 
 pub type Reply = Result<(), String>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Focus {
+    Window(u64),
+    Workspace(u64),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
@@ -37,6 +47,12 @@ pub enum Event {
     AskEnvrc(AskEnvrc),
     /// The new state of the system services.
     System(Box<System>),
+    /// The new content of the bars.
+    Bars(Bars),
+    /// Shows the notification with this ID in a window.
+    Popup(u32),
+    /// The file with the colors changed.
+    Theme,
     /// Opens the control center on this output, or closes it if it is open.
     ControlCenter(Option<String>),
     /// Opens the menu for an external display on this output, or closes it if it is open.
@@ -73,6 +89,8 @@ pub struct Osd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OsdKind {
     Info,
+    /// The volume or the brightness.
+    Level(Level),
     Error,
 }
 

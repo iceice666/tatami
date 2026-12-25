@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use futures_util::stream::{self, Stream, StreamExt};
+use zbus::fdo::{DBusProxy, RequestNameFlags, RequestNameReply};
 use zbus::message::Type;
 use zbus::names::BusName;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type as Signature, Value};
@@ -77,6 +78,26 @@ pub async fn set(
         &(interface, property, value.into()),
     )
     .await
+}
+
+/// Waits until this program gets the name. Another program can have it now.
+pub async fn wait_for_name(connection: &Connection, name: &str) -> Result<()> {
+    let bus = DBusProxy::new(connection).await?;
+    let mut acquired = bus.receive_name_acquired().await?;
+    // The default flags of zbus do not wait. Two different flags have no common bit, so the result
+    // has no flags.
+    let no_flags = RequestNameFlags::DoNotQueue & RequestNameFlags::ReplaceExisting;
+    let reply = connection.request_name_with_flags(name, no_flags).await?;
+    if !matches!(reply, RequestNameReply::InQueue) {
+        return Ok(());
+    }
+    tracing::info!("another program has the D-Bus name {name}");
+    while let Some(signal) = acquired.next().await {
+        if signal.args()?.name() == name {
+            return Ok(());
+        }
+    }
+    bail!("the D-Bus connection closed")
 }
 
 /// `None` if the property does not exist or has a different type.

@@ -1,7 +1,9 @@
-//! The icons of the control center. Each one has 24 × 24 units and one color.
+//! The icons of the shell. Each one has 24 × 24 units and one color.
 
-use iced::Color;
-use iced::widget::{Svg, svg};
+use std::path::Path;
+
+use iced::widget::{Svg, image, svg};
+use iced::{Color, Element};
 
 macro_rules! icons {
     ($($name:ident $shapes:literal)*) => {
@@ -35,7 +37,21 @@ icons! {
     More r#"<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/>"#
     Wifi r#"<path d="M3 9.5a13 13 0 0 1 18 0M6.5 13a8 8 0 0 1 11 0M10 16.5a3 3 0 0 1 4 0M12 20h.01"/>"#
     Bluetooth r#"<path d="M7 7.5l10 9-5 4.5V3l5 4.5-10 9"/>"#
-    Bell r#"<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 21h4M4 3l16 18"/>"#
+    Bell r#"<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 21h4"/>"#
+    BellOff r#"<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 21h4M4 3l16 18"/>"#
+    Close r#"<path d="M6 6l12 12M18 6L6 18"/>"#
+    Clear r#"<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>"#
+    Window r#"<path d="M3 5h18v14H3zM3 9h18"/>"#
+    Settings r#"<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>"#
+    Charging r#"<path d="M13 3L6 13h5l-1 8 7-10h-5z"/>"#
+    RadioOn r#"<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="black"/>"#
+    RadioOff r#"<circle cx="12" cy="12" r="8"/>"#
+    BoxOn r#"<path d="M4 4h16v16H4zM8 12l3 3 5-6"/>"#
+    BoxOff r#"<path d="M4 4h16v16H4z"/>"#
+    Lock r#"<path d="M5 11h14v9H5zM8 11V8a4 4 0 0 1 8 0v3"/>"#
+    LogOut r#"<path d="M10 4H5v16h5M14 8l4 4-4 4M18 12H9"/>"#
+    Restart r#"<path d="M19 12a7 7 0 1 1-2-5M17 3v4h-4"/>"#
+    Shutdown r#"<path d="M12 3v8M7 6a8 8 0 1 0 10 0"/>"#
     Moon r#"<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/>"#
     Network r#"<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M11 7.5L6.5 15.5M13 7.5l4.5 8M7.5 18h9"/>"#
     Laptop r#"<path d="M5 5h14v10H5zM2 19h20"/>"#
@@ -63,6 +79,27 @@ impl Icon {
             .opacity(color.a)
             .style(move |_, _| svg::Style { color: Some(color) })
     }
+}
+
+/// An image from a file. A symbolic icon gets the color.
+pub fn picture<'a, Message: 'a>(path: &Path, size: f32, color: Color) -> Element<'a, Message> {
+    if path.extension().is_some_and(|kind| kind == "svg") {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        let is_symbolic = name.ends_with("-symbolic");
+        return svg(svg::Handle::from_path(path))
+            .width(size)
+            .height(size)
+            .opacity(color.a)
+            .style(move |_, _| svg::Style {
+                color: is_symbolic.then_some(color),
+            })
+            .into();
+    }
+    image(image::Handle::from_path(path))
+        .width(size)
+        .height(size)
+        .opacity(color.a)
+        .into()
 }
 
 #[cfg(test)]

@@ -156,6 +156,7 @@ fn snapshot(state: &EventStreamState) -> Snapshot {
             index: workspace.idx,
             name: workspace.name.clone(),
             output: workspace.output.clone(),
+            active: workspace.is_active,
             focused: workspace.is_focused,
         })
         .collect();
@@ -168,9 +169,12 @@ fn snapshot(state: &EventStreamState) -> Snapshot {
         .map(|window| Window {
             id: window.id,
             app_id: window.app_id.clone(),
+            title: window.title.clone().unwrap_or_default(),
             workspace: window.workspace_id,
             focused: window.is_focused,
             floating: window.is_floating,
+            urgent: window.is_urgent,
+            column: window.layout.pos_in_scrolling_layout,
             focused_at: window
                 .focus_timestamp
                 .map(|time| Duration::new(time.secs, time.nanos)),
@@ -217,6 +221,9 @@ fn actions(command: Command) -> Vec<Action> {
                 change: SizeChange::SetProportion(height),
             },
         ],
+        Command::Quit => vec![Action::Quit {
+            skip_confirmation: true,
+        }],
         Command::CenterWindow(id) => vec![Action::CenterWindow { id: Some(id) }],
         Command::Spawn(command) => vec![Action::Spawn { command }],
         Command::EnableOutput { .. } | Command::SetResolution { .. } | Command::SetScale { .. } => {

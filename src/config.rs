@@ -9,12 +9,18 @@ use serde::Deserialize;
 pub struct Config {
     /// The desktop IDs of the apps that open in the project directory of the workspace.
     pub dev_tools: Vec<String>,
+    /// The command that locks the screen.
+    pub lock_command: Vec<String>,
+    /// The IDs of the tray icons that the bar always shows. The others are behind an arrow.
+    pub tray_pinned: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             dev_tools: vec!["com.mitchellh.ghostty".into(), "med".into()],
+            lock_command: Vec::new(),
+            tray_pinned: Vec::new(),
         }
     }
 }

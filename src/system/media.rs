@@ -45,6 +45,7 @@ pub struct Position {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayerCommand {
     PlayPause,
+    Stop,
     Next,
     Previous,
 }
@@ -175,6 +176,7 @@ pub async fn control(bus: &str, command: PlayerCommand) -> Result<()> {
     let connection = Connection::session().await?;
     let method = match command {
         PlayerCommand::PlayPause => "PlayPause",
+        PlayerCommand::Stop => "Stop",
         PlayerCommand::Next => "Next",
         PlayerCommand::Previous => "Previous",
     };

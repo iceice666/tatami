@@ -15,23 +15,30 @@ pub struct Snapshot {
     pub windows: Vec<Window>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Workspace {
     pub id: u64,
     /// The position on the output. It starts at 1.
     pub index: u8,
     pub name: Option<String>,
     pub output: Option<String>,
+    /// Whether the output shows this workspace.
+    pub active: bool,
     pub focused: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Window {
     pub id: u64,
     pub app_id: Option<String>,
+    pub title: String,
     pub workspace: Option<u64>,
     pub focused: bool,
     pub floating: bool,
+    /// Whether the window asks for attention.
+    pub urgent: bool,
+    /// The column, and the position in the column. Floating windows have none.
+    pub column: Option<(usize, usize)>,
     /// The time of the last focus, on the monotonic clock.
     pub focused_at: Option<Duration>,
 }
@@ -106,6 +113,8 @@ pub enum Command {
         width: f64,
         height: f64,
     },
+    /// Ends the session.
+    Quit,
     CenterWindow(u64),
     /// Starts a program. The compositor is its parent process, so the program continues to run
     /// when the core stops.

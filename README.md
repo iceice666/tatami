@@ -3,8 +3,9 @@
 Tatami is a personal desktop environment in one Rust binary. It runs on
 [niri](https://github.com/niri-wm/niri).
 
-These parts are implemented: the core, the message that shows the project after each workspace
-switch, the Launchpad, the control center, and the control of an external display.
+These parts are implemented: the bar with the system tray, the notifications, the core, the message
+that shows the project after each workspace switch, the Launchpad, the control center, and the
+control of an external display.
 
 ## Processes
 
@@ -38,8 +39,42 @@ because all Ghostty windows are in one process.
 | Mod+T | Opens a terminal in the project directory. |
 | Alt+G | Shows or hides lazygit. Hidden windows are on the workspace `scratch`. |
 | Alt+J | Shows the `just` recipes in fuzzel, and runs the selected recipe. |
+| The keys for volume, microphone, media, and brightness | Change the setting, and show the new level. They also work when the screen is locked. |
 
 lazygit and `just` start with `direnv exec`. If an action is not possible, Tatami shows the reason.
+
+## Bar
+
+Each output has a bar. The left part shows the workspaces of this output and their windows. A click
+on a workspace or a window gives it the focus. The other parts are the current media, the load of the
+computer, the tray, the battery, the clock, the notifications, and the control center. A click on
+the battery opens the power modes, and a click on the clock opens a calendar.
+
+The tray shows the apps that use `StatusNotifierItem`. Older apps that use only XEmbed have no icon.
+A click opens the app, and a middle click runs its second action. A right click opens the menu. The
+keyboard also works in the menu. If an app does not answer in one second, Tatami shows an error.
+
+The bar always shows the icons in `tray_pinned`, and the icons of apps that need attention. The other
+icons are behind the arrow. The list has the IDs of the tray items. This command shows the ID of an
+item:
+
+```sh
+busctl --user get-property <name> <path> org.kde.StatusNotifierItem Id
+```
+
+## Notifications
+
+A new notification is visible for 7 seconds. A critical notification stays until you close it. A
+click runs the default action of the notification, and a right click closes it. The page
+"Notifications" in the control center has the last 50 notifications, for each app. On this page, you
+can mute an app. A muted app has no windows, but its notifications are in the list. "Do not disturb"
+does the same for all apps.
+
+The core holds the notifications and the tray, so a restart of the shell does not remove them. The
+notifications are also in `~/.local/state/tatami/notifications.json`, for a restart of the core. Only
+your user can read this file.
+
+Tatami can show notifications only if no other notification service runs.
 
 ## Launchpad
 
@@ -100,10 +135,18 @@ settings. The control center shows only the parts that the computer has.
 | Power mode | `org.freedesktop.UPower.PowerProfiles`, for example from tlp-pd |
 | Tailscale | The local API of `tailscaled` |
 | Dark style | darkman |
-| Do not disturb | The dconf key of AstalNotifd |
+| Hibernate, restart, shut down | logind |
 
 Tab and the arrow keys select an item. Left and Right change a slider. Enter activates the item. Esc
 goes back or closes the panel. A click outside the panel also closes it.
+
+The page "Session" locks, hibernates, restarts, or shuts down the computer, or ends the session. All
+actions except the lock need a second press. The page shows "Lock" only if the settings have a
+command for it:
+
+```json
+{ "lock_command": ["swaylock"], "tray_pinned": ["Fcitx"] }
+```
 
 An item is less visible until the system confirms the change. If a change is not possible, the reason
 is below the item. Tatami keeps a password only until it sends the password to NetworkManager.
@@ -147,8 +190,8 @@ Add this repository to the flake inputs, and import `homeModules.default`:
 programs.tatami.enable = true;
 ```
 
-The module installs two systemd user services, the fish hook, a global Git ignore rule for
-`.worktrees/`, and `~/.config/niri/tatami.kdl`. The niri configuration must have these lines. The
+The module installs two systemd user services, the D-Bus service file for notifications, the fish
+hook, a global Git ignore rule for `.worktrees/`, and `~/.config/niri/tatami.kdl`. The niri configuration must have these lines. The
 `include` line must come after the `binds` section, because the later keys replace the earlier keys:
 
 ```kdl
@@ -156,13 +199,14 @@ workspace "scratch"
 include "tatami.kdl"
 ```
 
-`ghostty`, `lazygit`, `just`, `direnv`, `fuzzel`, `wl-mirror`, `slurp`, and `dconf` must be in the
-`PATH` of the systemd user session.
+`ghostty`, `lazygit`, `just`, `direnv`, `fuzzel`, `wl-mirror`, and `slurp` must be in the `PATH` of
+the systemd user session. The icons come from the icon theme Papirus.
 
 ## Colors
 
-The shell reads `~/.config/tatami/theme.json` each time it shows a message. A theme change therefore
-does not need a restart. If the file does not exist, the shell uses default dark colors.
+The colors are in `~/.config/tatami/theme.json`. After a change of this file, run
+`tatami ctl reload-theme`. A restart is not necessary. If the file does not exist, the shell uses
+default dark colors.
 
 ```json
 {

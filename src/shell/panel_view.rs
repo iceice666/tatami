@@ -6,7 +6,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Border, Color, Element, Length, Padding};
 
-use super::icons::Icon;
+use super::clock::Month;
+use super::icons::{Icon, picture};
 use super::panel::{Cell, Key, Kind, Message, Page, Panel, Row};
 use super::view::BOLD;
 use crate::system::System;
@@ -34,8 +35,9 @@ pub fn view<'a>(panel: &'a Panel, system: &'a System, theme: Theme) -> Element<'
     let title = text(panel.page.title()).size(19).font(BOLD);
     let mut header = row![].spacing(10).align_y(Alignment::Center);
     let mut list = column![].spacing(8);
-    let has_back = panel.page != Page::Home && !(panel.is_menu && panel.page == Page::Projection);
-    if has_back && let Some(Row::Cells(cells)) = rows.next() {
+    if panel.page != panel.first
+        && let Some(Row::Cells(cells)) = rows.next()
+    {
         header = header.extend(cells.into_iter().map(|cell| view_cell(cell, panel, theme)));
     }
     for row in rows {
@@ -62,7 +64,7 @@ pub fn view<'a>(panel: &'a Panel, system: &'a System, theme: Theme) -> Element<'
             ..Default::default()
         });
     let place = container(opaque(card)).padding(MARGIN);
-    let place = if panel.is_menu {
+    let place = if panel.first == Page::Projection {
         place.center(Length::Fill)
     } else {
         place.align_right(Length::Fill).height(Length::Fill)
@@ -72,7 +74,7 @@ pub fn view<'a>(panel: &'a Panel, system: &'a System, theme: Theme) -> Element<'
     stack![outside, place].into()
 }
 
-fn scrollbar(theme: Theme) -> scrollable::Style {
+pub fn scrollbar(theme: Theme) -> scrollable::Style {
     let rail = scrollable::Rail {
         background: None,
         border: Border::default(),
@@ -110,7 +112,36 @@ fn view_row<'a>(content: Row, panel: &'a Panel, theme: Theme) -> Element<'a, Mes
         Row::Error(error) => text(error).size(13).color(theme.error).into(),
         Row::Player(player) => view_player(&player, panel.cover(&player), theme),
         Row::Cells(cells) => view_cells(cells, panel, theme),
+        Row::Month(month) => view_month(&month, theme),
     }
+}
+
+fn view_month<'a>(month: &Month, theme: Theme) -> Element<'a, Message> {
+    let line = |days: [String; 7], strength: f32| {
+        let days = days.into_iter().map(|day| {
+            let is_today = month.today.is_some_and(|today| day == today.to_string());
+            container(text(day).size(14).color(theme.text.scale_alpha(strength)))
+                .center_x(Length::Fill)
+                .center_y(34)
+                .style(move |_| container::Style {
+                    background: is_today.then(|| theme.primary.scale_alpha(0.3).into()),
+                    border: Border {
+                        radius: 10.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .into()
+        });
+        row(days).spacing(4)
+    };
+    let names = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map(String::from);
+    let mut content = column![line(names, 0.6)].spacing(4);
+    for week in &month.weeks {
+        let days = week.map(|day| day.map_or_else(String::new, |day| day.to_string()));
+        content = content.push(line(days, 1.0));
+    }
+    content.into()
 }
 
 fn view_cells<'a>(cells: Vec<Cell>, panel: &'a Panel, theme: Theme) -> Element<'a, Message> {
@@ -152,6 +183,13 @@ fn view_cell<'a>(cell: Cell, panel: &'a Panel, theme: Theme) -> Element<'a, Mess
     };
     let icon = |size| cell.icon.map(|icon: Icon| icon.view(size, color));
     let content: Element<'a, Message> = match cell.kind {
+        Kind::Label => {
+            let label = text(cell.label).size(14).font(BOLD);
+            return container(label.wrapping(text::Wrapping::None))
+                .width(Length::Fill)
+                .clip(true)
+                .into();
+        }
         Kind::Slider(percent) => {
             let key = cell.key.clone();
             let control = slider(0..=100, percent, move |new| {
@@ -228,7 +266,11 @@ fn view_cell<'a>(cell: Cell, panel: &'a Panel, theme: Theme) -> Element<'a, Mess
                         .color(color.scale_alpha(0.7))
                 }))
                 .spacing(2);
-            row![icon(20.0), container(label).width(Length::Fill).clip(true)]
+            let image = match &cell.picture {
+                Some(path) => Some(picture(path, 28.0, color)),
+                None => icon(20.0).map(Into::into),
+            };
+            row![image, container(label).width(Length::Fill).clip(true)]
                 .spacing(12)
                 .align_y(Alignment::Center)
                 .into()

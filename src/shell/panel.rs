@@ -12,12 +12,16 @@ use iced::keyboard::{Modifiers, key};
 use iced::widget::image;
 use iced::window::Id;
 
+use super::clock;
 use super::icons::Icon;
 use crate::compositor::Resolution;
 use crate::projection::{Mode, ProjectionControl, SCALES};
 use crate::system::audio::{Device, Level, Target};
+use crate::system::images;
 use crate::system::media::{Player, PlayerCommand};
 use crate::system::network::{Link, Network, Security};
+use crate::system::notifications::{Notification, NotificationControl};
+use crate::system::session::SessionAction;
 use crate::system::tailscale::Status;
 use crate::system::{Control, Login, Secret, System};
 
@@ -39,6 +43,9 @@ pub enum Page {
     Power,
     Projection,
     Resolution,
+    Notifications,
+    Calendar,
+    Session,
 }
 
 impl Page {
@@ -51,6 +58,9 @@ impl Page {
             Self::Power => "Power",
             Self::Projection => "External display",
             Self::Resolution => "Resolution and scale",
+            Self::Notifications => "Notifications",
+            Self::Calendar => "Calendar",
+            Self::Session => "Session",
         }
     }
 
@@ -104,6 +114,19 @@ pub enum Key {
     ProjectorSound,
     Resolution(u16, u16, u32),
     Scale(u32),
+    /// Runs the default action, or shows all of the text.
+    Notification(u32),
+    CloseNotification(u32),
+    NotificationButton(u32, String),
+    MuteApp(String),
+    /// Removes the notifications of one app, or of all apps.
+    Clear(Option<String>),
+    /// Moves the calendar by this number of months.
+    Month(i32),
+    Today,
+    Session(SessionAction),
+    /// A text without an action.
+    Label(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,6 +142,8 @@ pub struct Cell {
     pub label: String,
     pub detail: Option<String>,
     pub icon: Option<Icon>,
+    /// An image file. The cell shows it in place of the icon.
+    pub picture: Option<PathBuf>,
     pub kind: Kind,
     /// Whether the setting is on, or the item is the selected one.
     pub on: bool,
@@ -134,6 +159,8 @@ pub enum Kind {
     Button,
     /// A small button that has only an icon.
     Small,
+    /// A text that the user cannot select.
+    Label,
     Slider(u8),
     Input {
         text: String,
@@ -148,6 +175,7 @@ pub enum Row {
     Text(String),
     Error(String),
     Player(Player),
+    Month(clock::Month),
 }
 
 impl Cell {
@@ -157,6 +185,7 @@ impl Cell {
             label: label.into(),
             detail: None,
             icon: None,
+            picture: None,
             kind,
             on: false,
             enabled: true,
@@ -219,8 +248,8 @@ struct Form {
 pub struct Panel {
     pub window: Id,
     pub page: Page,
-    /// Whether this is the separate menu for a display.
-    pub is_menu: bool,
+    /// The page that the user opened. The panel closes when the user goes back from it.
+    pub first: Page,
     pub focus: Option<Key>,
     /// The controls that the system did not confirm until now.
     pending: HashSet<Key>,
@@ -234,18 +263,18 @@ pub struct Panel {
     /// The covers of the players, for each URL.
     covers: HashMap<String, Option<image::Handle>>,
     seconds: u64,
+    /// The distance from the current month.
+    month: i32,
+    /// The action that the user must confirm with a second press.
+    confirm: Option<SessionAction>,
 }
 
 impl Panel {
-    pub fn new(window: Id, is_menu: bool) -> Self {
+    pub fn new(window: Id, first: Page) -> Self {
         Self {
             window,
-            page: if is_menu {
-                Page::Projection
-            } else {
-                Page::Home
-            },
-            is_menu,
+            page: first,
+            first,
             focus: None,
             pending: HashSet::new(),
             errors: HashMap::new(),
@@ -255,6 +284,8 @@ impl Panel {
             player: None,
             covers: HashMap::new(),
             seconds: 0,
+            month: 0,
+            confirm: None,
         }
     }
 
@@ -288,7 +319,11 @@ impl Panel {
 
     /// The controls that are necessary when the panel closes.
     pub fn closing(&self) -> Option<Control> {
-        (self.page == Page::Bluetooth).then_some(Control::BluetoothScan(false))
+        match self.page {
+            Page::Bluetooth => Some(Control::BluetoothScan(false)),
+            Page::Notifications => Some(Control::Notification(NotificationControl::ReadAll)),
+            _ => None,
+        }
     }
 
     pub fn update(&mut self, message: Message, system: &System) -> Outcome {
@@ -364,6 +399,8 @@ impl Panel {
         self.form = None;
         self.errors.clear();
         self.seconds = 0;
+        self.month = 0;
+        self.confirm = None;
         outcome.controls.extend(self.scan(system));
         outcome
     }
@@ -376,9 +413,8 @@ impl Panel {
         if self.more.take().is_some() {
             return Outcome::default();
         }
-        let is_first = self.is_menu && self.page == Page::Projection;
         match self.page.parent() {
-            Some(page) if !is_first => {
+            Some(page) if self.page != self.first => {
                 self.focus.get_or_insert(Key::Back);
                 self.open(page, system)
             }
@@ -536,7 +572,7 @@ impl Panel {
         }
         let laptop_only = Key::Mode(Mode::LaptopOnly);
         Outcome {
-            close: self.is_menu && is_done && key == laptop_only,
+            close: self.first == Page::Projection && is_done && key == laptop_only,
             focus: self.focus.clone().filter(|_| self.form.is_some()),
             ..Outcome::default()
         }
@@ -550,7 +586,37 @@ impl Panel {
     }
 
     fn activate(&mut self, key: Key, system: &System) -> Outcome {
+        let confirmed = self.confirm.take();
         match &key {
+            Key::Month(step) => {
+                self.month = self.month.saturating_add(*step);
+                Outcome::default()
+            }
+            Key::Today => {
+                self.month = 0;
+                Outcome::default()
+            }
+            // A click on the wrong line must not end the session.
+            Key::Session(action)
+                if *action != SessionAction::Lock && confirmed != Some(*action) =>
+            {
+                self.confirm = Some(*action);
+                Outcome::default()
+            }
+            Key::Notification(id) => {
+                let item = system.notifications.get(*id);
+                if item.is_some_and(Notification::has_default) {
+                    let mut outcome = self.send(key, system);
+                    outcome.close = true;
+                    return outcome;
+                }
+                self.activate(Key::More(id.to_string()), system)
+            }
+            Key::Session(_) | Key::NotificationButton(..) => {
+                let mut outcome = self.send(key, system);
+                outcome.close = true;
+                outcome
+            }
             Key::Back => self.back(system),
             Key::Open(page) => {
                 let page = *page;
@@ -715,7 +781,27 @@ impl Panel {
                 }))
             }
             Key::Scale(scale) => Control::Projection(ProjectionControl::Scale(*scale)),
+            Key::Notification(id) => Control::Notification(NotificationControl::Invoke {
+                id: *id,
+                key: "default".into(),
+            }),
+            Key::NotificationButton(id, button) => {
+                Control::Notification(NotificationControl::Invoke {
+                    id: *id,
+                    key: button.clone(),
+                })
+            }
+            Key::CloseNotification(id) => Control::Notification(NotificationControl::Close(*id)),
+            Key::Clear(app) => Control::Notification(NotificationControl::Clear(app.clone())),
+            Key::MuteApp(app) => Control::Notification(NotificationControl::Mute {
+                app: app.clone(),
+                muted: !system.notifications.muted.contains(app),
+            }),
+            Key::Session(action) => Control::Session(*action),
             Key::Back
+            | Key::Month(_)
+            | Key::Today
+            | Key::Label(_)
             | Key::Open(_)
             | Key::More(_)
             | Key::SelectPlayer(_)
@@ -729,7 +815,7 @@ impl Panel {
     /// The content of the page, from the top to the bottom.
     pub fn rows(&self, system: &System) -> Vec<Row> {
         let mut rows = Vec::new();
-        if self.page != Page::Home && !(self.is_menu && self.page == Page::Projection) {
+        if self.page != self.first {
             rows.push(Row::Cells(vec![
                 Cell::new(Key::Back, Kind::Small, "Back").icon(Icon::Back),
             ]));
@@ -742,6 +828,9 @@ impl Panel {
             Page::Power => power(system, &mut rows),
             Page::Projection => projection(system, &mut rows),
             Page::Resolution => resolution(system, &mut rows),
+            Page::Notifications => self.notifications(system, &mut rows),
+            Page::Calendar => self.calendar(&mut rows),
+            Page::Session => self.session(system, &mut rows),
         }
         self.with_errors(rows)
     }
@@ -806,7 +895,7 @@ impl Panel {
             let label = "Do not disturb";
             tiles.push(vec![tile(
                 Key::DoNotDisturb,
-                Icon::Bell,
+                Icon::BellOff,
                 label,
                 on,
                 on_off(on),
@@ -869,6 +958,17 @@ impl Panel {
         }
         self.media(system, rows);
 
+        let count = system.notifications.list.len();
+        let detail = match (count, system.notifications.unread()) {
+            (0, _) => "No notifications".to_owned(),
+            (_, 0) => count.to_string(),
+            (_, unread) => format!("{unread} new, {count} in total"),
+        };
+        rows.push(Row::Cells(vec![
+            Cell::new(Key::Open(Page::Notifications), Kind::Item, "Notifications")
+                .icon(Icon::Bell)
+                .detail(detail),
+        ]));
         if let Some(battery) = &system.battery {
             let item = Cell::new(Key::Open(Page::Power), Kind::Item, "Power")
                 .icon(Icon::Battery)
@@ -881,6 +981,141 @@ impl Panel {
                 .icon(Icon::Display)
                 .detail(mode);
             rows.push(Row::Cells(vec![item]));
+        }
+        rows.push(Row::Cells(vec![
+            Cell::new(Key::Open(Page::Session), Kind::Item, "Session")
+                .icon(Icon::Shutdown)
+                .detail("Lock, restart, shut down"),
+        ]));
+    }
+
+    /// The notifications of each app. The app with the newest notification is first.
+    fn notifications(&self, system: &System, rows: &mut Vec<Row>) {
+        let notifications = &system.notifications;
+        if let Some(on) = system.do_not_disturb {
+            rows.push(switch(Key::DoNotDisturb, "Do not disturb", on));
+        }
+        let mut apps: Vec<&String> = Vec::new();
+        for item in &notifications.list {
+            if !apps.contains(&&item.app) {
+                apps.push(&item.app);
+            }
+        }
+        if apps.is_empty() {
+            rows.push(Row::Text("There are no notifications.".into()));
+        } else {
+            rows.push(Row::Cells(vec![
+                Cell::new(Key::Clear(None), Kind::Button, "Clear all").icon(Icon::Clear),
+            ]));
+        }
+        let muted = notifications.muted.iter();
+        let without_items: Vec<_> = muted.filter(|app| !apps.contains(app)).collect();
+        for app in &apps {
+            let mut header = self.app_header(app, system);
+            header.push(
+                Cell::new(Key::Clear(Some((*app).clone())), Kind::Small, "Clear").icon(Icon::Clear),
+            );
+            rows.push(Row::Cells(header));
+            for item in notifications.list.iter().filter(|item| item.app == **app) {
+                self.notification(item, rows);
+            }
+        }
+        if !without_items.is_empty() {
+            rows.push(Row::Heading("Muted apps".into()));
+        }
+        for app in without_items {
+            rows.push(Row::Cells(self.app_header(app, system)));
+        }
+    }
+
+    fn app_header(&self, app: &str, system: &System) -> Vec<Cell> {
+        let is_muted = system.notifications.muted.iter().any(|name| name == app);
+        let icon = if is_muted { Icon::BellOff } else { Icon::Bell };
+        vec![
+            Cell::new(Key::Label(app.into()), Kind::Label, app).enabled(false),
+            Cell::new(Key::MuteApp(app.into()), Kind::Small, "Mute")
+                .icon(icon)
+                .on(is_muted),
+        ]
+    }
+
+    fn notification(&self, item: &Notification, rows: &mut Vec<Row>) {
+        let name = item.id.to_string();
+        let first_line = item.body.lines().next().unwrap_or_default();
+        let detail = match first_line {
+            "" => clock::moment(item.time),
+            line => format!("{} · {line}", clock::moment(item.time)),
+        };
+        let mut cell = Cell::new(Key::Notification(item.id), Kind::Item, &*item.summary)
+            .detail(detail)
+            .on(item.unread);
+        cell.picture = item.image.clone().or_else(|| item.icon.clone());
+        let mut cells = vec![cell];
+        let mut buttons = item.actions.iter().filter(|button| button.key != "default");
+        if !item.body.is_empty() || buttons.clone().next().is_some() {
+            cells.push(more(&name));
+        }
+        let close = Cell::new(Key::CloseNotification(item.id), Kind::Small, "Close");
+        cells.push(close.icon(Icon::Close));
+        rows.push(Row::Cells(cells));
+        if self.more.as_ref() != Some(&name) {
+            return;
+        }
+        if !item.body.is_empty() {
+            rows.push(Row::Text(item.body.clone()));
+        }
+        loop {
+            let row: Vec<_> = buttons
+                .by_ref()
+                .take(3)
+                .map(|button| {
+                    let key = Key::NotificationButton(item.id, button.key.clone());
+                    Cell::new(key, Kind::Button, &*button.label)
+                })
+                .collect();
+            if row.is_empty() {
+                return;
+            }
+            rows.push(Row::Cells(row));
+        }
+    }
+
+    fn calendar(&self, rows: &mut Vec<Row>) {
+        let Some(month) = clock::month(self.month) else {
+            return;
+        };
+        rows.push(Row::Cells(vec![
+            Cell::new(Key::Month(-1), Kind::Small, "Previous month").icon(Icon::Back),
+            Cell::new(Key::Today, Kind::Button, &*month.title).on(self.month == 0),
+            Cell::new(Key::Month(1), Kind::Small, "Next month").icon(Icon::Open),
+        ]));
+        rows.push(Row::Month(month));
+    }
+
+    fn session(&self, system: &System, rows: &mut Vec<Row>) {
+        for (action, icon, label, is_possible) in [
+            (SessionAction::Lock, Icon::Lock, "Lock", system.can_lock),
+            (SessionAction::LogOut, Icon::LogOut, "Log out", true),
+            (
+                SessionAction::Hibernate,
+                Icon::Moon,
+                "Hibernate",
+                system.can_hibernate,
+            ),
+            (SessionAction::Restart, Icon::Restart, "Restart", true),
+            (SessionAction::ShutDown, Icon::Shutdown, "Shut down", true),
+        ] {
+            if !is_possible {
+                continue;
+            }
+            let must_confirm = self.confirm == Some(action);
+            let mut cell = Cell::new(Key::Session(action), Kind::Item, label)
+                .icon(icon)
+                .on(must_confirm);
+            if must_confirm {
+                cell = cell.detail("Press again to confirm");
+            }
+            rows.push(Row::Cells(vec![cell]));
         }
     }
 
@@ -1166,40 +1401,15 @@ impl Panel {
 
 /// The file name often has no extension, so `image::Handle::from_path` cannot find the format.
 fn read_cover(url: &str) -> Option<image::Handle> {
-    let path = local_file(url)?;
+    let path = images::local_file(url)?;
     let file = fs::metadata(&path).ok()?;
     let is_usable = file.is_file() && file.len() <= MAX_COVER;
     let content = is_usable.then(|| fs::read(path).ok()).flatten()?;
     Some(image::Handle::from_bytes(content))
 }
 
-/// The path in a `file:` URL. The other types need a download.
-fn local_file(url: &str) -> Option<PathBuf> {
-    let path = url.strip_prefix("file://")?;
-    let mut bytes = Vec::new();
-    let mut rest = path.as_bytes();
-    while let [first, tail @ ..] = rest {
-        let escaped = (*first == b'%')
-            .then(|| std::str::from_utf8(tail.get(..2)?).ok())
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match escaped {
-            Some(byte) => {
-                bytes.push(byte);
-                rest = &tail[2..];
-            }
-            None => {
-                bytes.push(*first);
-                rest = tail;
-            }
-        }
-    }
-    let path = PathBuf::from(String::from_utf8(bytes).ok()?);
-    path.is_absolute().then_some(path)
-}
-
 /// The next index. It starts again at the other end.
-fn next(old: Option<usize>, step: isize, count: usize) -> Option<usize> {
+pub fn next(old: Option<usize>, step: isize, count: usize) -> Option<usize> {
     if count == 0 {
         return None;
     }
@@ -1441,6 +1651,7 @@ mod tests {
     use crate::system::audio::Audio;
     use crate::system::bluetooth::{self, Bluetooth};
     use crate::system::network::Wifi;
+    use crate::system::notifications::{Button, Urgency};
 
     fn network(ssid: &str, security: Security, saved: bool) -> Network {
         Network {
@@ -1492,7 +1703,7 @@ mod tests {
     }
 
     fn panel(page: Page) -> Panel {
-        let mut panel = Panel::new(Id::unique(), false);
+        let mut panel = Panel::new(Id::unique(), Page::Home);
         panel.open(page, &system());
         panel
     }
@@ -1656,7 +1867,7 @@ mod tests {
     fn the_menu_shows_the_tools_of_the_mode() {
         let mut system = system();
         let has = |system: &System, key: &Key| {
-            let panel = Panel::new(Id::unique(), true);
+            let panel = Panel::new(Id::unique(), Page::Projection);
             let mut cells = panel.cells(system).into_iter().flatten();
             cells.any(|cell| cell.key == *key)
         };
@@ -1679,17 +1890,9 @@ mod tests {
         assert!(has(&system, &Key::Freeze) && has(&system, &Key::Region));
 
         // `slurp` needs the screen below the menu.
-        let mut panel = Panel::new(Id::unique(), true);
+        let mut panel = Panel::new(Id::unique(), Page::Projection);
         assert!(panel.update(Message::Activate(Key::Region), &system).close);
         assert!(press(&mut panel, key::Named::Escape, &system).close);
-    }
-
-    #[test]
-    fn reads_the_path_of_a_file_url() {
-        let path = local_file("file:///tmp/a%20b.png");
-        assert_eq!(path, Some("/tmp/a b.png".into()));
-        assert_eq!(local_file("https://example.com/a.png"), None);
-        assert_eq!(local_file("file:///100%"), Some("/100%".into()));
     }
 
     #[test]
@@ -1706,5 +1909,106 @@ mod tests {
         ];
         assert_eq!(best_resolutions(&all, None), [all[2], all[0]]);
         assert_eq!(best_resolutions(&all, Some(all[1])), [all[1], all[0]]);
+    }
+
+    fn notification(id: u32, app: &str, actions: &[&str]) -> Notification {
+        Notification {
+            id,
+            app: app.into(),
+            icon: None,
+            image: None,
+            summary: format!("summary {id}"),
+            body: "text".into(),
+            actions: actions
+                .iter()
+                .map(|key| Button {
+                    key: (*key).into(),
+                    label: (*key).into(),
+                })
+                .collect(),
+            urgency: Urgency::Normal,
+            time: 0,
+            unread: true,
+        }
+    }
+
+    #[test]
+    fn groups_the_notifications_by_app() {
+        let mut system = system();
+        system.notifications.list = vec![
+            notification(3, "chat", &["default"]),
+            notification(2, "mail", &[]),
+            notification(1, "chat", &["reply"]),
+        ];
+        system.notifications.muted = vec!["mail".into(), "games".into()];
+        let mut panel = panel(Page::Notifications);
+        let keys = |panel: &Panel| -> Vec<Key> {
+            let cells = panel.cells(&system).into_iter();
+            cells.map(|row| row[0].key.clone()).collect()
+        };
+        let mute = |app: &str| Key::MuteApp(app.into());
+        let expected = [
+            Key::Back,
+            Key::Clear(None),
+            mute("chat"),
+            Key::Notification(3),
+            Key::Notification(1),
+            mute("mail"),
+            Key::Notification(2),
+            mute("games"),
+        ];
+        assert_eq!(keys(&panel), expected);
+
+        let outcome = panel.update(Message::Activate(mute("mail")), &system);
+        let unmute = NotificationControl::Mute {
+            app: "mail".into(),
+            muted: false,
+        };
+        assert_eq!(controls(outcome), [Control::Notification(unmute)]);
+        // Without a default action, a click shows all of the text and the buttons.
+        let outcome = panel.update(Message::Activate(Key::Notification(1)), &system);
+        assert_eq!(outcome, Outcome::default());
+        let button = Key::NotificationButton(1, "reply".into());
+        assert!(keys(&panel).contains(&button));
+        let outcome = panel.update(Message::Activate(Key::Notification(3)), &system);
+        assert!(outcome.close && outcome.controls.len() == 1);
+    }
+
+    #[test]
+    fn the_end_of_the_session_needs_two_presses() {
+        let mut system = system();
+        let restart = || Message::Activate(Key::Session(SessionAction::Restart));
+        let mut panel = Panel::new(Id::unique(), Page::Session);
+        assert_eq!(panel.update(restart(), &system), Outcome::default());
+        let shut_down = Message::Activate(Key::Session(SessionAction::ShutDown));
+        assert_eq!(panel.update(shut_down, &system), Outcome::default());
+        assert_eq!(panel.update(restart(), &system), Outcome::default());
+        let outcome = panel.update(restart(), &system);
+        assert_eq!(
+            controls(outcome),
+            [Control::Session(SessionAction::Restart)]
+        );
+
+        let has_lock = |system: &System| {
+            let cells = panel.cells(system).into_iter().flatten();
+            cells.into_iter().any(|cell| cell.label == "Lock")
+        };
+        assert!(!has_lock(&system));
+        system.can_lock = true;
+        assert!(has_lock(&system));
+    }
+
+    #[test]
+    fn the_calendar_changes_the_month() {
+        let system = system();
+        let mut panel = Panel::new(Id::unique(), Page::Calendar);
+        panel.update(Message::Activate(Key::Month(-1)), &system);
+        assert_eq!(panel.month, -1);
+        let rows = panel.rows(&system);
+        assert!(matches!(&rows[1], Row::Month(month) if month.today.is_none()));
+        panel.update(Message::Activate(Key::Today), &system);
+        assert_eq!(panel.month, 0);
+        // This page is the first one, so Escape closes the panel.
+        assert!(press(&mut panel, key::Named::Escape, &system).close);
     }
 }

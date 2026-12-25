@@ -39,6 +39,8 @@ in
       default = { };
       example = {
         dev_tools = [ "com.mitchellh.ghostty" ];
+        lock_command = [ "swaylock" ];
+        tray_pinned = [ "Fcitx" ];
       };
       description = "The content of `~/.config/tatami/config.json`.";
     };
@@ -51,6 +53,14 @@ in
       tatami-core = mkService "Tatami core" "core";
       tatami-shell = mkService "Tatami shell" "shell";
     };
+
+    # An app can send a notification before the core runs. D-Bus then starts the core.
+    xdg.dataFile."dbus-1/services/org.freedesktop.Notifications.service".text = ''
+      [D-BUS Service]
+      Name=org.freedesktop.Notifications
+      Exec=${lib.getExe' pkgs.coreutils "false"}
+      SystemdService=tatami-core.service
+    '';
 
     # The niri configuration must have `include "tatami.kdl"` after its own binds.
     xdg.configFile."niri/tatami.kdl".source = pkgs.runCommand "tatami.kdl" { } ''

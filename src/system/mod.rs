@@ -7,20 +7,30 @@ pub mod audio;
 pub mod bluetooth;
 mod dbus;
 pub mod desktop;
+pub mod images;
+pub mod load;
 pub mod media;
 pub mod network;
+pub mod notifications;
 pub mod power;
+pub mod session;
 pub mod tailscale;
+pub mod tray;
 
 use std::fmt;
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
+use self::notifications::{NotificationControl, Notifications};
+use self::session::SessionAction;
+use self::tray::{Tray, TrayControl};
+use crate::ipc::Event;
 use crate::projection::{Projection, ProjectionControl};
 
 /// A part is `None` if its service is not available.
@@ -39,6 +49,12 @@ pub struct System {
     pub do_not_disturb: Option<bool>,
     /// Whether the laptop sleeps when the user closes it.
     pub lid_sleep: Option<bool>,
+    pub load: Option<load::Load>,
+    pub notifications: Notifications,
+    pub tray: Tray,
+    /// Whether the settings have a command for the lock.
+    pub can_lock: bool,
+    pub can_hibernate: bool,
     pub projection: Projection,
 }
 
@@ -86,6 +102,9 @@ pub enum Control {
     Dark(bool),
     DoNotDisturb(bool),
     LidSleep(bool),
+    Notification(NotificationControl),
+    Tray(TrayControl),
+    Session(SessionAction),
     Projection(ProjectionControl),
 }
 
@@ -149,11 +168,19 @@ pub struct Services {
     pub state: State,
     bluetooth: bluetooth::Client,
     lid: desktop::Lid,
+    notifications: notifications::Center,
+    tray: tray::Client,
 }
 
 impl Services {
-    /// Starts the tasks.
-    pub fn start(state: State) -> Self {
+    /// Starts the tasks. `dir` is the directory for the saved notifications.
+    pub fn start(state: State, events: broadcast::Sender<Event>, dir: &Path) -> Self {
+        // This also reads the setting "do not disturb".
+        let notifications = notifications::Center::start(state.clone(), events, dir);
+        let tray = tray::Client::new(state.clone());
+        tray.start();
+        tokio::spawn(session::check(state.clone()));
+        keep_running("load", &state, load::watch, |system| system.load = None);
         let bluetooth = bluetooth::Client::default();
         keep_running("Wi-Fi", &state, network::watch, |system| system.wifi = None);
         let client = bluetooth.clone();
@@ -179,12 +206,6 @@ impl Services {
         keep_running("appearance", &state, desktop::watch_dark, |system| {
             system.dark = None;
         });
-        keep_running(
-            "do not disturb",
-            &state,
-            desktop::watch_do_not_disturb,
-            |system| system.do_not_disturb = None,
-        );
         keep_running("brightness", &state, desktop::watch_brightness, |system| {
             system.brightness = None
         });
@@ -193,19 +214,23 @@ impl Services {
             state,
             bluetooth,
             lid: desktop::Lid::default(),
+            notifications,
+            tray,
         }
     }
 
     #[cfg(test)]
     pub fn without_tasks(state: State) -> Self {
         Self {
-            state,
             bluetooth: bluetooth::Client::default(),
             lid: desktop::Lid::default(),
+            notifications: notifications::Center::without_service(state.clone()),
+            tray: tray::Client::new(state.clone()),
+            state,
         }
     }
 
-    /// Makes a change. `Control::Projection` is not for the services.
+    /// Makes a change. The core handles `Control::Projection` and some session actions.
     pub async fn run(&self, control: Control) -> Result<()> {
         let state = &self.state;
         match control {
@@ -235,8 +260,14 @@ impl Services {
             Control::Tailscale(on) => tailscale::enable(state, on).await,
             Control::Brightness(percent) => desktop::set_brightness(state, percent).await,
             Control::Dark(on) => desktop::set_dark(state, on).await,
-            Control::DoNotDisturb(on) => desktop::set_do_not_disturb(state, on).await,
+            Control::DoNotDisturb(on) => {
+                state.update(|system| system.do_not_disturb = Some(on));
+                Ok(())
+            }
             Control::LidSleep(on) => self.lid.set(state, on).await,
+            Control::Notification(control) => self.notifications.run(control).await,
+            Control::Tray(control) => self.tray.run(control).await,
+            Control::Session(action) => session::run(action).await,
             Control::Projection(_) => unreachable!("the core handles this control"),
         }
     }

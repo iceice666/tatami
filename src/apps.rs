@@ -1,7 +1,9 @@
 //! The installed apps, from their `.desktop` files.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use freedesktop_desktop_entry::{DesktopEntry, Iter, default_paths, get_languages_from_env};
@@ -9,6 +11,10 @@ use serde::{Deserialize, Serialize};
 
 const ICON_THEME: &str = "Papirus";
 const ICON_SIZE: u16 = 64;
+/// Papirus has icons with one color in this size.
+const TRAY_ICON_SIZE: u16 = 24;
+/// The time until Tatami looks again for an icon that did not exist.
+const SEARCH_AGAIN: Duration = Duration::from_secs(60);
 
 /// The data that the Launchpad needs to show an app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,14 +106,67 @@ fn app(entry: &DesktopEntry, locales: &[String]) -> App {
     }
 }
 
-fn icon(name: &str) -> Option<PathBuf> {
+/// The icon of the app that a window or a notification belongs to.
+pub fn window_icon(app_id: &str) -> Option<PathBuf> {
+    static CACHE: Mutex<BTreeMap<String, (Option<PathBuf>, Instant)>> = Mutex::new(BTreeMap::new());
+    let cached = CACHE.lock().unwrap().get(app_id).cloned();
+    match cached {
+        Some((Some(path), _)) if path.is_file() => return Some(path),
+        // The user can install the app later.
+        Some((None, time)) if time.elapsed() < SEARCH_AGAIN => return None,
+        _ => {}
+    }
+    let path = entries(default_paths(), &[])
+        .find(|entry| has_window(entry, app_id))
+        .and_then(|entry| icon(entry.icon()?))
+        .or_else(|| icon(app_id))
+        .or_else(|| icon(&app_id.to_lowercase()));
+    let result = (path.clone(), Instant::now());
+    CACHE.lock().unwrap().insert(app_id.into(), result);
+    path
+}
+
+/// A small icon for the bar. `directory` is the icon directory of the app itself.
+pub fn tray_icon(name: &str, directory: Option<&str>, dark: bool) -> Option<PathBuf> {
+    if name.starts_with('/') {
+        return icon(name);
+    }
+    let own = directory.into_iter().flat_map(|directory| {
+        let sizes = [
+            "",
+            "hicolor/scalable/apps",
+            "hicolor/48x48/apps",
+            "hicolor/32x32/apps",
+        ];
+        let files = |size| ["svg", "png"].map(|kind| format!("{size}/{name}.{kind}"));
+        let directory = Path::new(directory);
+        sizes
+            .into_iter()
+            .flat_map(files)
+            .map(|file| directory.join(file.trim_start_matches('/')))
+    });
+    own.into_iter().find(|path| path.is_file()).or_else(|| {
+        let theme = if dark {
+            "Papirus-Dark"
+        } else {
+            "Papirus-Light"
+        };
+        themed(name, theme, TRAY_ICON_SIZE)
+    })
+}
+
+pub fn icon(name: &str) -> Option<PathBuf> {
     if name.starts_with('/') {
         return Some(name.into()).filter(|path: &PathBuf| path.is_file());
     }
+    themed(name, ICON_THEME, ICON_SIZE)
+}
+
+fn themed(name: &str, theme: &str, size: u16) -> Option<PathBuf> {
     let lookup = || {
         freedesktop_icons::lookup(name)
-            .with_theme(ICON_THEME)
-            .with_size(ICON_SIZE)
+            .with_theme(theme)
+            .with_size(size)
     };
     // One lookup takes up to 10 ms. The cache can have a path that does not exist now.
     lookup()
