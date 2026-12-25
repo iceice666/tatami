@@ -16,7 +16,8 @@ pub type Bars = Vec<Bar>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bar {
     pub output: String,
-    pub workspaces: Vec<Group>,
+    /// The workspace that the output shows.
+    pub workspace: Option<Group>,
 }
 
 /// A workspace and its windows.
@@ -26,8 +27,6 @@ pub struct Group {
     /// The name of the project, or of the workspace.
     pub title: String,
     pub branch: Option<String>,
-    /// Whether the output shows this workspace.
-    pub active: bool,
     pub windows: Vec<Item>,
 }
 
@@ -71,13 +70,10 @@ fn bars(snapshot: &Snapshot, home: &Path, icon: impl Fn(&str) -> Option<PathBuf>
     outputs.sort();
     outputs.dedup();
     let bar = |output: &String| {
-        let mut workspaces: Vec<_> = snapshot
-            .workspaces
-            .iter()
-            .filter(|workspace| workspace.output.as_ref() == Some(output))
-            .collect();
-        workspaces.sort_by_key(|workspace| workspace.index);
-        let groups = workspaces.into_iter().filter_map(|workspace| {
+        let mut workspaces = snapshot.workspaces.iter();
+        let active = workspaces
+            .find(|workspace| workspace.active && workspace.output.as_ref() == Some(output));
+        let workspace = active.map(|workspace| {
             let mut windows: Vec<_> = snapshot
                 .windows
                 .iter()
@@ -85,12 +81,11 @@ fn bars(snapshot: &Snapshot, home: &Path, icon: impl Fn(&str) -> Option<PathBuf>
                 .collect();
             // The floating windows have no column, and they are the last ones.
             windows.sort_by_key(|window| (window.column.is_none(), window.column, window.id));
-            (workspace.active || !windows.is_empty())
-                .then(|| group(workspace, &windows, home, &icon))
+            group(workspace, &windows, home, &icon)
         });
         Bar {
             output: output.clone(),
-            workspaces: groups.collect(),
+            workspace,
         }
     };
     outputs.into_iter().map(bar).collect()
@@ -117,7 +112,6 @@ fn group(
         id: workspace.id,
         title,
         branch,
-        active: workspace.active,
         windows: windows.iter().map(item).collect(),
     }
 }
@@ -128,7 +122,7 @@ mod tests {
     use crate::git::tests::golem;
 
     #[test]
-    fn each_output_has_its_own_workspaces() {
+    fn each_output_shows_its_active_workspace() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap();
         golem(&home.join("code"));
@@ -166,16 +160,14 @@ mod tests {
         let bars = bars(&snapshot, &home, |id| Some(id.into()));
         assert_eq!(bars.len(), 2);
         assert_eq!(bars[0].output, "HDMI-A-1");
-        assert_eq!(bars[0].workspaces[0].title, "1");
+        assert_eq!(bars[0].workspace.as_ref().unwrap().title, "1");
 
-        let laptop = &bars[1].workspaces;
-        // The empty workspace `scratch` is not in the bar.
-        let titles: Vec<_> = laptop.iter().map(|group| &*group.title).collect();
-        assert_eq!(titles, ["home", "golem"]);
-        assert_eq!(laptop[1].branch.as_deref(), Some("main"));
-        let ids: Vec<_> = laptop[1].windows.iter().map(|item| item.id).collect();
+        let laptop = bars[1].workspace.as_ref().unwrap();
+        assert_eq!(laptop.title, "golem");
+        assert_eq!(laptop.branch.as_deref(), Some("main"));
+        let ids: Vec<_> = laptop.windows.iter().map(|item| item.id).collect();
         assert_eq!(ids, [3, 2, 1]);
-        assert_eq!(laptop[1].windows[1].title.as_deref(), Some("window 2"));
-        assert_eq!(laptop[1].windows[0].title, None);
+        assert_eq!(laptop.windows[1].title.as_deref(), Some("window 2"));
+        assert_eq!(laptop.windows[0].title, None);
     }
 }

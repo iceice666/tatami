@@ -23,8 +23,8 @@ pub enum Request {
     Action(Action),
     /// Saves the order of the apps in the Launchpad. The core sends one `Reply`.
     SaveLayout(Layout),
-    /// Gives the focus to a window or a workspace. The core sends one `Reply`.
-    Focus(Focus),
+    /// Gives the focus to a window. The core sends one `Reply`.
+    FocusWindow(u64),
     /// Changes a system setting. The core sends one `Reply` when the system confirms the change.
     Control(Control),
     /// Sends the `System` state and each `Event` to this client until the client disconnects.
@@ -32,12 +32,6 @@ pub enum Request {
 }
 
 pub type Reply = Result<(), String>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Focus {
-    Window(u64),
-    Workspace(u64),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {

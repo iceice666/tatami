@@ -1435,6 +1435,16 @@ fn switch(key: Key, label: &str, on: bool) -> Row {
     ])
 }
 
+/// The name of a power mode for the user.
+pub fn profile_name(profile: &str) -> &str {
+    match profile {
+        "power-saver" => "Power saver",
+        "balanced" => "Balanced",
+        "performance" => "Performance",
+        name => name,
+    }
+}
+
 fn power(system: &System, rows: &mut Vec<Row>) {
     if let Some(battery) = &system.battery {
         rows.push(Row::Heading(battery_text(battery)));
@@ -1446,12 +1456,7 @@ fn power(system: &System, rows: &mut Vec<Row>) {
         return;
     };
     for name in &profiles.choices {
-        let label = match name.as_str() {
-            "power-saver" => "Power saver",
-            "balanced" => "Balanced",
-            "performance" => "Performance",
-            name => name,
-        };
+        let label = profile_name(name);
         rows.push(Row::Cells(vec![
             Cell::new(Key::Profile(name.clone()), Kind::Item, label)
                 .icon(Icon::Battery)

@@ -1,6 +1,7 @@
 //! The process that draws. It holds no state that the user can lose, so it can restart at any time.
 
 mod bar;
+mod center;
 mod clock;
 mod envrc;
 mod geometry;
@@ -21,7 +22,9 @@ use iced::futures::channel::mpsc::Sender;
 use iced::futures::{SinkExt, Stream};
 use iced::widget::{Space, column, container, progress_bar, row, text};
 use iced::window::Id;
-use iced::{Border, Color, Element, Length, Point, Subscription, Task, keyboard, mouse};
+use iced::{
+    Border, Color, Element, Font, Length, Point, Subscription, Task, font, keyboard, mouse,
+};
 use iced_exwlshell::reexport::{
     Anchor, BlurOption, KeyboardInteractivity, Layer, LayerSize, Margin, NewLayerShellSettings,
     OutputOption,
@@ -110,11 +113,15 @@ struct Shell {
     /// The surface of each bar, and the name of its output.
     bar_windows: Vec<(Id, String)>,
     tray_pinned: Vec<String>,
-    tray_open: bool,
+    bar_font: Font,
+    /// The part of a bar that has the mouse, and the surface of this bar.
+    hovered: Option<(Id, bar::Part)>,
     /// The parts of a wheel step that are not complete, horizontal and vertical.
     scrolled: (f32, f32),
     /// The output and the position of the tray icon that the user clicked.
     menu_place: Option<(String, f32)>,
+    /// The bar with the icon that the user clicked. Its tray stays open while the menu is open.
+    menu_bar: Option<Id>,
     menu: Option<Menu>,
     popups: Popups,
     /// The window with the popups, and its height.
@@ -163,12 +170,12 @@ impl Shell {
             detail: Some("專案".into()),
             output: None,
         };
-        let shell = Self {
+        let mut shell = Self {
             warm_up: Some(OpenOsd { window, content }),
             theme: Theme::load(),
-            tray_pinned: tray_pinned(),
             ..Default::default()
         };
+        shell.load_config();
         let open = Task::done(Message::NewLayerShell {
             settings: layer(None),
             id: window,
@@ -194,7 +201,7 @@ impl Shell {
             Message::OpenBars => self.open_bars(),
             Message::Core(Event::Theme) => {
                 self.theme = Theme::load();
-                self.tray_pinned = tray_pinned();
+                self.load_config();
                 Task::none()
             }
             Message::Core(Event::Popup(id)) => {
@@ -465,6 +472,13 @@ impl Shell {
         Task::batch(tasks)
     }
 
+    fn load_config(&mut self) {
+        let config = std::env::home_dir().map(|home| Config::load(&home));
+        let config = config.unwrap_or_default();
+        self.tray_pinned = config.tray_pinned;
+        self.bar_font = font(config.bar_font, self.bar_font);
+    }
+
     fn open_bars(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         for output in self.bar_outputs() {
@@ -499,13 +513,18 @@ impl Shell {
         };
         match message {
             bar::Message::Open(page) => self.toggle_panel(Some(output), page),
-            bar::Message::ToggleTray => {
-                self.tray_open = !self.tray_open;
+            bar::Message::Enter(part) => {
+                self.hovered = Some((window, part));
                 Task::none()
             }
-            bar::Message::Focus(target) => {
+            bar::Message::Leave(part) => {
+                // The mouse can enter the next part before it leaves this part.
+                self.hovered.take_if(|hovered| *hovered == (window, part));
+                Task::none()
+            }
+            bar::Message::Focus(id) => {
                 let close = Task::batch([self.close_panel(), self.close_menu()]);
-                Task::batch([close, send(Request::Focus(target))])
+                Task::batch([close, send(Request::FocusWindow(id))])
             }
             bar::Message::Press => Task::batch([self.close_panel(), self.close_menu()]),
             bar::Message::Tray(click, item) => {
@@ -514,6 +533,7 @@ impl Shell {
                 let menu = self.system.tray.menu.as_ref();
                 let is_open = menu.is_some_and(|menu| menu.item == item);
                 self.menu_place = Some((output, CURSOR.lock().unwrap().x));
+                self.menu_bar = Some(window);
                 let action = match click {
                     bar::Click::Middle => TrayControl::Secondary(item),
                     _ if is_open => TrayControl::CloseMenu,
@@ -799,9 +819,15 @@ impl Shell {
             };
             let options = bar::Options {
                 pinned: &self.tray_pinned,
-                tray_open: self.tray_open,
+                battery_open: self.hovered == Some((window, bar::Part::Battery)),
+                tray_open: self.hovered == Some((window, bar::Part::Tray))
+                    || self.menu.is_some() && self.menu_bar == Some(window),
             };
-            return bar::view(bar, &self.system, options, self.theme)
+            let look = bar::Look {
+                theme: self.theme,
+                font: self.bar_font,
+            };
+            return bar::view(bar, &self.system, options, look)
                 .map(move |message| Message::Bar(window, message));
         }
         if let Some(menu) = &self.menu
@@ -864,10 +890,14 @@ fn view_level<'a>(level: Level, theme: Theme) -> Element<'a, Message> {
         .into()
 }
 
-fn tray_pinned() -> Vec<String> {
-    let home = std::env::home_dir();
-    home.map(|home| Config::load(&home).tray_pinned)
-        .unwrap_or_default()
+/// Gets the font with this name. Each name uses memory until the shell stops, so the function
+/// keeps the font that already has this name.
+fn font(name: Option<String>, old: Font) -> Font {
+    match (name, old.family) {
+        (None, _) => Font::DEFAULT,
+        (Some(name), font::Family::Name(old_name)) if name == old_name => old,
+        (Some(name), _) => Font::with_name(name.leak()),
+    }
 }
 
 /// Sends a control to the core, and shows an error in the OSD.
@@ -1062,7 +1092,7 @@ mod tests {
     fn a_new_display_has_no_bar() {
         let bar = |output: &str| Bar {
             output: output.into(),
-            workspaces: Vec::new(),
+            workspace: None,
         };
         let bars = vec![bar("HDMI-A-1"), bar("eDP-1")];
         let mut projection = Projection::default();

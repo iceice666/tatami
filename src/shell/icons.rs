@@ -42,8 +42,6 @@ icons! {
     Close r#"<path d="M6 6l12 12M18 6L6 18"/>"#
     Clear r#"<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>"#
     Window r#"<path d="M3 5h18v14H3zM3 9h18"/>"#
-    Settings r#"<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>"#
-    Charging r#"<path d="M13 3L6 13h5l-1 8 7-10h-5z"/>"#
     RadioOn r#"<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="black"/>"#
     RadioOff r#"<circle cx="12" cy="12" r="8"/>"#
     BoxOn r#"<path d="M4 4h16v16H4zM8 12l3 3 5-6"/>"#
@@ -64,6 +62,10 @@ icons! {
     MicrophoneOff r#"<path d="M9 6a3 3 0 0 1 6 0v5a3 3 0 0 1-6 0zM5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M4 3l16 18"/>"#
     Sun r#"<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>"#
     Battery r#"<path d="M3 8h15v8H3zM21 11v2M6 11v2"/>"#
+    Plug r##"<path fill="#000" stroke="none" d="M7 2h3v5h4V2h3v5h2v4a7 7 0 0 1-6 6.92V22h-2v-4.08A7 7 0 0 1 5 11V7h2z"/>"##
+    Leaf r##"<path fill="#000" stroke="none" d="M20 4c-6.6.15-11.4 2.4-14.05 6.25C3.6 13.65 3.4 18 3.4 18H2v2h9v-2H5.45c.08-.92.5-3.95 2.2-6.4C9.6 8.8 13 7 18 6.35c-.35 2.95-1.18 5.05-2.52 6.4-1.25 1.25-2.85 1.85-4.98 1.85h-.7l-1.2 2H10.5c2.65 0 4.78-.82 6.4-2.45C18.98 12.08 20 8.75 20 4z"/>"##
+    Tray r##"<path fill="#000" stroke="none" d="M4 5h16v4H4zM4 11h7v8H4zM13 11h7v8h-7z"/>"##
+    Controls r##"<g fill="#000" stroke="none"><rect x="3" y="3" width="10" height="7" rx="3.5"/><rect x="15" y="3" width="6" height="7" rx="2.5"/><rect x="3" y="13" width="7" height="8" rx="2.5"/><rect x="13" y="13" width="8" height="3" rx="1.5"/><rect x="13" y="19" width="8" height="3" rx="1.5"/></g>"##
     Previous r#"<path d="M18 6v12l-9-6zM6 6v12"/>"#
     Next r#"<path d="M6 6v12l9-6zM18 6v12"/>"#
     Play r#"<path d="M7 5v14l11-7z"/>"#
@@ -111,7 +113,7 @@ mod tests {
         for icon in Icon::ALL {
             let source = icon.source();
             assert_eq!(source.matches('<').count(), source.matches('>').count());
-            assert!(source.ends_with("/></svg>"), "{icon:?}");
+            assert!(source.ends_with("></svg>"), "{icon:?}");
         }
     }
 }

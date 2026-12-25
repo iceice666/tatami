@@ -1,34 +1,43 @@
 //! Draws the bar at the top of each output.
 
 use iced::mouse::ScrollDelta;
-use iced::widget::{Space, button, container, mouse_area, row, text};
-use iced::{Alignment, Border, Color, Element, Length, Padding};
+use iced::widget::{Svg, button, column, container, mouse_area, row, svg, text};
+use iced::{Alignment, Border, Color, Element, Font, Length, Padding, font};
 
+use super::center::Center;
 use super::clock;
 use super::icons::{Icon, picture};
-use super::panel::Page;
-use super::view::BOLD;
+use super::panel::{self, Page};
 use crate::bar::{Bar, Group, Item};
-use crate::ipc::Focus;
 use crate::system::System;
 use crate::system::load::Load;
+use crate::system::power::Battery;
 use crate::system::tray::{self, Status};
 use crate::theme::Theme;
 
-pub const HEIGHT: u32 = 36;
-const ISLAND: f32 = 30.0;
-const ICON: f32 = 18.0;
-/// The largest length of a text, in characters.
-const MAX_TEXT: usize = 40;
+pub const HEIGHT: u32 = 44;
+const ISLAND: f32 = 40.0;
+/// The space above the islands.
+const TOP: f32 = 4.0;
+const SPACING: f32 = 4.0;
+const ICON: f32 = 24.0;
+const RING: f32 = 32.0;
+const TEXT: f32 = 13.0;
+const SMALL: f32 = 11.0;
+/// The largest width of a text, in Latin letters.
+const MAX_TITLE: usize = 28;
+const MAX_MEDIA: usize = 52;
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    Focus(Focus),
+    /// Gives the focus to a window.
+    Focus(u64),
     Open(Page),
     Tray(Click, String),
     Scroll(String, ScrollDelta),
-    /// Shows or hides the tray icons that are not pinned.
-    ToggleTray,
+    /// The mouse is on this part, so the part shows more.
+    Enter(Part),
+    Leave(Part),
     /// A click on an empty part of the bar.
     Press,
 }
@@ -40,98 +49,125 @@ pub enum Click {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Battery,
+    Tray,
+}
+
 pub struct Options<'a> {
     pub pinned: &'a [String],
+    pub battery_open: bool,
     pub tray_open: bool,
+}
+
+/// The colors and the font of the bar.
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub theme: Theme,
+    pub font: Font,
+}
+
+impl Look {
+    fn text<'a>(self, content: impl text::IntoFragment<'a>, size: f32) -> text::Text<'a> {
+        text(content)
+            .size(size)
+            .font(self.font)
+            .wrapping(text::Wrapping::None)
+    }
+
+    fn bold<'a>(self, content: impl text::IntoFragment<'a>, size: f32) -> text::Text<'a> {
+        self.text(content, size).font(Font {
+            weight: font::Weight::Bold,
+            ..self.font
+        })
+    }
+
+    fn dim(self) -> Color {
+        Color {
+            a: 1.0,
+            ..self.surface(self.theme.text, 0.7)
+        }
+    }
+
+    /// The color of the surface with a part of a different color. The renderer mixes colors that
+    /// are not opaque in a different way, and the result is too bright.
+    fn surface(self, other: Color, part: f32) -> Color {
+        let surface = self.theme.surface;
+        let mix = |a: f32, b: f32| a + (b - a) * part;
+        Color {
+            r: mix(surface.r, other.r),
+            g: mix(surface.g, other.g),
+            b: mix(surface.b, other.b),
+            a: 0.92,
+        }
+    }
+
+    fn hover(self) -> Color {
+        self.surface(self.theme.text, 0.1)
+    }
 }
 
 pub fn view<'a>(
     bar: &'a Bar,
     system: &'a System,
     options: Options<'_>,
-    theme: Theme,
+    look: Look,
 ) -> Element<'a, Message> {
-    let groups = bar.workspaces.iter().map(|group| view_group(group, theme));
-    let left = row(groups).spacing(6);
-    let playing = system.players.iter().find(|player| player.playing);
-    let middle = playing.map(|player| {
-        let content = match player.artist.as_str() {
-            "" => short(&player.title),
-            artist => short(&format!("{artist} – {}", player.title)),
-        };
-        island(
-            [press(label(content), Message::Open(Page::Home), theme)],
-            theme,
-        )
-    });
+    let left = bar.workspace.as_ref().map(|group| view_group(group, look));
 
-    let mut right = row![].spacing(6);
+    let mut right = row![].spacing(SPACING);
     if let Some(load) = &system.load {
-        right = right.push(island([view_load(load)], theme));
+        right = right.push(island(view_load(load, look), [0.0, 8.0], look));
     }
-    let tray = view_tray(&system.tray, &options, theme);
-    if !tray.is_empty() {
-        right = right.push(island(tray, theme));
-    }
-    let mut status = Vec::new();
     if let Some(battery) = &system.battery {
-        let is_low = battery.percent <= 15 && !battery.charging;
-        let color = if is_low { theme.error } else { theme.text };
-        let icon = if battery.charging {
-            Icon::Charging
-        } else {
-            Icon::Battery
-        };
-        let percent = label(format!("{} %", battery.percent)).color(color);
-        let content = row![icon.view(ICON, color), percent]
-            .spacing(5)
-            .align_y(Alignment::Center);
-        status.push(press(content, Message::Open(Page::Power), theme));
+        right = right.push(view_battery(battery, system, options.battery_open, look));
     }
-    let clock = label(clock::bar_text()).font(BOLD);
-    status.push(press(clock, Message::Open(Page::Calendar), theme));
-    status.push(view_unread(system, theme));
-    status.push(press(
-        Icon::Settings.view(ICON, theme.text),
-        Message::Open(Page::Home),
-        theme,
-    ));
-    right = right.push(island(status, theme));
-
-    let content = row![
-        // The other parts get their width first. A long list of windows must not hide them.
-        container(left).width(Length::Fill).clip(true),
-        middle,
-        right,
+    right = right.push(view_tray(&system.tray, &options, look));
+    let clock = column![
+        look.text(clock::date(), TEXT),
+        look.bold(clock::time(), 16.0).color(look.theme.primary),
     ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-    let content = container(content)
-        .padding(Padding::new(8.0).top(5).bottom(1))
+    .align_x(Alignment::Center);
+    right = right.push(press(
+        clock,
+        [0.0, 9.0],
+        Message::Open(Page::Calendar),
+        look,
+    ));
+    right = right.push(view_control(system, look));
+
+    let content = Center {
+        left: left.unwrap_or_else(|| row![].into()),
+        middle: view_media(system, look).unwrap_or_else(|| row![].into()),
+        right: right.into(),
+        spacing: 2.0 * SPACING,
+    };
+    let content = container(Element::new(content))
+        .padding(Padding::from([0.0, 5.0]).top(TOP))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
-            text_color: Some(theme.text),
+            text_color: Some(look.theme.text),
             ..Default::default()
         });
     mouse_area(content).on_press(Message::Press).into()
 }
 
+/// A part of the bar that is not a button.
 fn island<'a>(
-    content: impl IntoIterator<Item = Element<'a, Message>>,
-    theme: Theme,
+    content: impl Into<Element<'a, Message>>,
+    padding: [f32; 2],
+    look: Look,
 ) -> Element<'a, Message> {
-    container(row(content).spacing(2).align_y(Alignment::Center))
+    container(content)
         .height(ISLAND)
-        .padding([0, 5])
+        .padding(padding)
         .align_y(Alignment::Center)
+        .clip(true)
         .style(move |_| container::Style {
-            background: Some(theme.surface.scale_alpha(0.92).into()),
-            border: Border {
-                color: theme.outline.scale_alpha(0.34),
-                width: 1.0,
-                radius: 14.0.into(),
-            },
+            background: Some(look.surface(Color::BLACK, 0.0).into()),
+            border: outline(look.theme.outline.scale_alpha(0.34)),
             ..Default::default()
         })
         .into()
@@ -139,169 +175,290 @@ fn island<'a>(
 
 fn press<'a>(
     content: impl Into<Element<'a, Message>>,
+    padding: [f32; 2],
     message: Message,
-    theme: Theme,
+    look: Look,
 ) -> Element<'a, Message> {
+    let border = look.theme.outline.scale_alpha(0.34);
+    let background = look.surface(Color::BLACK, 0.0);
+    press_with(content, padding, message, border, background, look)
+}
+
+/// An island that is a button.
+fn press_with<'a>(
+    content: impl Into<Element<'a, Message>>,
+    padding: [f32; 2],
+    message: Message,
+    border: Color,
+    background: Color,
+    look: Look,
+) -> Element<'a, Message> {
+    let content = container(content)
+        .height(Length::Fill)
+        .align_y(Alignment::Center);
     button(content)
-        .padding([2, 6])
+        .padding(padding)
+        .height(ISLAND)
         .on_press(message)
-        .style(move |_, status| style(status, Color::TRANSPARENT, theme))
+        .style(move |_, status| {
+            let is_hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let background = if is_hovered { look.hover() } else { background };
+            button::Style {
+                background: Some(background.into()),
+                text_color: look.theme.text,
+                border: outline(border),
+                ..Default::default()
+            }
+        })
         .into()
 }
 
-fn style(status: button::Status, base: Color, theme: Theme) -> button::Style {
-    let is_hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-    let background = if is_hovered {
-        theme.text.scale_alpha(0.14)
-    } else {
-        base
-    };
-    button::Style {
-        background: Some(background.into()),
-        text_color: theme.text,
-        border: Border {
-            radius: 9.0.into(),
-            ..Default::default()
-        },
-        ..Default::default()
+fn outline(color: Color) -> Border {
+    Border {
+        color,
+        width: 1.0,
+        radius: 14.0.into(),
     }
 }
 
-fn label<'a>(content: String) -> text::Text<'a> {
-    text(content).size(13).wrapping(text::Wrapping::None)
-}
-
-fn short(content: &str) -> String {
-    let mut letters = content.chars();
-    let mut result: String = letters.by_ref().take(MAX_TEXT).collect();
-    if letters.next().is_some() {
-        result.push('…');
+/// The text without the part that is too long. A Chinese character is as wide as two letters.
+fn short(content: &str, limit: usize) -> String {
+    let mut width = 0;
+    let mut result = String::new();
+    for letter in content.chars() {
+        width += if letter >= '\u{1100}' { 2 } else { 1 };
+        if width > limit {
+            result.push('…');
+            break;
+        }
+        result.push(letter);
     }
     result
 }
 
-fn view_group(group: &Group, theme: Theme) -> Element<'_, Message> {
-    let color = if group.active {
-        theme.primary
-    } else {
-        theme.text.scale_alpha(0.7)
-    };
-    let name = match &group.branch {
-        Some(branch) => format!("{} · {}", short(&group.title), short(branch)),
-        None => short(&group.title),
-    };
-    let name = label(name).font(BOLD).color(color);
-    let focus = Message::Focus(Focus::Workspace(group.id));
-    let windows = group.windows.iter().map(|item| view_window(item, theme));
-    let content = std::iter::once(press(name, focus, theme)).chain(windows);
-    island(content, theme)
+/// The name of the workspace, and an island for each window.
+fn view_group(group: &Group, look: Look) -> Element<'_, Message> {
+    let branch = group.branch.as_deref().map(|branch| {
+        let branch = format!("· {}", short(branch, MAX_TITLE));
+        look.text(branch, TEXT).color(look.dim())
+    });
+    let name = row![look.bold(short(&group.title, MAX_TITLE), TEXT)]
+        .push(branch)
+        .spacing(6);
+    let windows = group.windows.iter().map(|item| view_window(item, look));
+    row![island(name, [0.0, 12.0], look)]
+        .extend(windows)
+        .spacing(SPACING)
+        .into()
 }
 
-fn view_window(item: &Item, theme: Theme) -> Element<'_, Message> {
+fn view_window(item: &Item, look: Look) -> Element<'_, Message> {
+    let theme = look.theme;
     let icon = match &item.icon {
         Some(path) => picture(path, ICON, theme.text),
         None => Icon::Window.view(ICON, theme.text).into(),
     };
-    let title = item.title.as_deref().map(|title| label(short(title)));
-    let base = if item.urgent {
-        theme.error.scale_alpha(0.5)
+    let title = item.title.as_deref();
+    let title = title.map(|title| {
+        look.text(short(title, MAX_TITLE), TEXT)
+            .color(theme.primary)
+    });
+    let (border, background) = if item.urgent {
+        (theme.error, look.surface(theme.error, 0.3))
     } else if item.title.is_some() {
-        theme.primary.scale_alpha(0.18)
+        (theme.primary, look.surface(theme.primary, 0.1))
     } else {
-        Color::TRANSPARENT
+        let border = theme.outline.scale_alpha(0.34);
+        (border, look.surface(Color::BLACK, 0.0))
     };
-    button(row![icon].push(title).spacing(6).align_y(Alignment::Center))
-        .padding([2, 6])
-        .on_press(Message::Focus(Focus::Window(item.id)))
-        .style(move |_, status| style(status, base, theme))
-        .into()
+    let content = row![icon].push(title).spacing(6).align_y(Alignment::Center);
+    let focus = Message::Focus(item.id);
+    press_with(content, [0.0, 8.0], focus, border, background, look)
 }
 
-fn view_load(load: &Load) -> Element<'_, Message> {
-    let mut content = row![].spacing(8).padding([0, 6]);
+/// The player that plays, or else the first player.
+fn view_media(system: &System, look: Look) -> Option<Element<'_, Message>> {
+    let mut players = system.players.iter();
+    let playing = players.clone().find(|player| player.playing);
+    let player = playing.or_else(|| players.find(|player| !player.title.is_empty()))?;
+    let content = match player.artist.as_str() {
+        "" => short(&player.title, MAX_MEDIA),
+        artist => short(&format!("{artist} - {}", player.title), MAX_MEDIA),
+    };
+    let content = container(look.text(content, TEXT)).clip(true);
+    Some(press(content, [0.0, 10.0], Message::Open(Page::Home), look))
+}
+
+fn view_load(load: &Load, look: Look) -> Element<'_, Message> {
+    let mut content = row![].spacing(8);
     for (name, percent) in [
         ("CPU", load.processor),
         ("RAM", load.memory),
         ("GPU", load.graphics),
     ] {
-        // The width is fixed, so that the other parts of the bar do not move.
-        content = content.push(percent.map(|percent| {
-            label(format!("{name} {percent}%"))
-                .size(12)
-                .width(56)
-                .align_x(Alignment::End)
-        }));
-    }
-    for (arrow, bytes) in [("↑", load.sent), ("↓", load.received)] {
+        let percent = percent.map_or_else(|| "--".into(), |percent| format!("{percent}%"));
         content = content.push(
-            label(format!("{arrow} {}", rate(bytes)))
-                .size(12)
-                .width(44)
-                .align_x(Alignment::End),
+            column![
+                look.text(name, SMALL).color(look.dim()),
+                look.text(percent, SMALL).color(look.theme.primary),
+            ]
+            // The width is fixed, so that the other parts of the bar do not move.
+            .width(28)
+            .align_x(Alignment::Center),
         );
     }
-    content.into()
+    let line = |name, bytes| {
+        look.text(format!("{name} {}/s", rate(bytes)), SMALL)
+            .color(look.theme.primary)
+    };
+    content
+        .push(column![line("UP", load.sent), line("DN", load.received)].width(56))
+        .into()
 }
 
-/// Bytes per second with a unit.
+/// The amount in KiB or MiB.
 fn rate(bytes: u64) -> String {
-    match bytes {
-        0..1_000 => format!("{bytes}B"),
-        1_000..1_000_000 => format!("{}K", bytes / 1_000),
-        1_000_000..10_000_000 => format!("{:.1}M", bytes as f64 / 1e6),
-        _ => format!("{}M", bytes / 1_000_000),
+    match bytes / 1024 {
+        kilobytes @ 0..1024 => format!("{kilobytes}K"),
+        kilobytes => format!("{:.1}M", kilobytes as f64 / 1024.0),
     }
 }
 
-/// The icons that are always visible, and then the others if the user opened the tray.
+fn view_battery<'a>(
+    battery: &Battery,
+    system: &System,
+    is_open: bool,
+    look: Look,
+) -> Element<'a, Message> {
+    let color = if battery.charging {
+        look.theme.primary
+    } else {
+        level_color(battery.percent)
+    };
+    let icon = if battery.charging {
+        Icon::Plug
+    } else {
+        Icon::Leaf
+    };
+    let picture = iced::widget::stack![
+        ring(battery.percent, color),
+        container(icon.view(20.0, look.theme.text)).center(RING),
+    ];
+    let detail = is_open.then(|| {
+        let mut content = format!("{}%", battery.percent);
+        if let Some(profiles) = &system.profiles {
+            content = format!("{content} - {}", panel::profile_name(&profiles.active));
+        }
+        container(look.text(content, SMALL))
+            .padding([2, 6])
+            .style(move |_| container::Style {
+                background: Some(look.surface(look.theme.text, 0.18).into()),
+                border: Border {
+                    radius: 8.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+    });
+    let content = row![picture]
+        .push(detail)
+        .spacing(6)
+        .align_y(Alignment::Center);
+    let content = press(content, [0.0, 8.0], Message::Open(Page::Power), look);
+    hover(content, Part::Battery)
+}
+
+fn hover(content: Element<'_, Message>, part: Part) -> Element<'_, Message> {
+    mouse_area(content)
+        .on_enter(Message::Enter(part))
+        .on_exit(Message::Leave(part))
+        .into()
+}
+
+fn level_color(percent: u8) -> Color {
+    match percent {
+        0..10 => Color::from_rgb8(0xef, 0x44, 0x44),
+        10..30 => Color::from_rgb8(0xf9, 0x73, 0x16),
+        30..50 => Color::from_rgb8(0xea, 0xb3, 0x08),
+        50..80 => Color::from_rgb8(0x22, 0xc5, 0x5e),
+        _ => Color::from_rgb8(0x06, 0xb6, 0xd4),
+    }
+}
+
+/// A circle that shows the percent. It starts at the top and goes to the right.
+fn ring<'a>(percent: u8, color: Color) -> Svg<'a> {
+    let [red, green, blue, _] = color.into_rgba8();
+    let color = format!("rgb({red},{green},{blue})");
+    let radius = RING / 2.0 - 1.5;
+    let length = std::f32::consts::TAU * radius;
+    let part = length * f32::from(percent.min(100)) / 100.0;
+    let circle = format!(
+        r#"<circle cx="16" cy="16" r="{radius}" fill="none" stroke-width="3" stroke="{color}""#
+    );
+    let source = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">{circle} stroke-opacity="0.2"/>{circle} stroke-dasharray="{part} {length}" transform="rotate(-90 16 16)"/></svg>"#
+    );
+    svg(svg::Handle::from_memory(source.into_bytes()))
+        .width(RING)
+        .height(RING)
+}
+
+/// One icon, and the icons of the apps while the mouse is on this part.
 fn view_tray<'a>(
     tray: &'a tray::Tray,
     options: &Options<'_>,
-    theme: Theme,
-) -> Vec<Element<'a, Message>> {
-    let (always, others) = split(tray, options.pinned);
-    let mut content = Vec::new();
-    if !others.is_empty() {
-        let icon = if options.tray_open {
-            Icon::Open
-        } else {
-            Icon::Back
-        };
-        let icon = icon.view(ICON - 4.0, theme.text);
-        content.push(press(icon, Message::ToggleTray, theme));
-        if options.tray_open {
-            content.extend(others.into_iter().map(|item| view_item(item, theme)));
-        }
+    look: Look,
+) -> Option<Element<'a, Message>> {
+    if tray.items.iter().all(|item| item.status == Status::Passive) {
+        return None;
     }
-    content.extend(always.into_iter().map(|item| view_item(item, theme)));
-    content
+    let slot = container(Icon::Tray.view(20.0, look.theme.text)).center(RING);
+    let items = visible(tray, options).map(|item| view_item(item, look));
+    let content = row![slot]
+        .extend(items)
+        .spacing(2)
+        .align_y(Alignment::Center);
+    Some(hover(island(content, [0.0, 5.0], look), Part::Tray))
 }
 
-fn split<'a>(
+fn visible<'a>(
     tray: &'a tray::Tray,
-    pinned: &[String],
-) -> (Vec<&'a tray::Item>, Vec<&'a tray::Item>) {
-    tray.items
-        .iter()
-        .filter(|item| item.status != Status::Passive)
-        .partition(|item| item.status == Status::NeedsAttention || pinned.contains(&item.id))
+    options: &Options<'_>,
+) -> impl Iterator<Item = &'a tray::Item> {
+    tray.items.iter().filter(|item| match item.status {
+        Status::Passive => false,
+        Status::NeedsAttention => true,
+        Status::Active => options.tray_open || options.pinned.contains(&item.id),
+    })
 }
 
-fn view_item(item: &tray::Item, theme: Theme) -> Element<'_, Message> {
+fn view_item(item: &tray::Item, look: Look) -> Element<'_, Message> {
+    let theme = look.theme;
     let icon = match &item.icon {
         Some(path) => picture(path, ICON, theme.text),
         None => Icon::Window.view(ICON, theme.text).into(),
     };
     let base = if item.status == Status::NeedsAttention {
-        theme.error.scale_alpha(0.5)
+        look.surface(theme.error, 0.4)
     } else {
         Color::TRANSPARENT
     };
     let click = |click| Message::Tray(click, item.address.clone());
     let content = button(icon)
-        .padding([2, 6])
+        .padding([3, 4])
         .on_press(click(Click::Left))
-        .style(move |_, status| style(status, base, theme));
+        .style(move |_, status| {
+            let is_hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let background = if is_hovered { look.hover() } else { base };
+            button::Style {
+                background: Some(background.into()),
+                border: Border {
+                    radius: 9.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        });
     let address = item.address.clone();
     mouse_area(content)
         .on_right_press(click(Click::Right))
@@ -310,18 +467,32 @@ fn view_item(item: &tray::Item, theme: Theme) -> Element<'_, Message> {
         .into()
 }
 
-fn view_unread(system: &System, theme: Theme) -> Element<'_, Message> {
-    let is_quiet = system.do_not_disturb == Some(true);
-    let icon = if is_quiet { Icon::BellOff } else { Icon::Bell };
+/// The control center. The number of new notifications opens the page with the notifications.
+fn view_control(system: &System, look: Look) -> Element<'_, Message> {
+    let theme = look.theme;
     let count = system.notifications.unread();
-    let color = if count > 0 { theme.primary } else { theme.text };
-    let count = (count > 0).then(|| label(count.to_string()).font(BOLD).color(color));
-    let content = row![icon.view(ICON, color)]
+    let count = (count > 0).then(|| {
+        let count = look.bold(count.to_string(), 10.0).color(Color {
+            a: 1.0,
+            ..theme.surface
+        });
+        button(count)
+            .padding([1, 5])
+            .on_press(Message::Open(Page::Notifications))
+            .style(move |_, _| button::Style {
+                background: Some(theme.error.into()),
+                border: Border {
+                    radius: 99.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+    });
+    let content = row![Icon::Controls.view(23.0, theme.text)]
         .push(count)
-        .push(Space::new())
-        .spacing(4)
+        .spacing(3)
         .align_y(Alignment::Center);
-    press(content, Message::Open(Page::Notifications), theme)
+    press(content, [0.0, 9.0], Message::Open(Page::Home), look)
 }
 
 #[cfg(test)]
@@ -330,14 +501,13 @@ mod tests {
 
     #[test]
     fn formats_the_rate() {
-        assert_eq!(rate(999), "999B");
-        assert_eq!(rate(45_600), "45K");
-        assert_eq!(rate(1_250_000), "1.2M");
-        assert_eq!(rate(45_600_000), "45M");
+        assert_eq!(rate(1000), "0K");
+        assert_eq!(rate(999 * 1024), "999K");
+        assert_eq!(rate(1536 * 1024), "1.5M");
     }
 
     #[test]
-    fn an_icon_with_a_message_is_always_visible() {
+    fn the_closed_tray_shows_only_some_icons() {
         let item = |id: &str, status| tray::Item {
             address: format!(":1.1/{id}"),
             id: id.into(),
@@ -356,17 +526,24 @@ mod tests {
             ],
             menu: None,
         };
-        let (always, others) = split(&tray, &["pinned".into(), "passive".into()]);
-        let ids = |items: Vec<&tray::Item>| -> Vec<_> {
-            items.into_iter().map(|item| item.id.clone()).collect()
+        let pinned = ["pinned".into(), "passive".into()];
+        let ids = |tray_open| -> Vec<_> {
+            let options = Options {
+                pinned: &pinned,
+                battery_open: false,
+                tray_open,
+            };
+            visible(&tray, &options).map(|item| &*item.id).collect()
         };
-        assert_eq!(ids(always), ["pinned", "chat"]);
-        assert_eq!(ids(others), ["other"]);
+        assert_eq!(ids(false), ["pinned", "chat"]);
+        assert_eq!(ids(true), ["pinned", "other", "chat"]);
     }
 
     #[test]
     fn shortens_long_titles() {
-        assert_eq!(short("字").as_str(), "字");
-        assert_eq!(short(&"字".repeat(50)).chars().count(), MAX_TEXT + 1);
+        assert_eq!(short("字", 2), "字");
+        assert_eq!(short("a title", 7), "a title");
+        assert_eq!(short("a title", 5), "a tit…");
+        assert_eq!(short("字字字", 5), "字字…");
     }
 }

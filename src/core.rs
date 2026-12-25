@@ -16,7 +16,7 @@ use crate::bar::{self, Bars};
 use crate::compositor::niri::Niri;
 use crate::compositor::{Command, Compositor, Snapshot, Workspace};
 use crate::config::{Config, state_dir};
-use crate::ipc::{self, Event, Focus, Osd, OsdKind, Reply, Request};
+use crate::ipc::{self, Event, Osd, OsdKind, Reply, Request};
 use crate::keys::{self, HardwareKey};
 use crate::layout::Layout;
 use crate::place::Place;
@@ -105,12 +105,8 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
                 Request::Control(Control::Session(SessionAction::LogOut)) => {
                     core.tell_compositor(Command::Quit, reply);
                 }
-                Request::Focus(target) => {
-                    let command = match target {
-                        Focus::Window(id) => Command::FocusWindow(id),
-                        Focus::Workspace(id) => Command::FocusWorkspace(id),
-                    };
-                    core.tell_compositor(command, reply);
+                Request::FocusWindow(id) => {
+                    core.tell_compositor(Command::FocusWindow(id), reply);
                 }
                 Request::Control(control) => {
                     let (services, projection) = (services.clone(), projection.clone());

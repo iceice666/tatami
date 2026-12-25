@@ -45,18 +45,20 @@ lazygit and `just` start with `direnv exec`. If an action is not possible, Tatam
 
 ## Bar
 
-Each output has a bar. The left part shows the workspaces of this output and their windows. A click
-on a workspace or a window gives it the focus. The other parts are the current media, the load of the
-computer, the tray, the battery, the clock, the notifications, and the control center. A click on
-the battery opens the power modes, and a click on the clock opens a calendar.
+Each output has a bar. The left part shows the workspace that is visible on this output, and its
+windows. A click on a window gives it the focus. The current media is in the center. The right part
+has the load of the computer, the battery, the tray, the clock, and the control center. A click on
+the battery opens the power modes, and a click on the clock opens a calendar. The number on the
+control center is the number of new notifications, and a click on it opens them. The setting
+`bar_font` selects the font.
 
 The tray shows the apps that use `StatusNotifierItem`. Older apps that use only XEmbed have no icon.
 A click opens the app, and a middle click runs its second action. A right click opens the menu. The
 keyboard also works in the menu. If an app does not answer in one second, Tatami shows an error.
 
-The bar always shows the icons in `tray_pinned`, and the icons of apps that need attention. The other
-icons are behind the arrow. The list has the IDs of the tray items. This command shows the ID of an
-item:
+The icons are visible while the mouse is on the tray. The bar always shows the icons in `tray_pinned`,
+and the icons of apps that need attention. The list has the IDs of the tray items. This command shows
+the ID of an item:
 
 ```sh
 busctl --user get-property <name> <path> org.kde.StatusNotifierItem Id

@@ -11,8 +11,11 @@ pub struct Config {
     pub dev_tools: Vec<String>,
     /// The command that locks the screen.
     pub lock_command: Vec<String>,
-    /// The IDs of the tray icons that the bar always shows. The others are behind an arrow.
+    /// The IDs of the tray icons that the bar always shows. The others are visible only while the
+    /// mouse is on the tray.
     pub tray_pinned: Vec<String>,
+    /// The font of the bar. The default is the sans-serif font of the system.
+    pub bar_font: Option<String>,
 }
 
 impl Default for Config {
@@ -21,6 +24,7 @@ impl Default for Config {
             dev_tools: vec!["com.mitchellh.ghostty".into(), "med".into()],
             lock_command: Vec::new(),
             tray_pinned: Vec::new(),
+            bar_font: None,
         }
     }
 }

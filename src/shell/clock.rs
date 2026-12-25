@@ -15,8 +15,19 @@ pub struct Month {
     pub today: Option<u32>,
 }
 
-pub fn bar_text() -> String {
-    Local::now().format("%a %m/%d  %H:%M").to_string()
+/// The month, the day, and the Chinese name of the weekday.
+pub fn date() -> String {
+    date_text(Local::now().date_naive())
+}
+
+fn date_text(day: NaiveDate) -> String {
+    let weekday = ["一", "二", "三", "四", "五", "六", "日"];
+    let weekday = weekday[day.weekday().num_days_from_monday() as usize];
+    format!("{} {weekday}", day.format("%m/%d"))
+}
+
+pub fn time() -> String {
+    Local::now().format("%H:%M").to_string()
 }
 
 /// Sends a value at the start of each minute.
@@ -83,6 +94,12 @@ fn moment_at(time: DateTime<Local>, now: DateTime<Local>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_date_has_the_weekday() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        assert_eq!(date_text(day), "12/25 五");
+    }
 
     #[test]
     fn the_weeks_start_on_monday() {
