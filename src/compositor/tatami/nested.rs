@@ -87,7 +87,7 @@ pub fn listen(events: &LoopHandle<'static, State>, host: WinitEventLoop) -> Resu
             }
         }
         WinitEvent::CloseRequested => state.signal.stop(),
-        WinitEvent::Focus(_) => {}
+        WinitEvent::Focus(_) => state.stop_repeat(),
     });
     source.map_err(|error| error.error)?;
     Ok(())

@@ -4,6 +4,8 @@
 //! uses them. In the window, two fingers together with Alt do the same. Mod is Alt in the window, and
 //! Super on a console.
 
+use std::time::Duration;
+
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
     GestureEndEvent, GesturePinchUpdateEvent as _, GestureSwipeUpdateEvent, InputBackend,
@@ -11,7 +13,7 @@ use smithay::backend::input::{
     PointerMotionEvent,
 };
 use smithay::desktop::{Window, WindowSurfaceType};
-use smithay::input::keyboard::{FilterResult, Keysym, KeysymHandle, ModifiersState};
+use smithay::input::keyboard::{FilterResult, Keysym, KeysymHandle, ModifiersState, xkb};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, GestureHoldBeginEvent,
     GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
@@ -19,12 +21,17 @@ use smithay::input::pointer::{
     MotionEvent,
 };
 use smithay::output::Output;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 
+use super::layer::{BACK, FRONT};
 use super::monitor::{Monitor, Placement};
 use super::workspace::Side;
 use super::{Backend, State};
+use crate::action::Action;
+use crate::keys::HardwareKey;
+use crate::{ipc, niri_config};
 
 /// Makes the movement of two fingers smaller for the apps.
 const SCROLL_FACTOR: f64 = 0.4;
@@ -36,19 +43,31 @@ const PINCH_DISTANCE: f64 = 400.0;
 const BTN_LEFT: u32 = 0x110;
 /// The pointer must move this far before the window follows it.
 const DRAG_THRESHOLD: f64 = 8.0;
+/// The distance between four fingers that opens the Launchpad, as a part of the distance at the
+/// start.
+const LAUNCHPAD_SCALE: f64 = 0.75;
+/// The apps get the same times for their keys.
+const REPEAT_DELAY: Duration = Duration::from_millis(600);
+const REPEAT_INTERVAL: Duration = Duration::from_millis(40);
 /// One step of the wheel, in pixels.
 const WHEEL_STEP: f64 = 15.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Key {
     Focus(Side),
     Move(Side),
-    FocusWorkspace { down: bool },
-    MoveToWorkspace { down: bool },
+    FocusWorkspace {
+        down: bool,
+    },
+    MoveToWorkspace {
+        down: bool,
+    },
     Wider,
     Narrower,
     Close,
     Start,
+    /// The core does this action.
+    Core(Action),
     Quit,
     Overview,
     CloseOverview,
@@ -91,6 +110,42 @@ fn key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Ke
     Some(action)
 }
 
+/// The action that the core does for this key. The keys are the same as in niri.
+fn core_key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Key> {
+    let name = xkb::keysym_get_name(symbol);
+    let action = if name.starts_with("XF86") {
+        niri_config::action(&name)
+    } else if modifiers.ctrl || modifiers.shift {
+        None
+    } else {
+        // In the window, Alt is also Mod.
+        let mod_key = has_mod(modifiers, is_nested).then_some("Mod+");
+        let alt_key = (modifiers.alt && !modifiers.logo).then_some("Alt+");
+        let modifiers = [mod_key, alt_key].into_iter().flatten();
+        let mut actions =
+            modifiers.map(|modifier| niri_config::action(&format!("{modifier}{name}")));
+        actions.find_map(|action| action)
+    };
+    action.map(Key::Core)
+}
+
+/// Whether the action happens again while the user holds the key.
+fn repeats(key: &Key) -> bool {
+    use HardwareKey::{BrightnessDown, BrightnessUp, VolumeDown, VolumeUp};
+    match key {
+        Key::Focus(_)
+        | Key::Move(_)
+        | Key::FocusWorkspace { .. }
+        | Key::MoveToWorkspace { .. }
+        | Key::Wider
+        | Key::Narrower => true,
+        Key::Core(Action::Key { key }) => {
+            matches!(key, VolumeUp | VolumeDown | BrightnessUp | BrightnessDown)
+        }
+        _ => false,
+    }
+}
+
 /// The keys without Mod in the overview.
 fn overview_key(modifiers: &ModifiersState, symbol: Keysym) -> Option<Key> {
     // The user can still hold Mod after the start of a drag.
@@ -126,6 +181,10 @@ pub enum Gesture {
     Overview,
     /// The movement of the fingers since the start, in the window.
     Pinch(f64),
+    /// Four fingers that come together open the Launchpad.
+    Launchpad,
+    /// The gesture already had its effect.
+    Done,
     /// The app gets this gesture.
     App,
 }
@@ -209,7 +268,9 @@ impl State {
         let (code, key_state) = (event.key_code(), event.state());
         let serial = SERIAL_COUNTER.next_serial();
         let filter = |state: &mut Self, modifiers: &ModifiersState, handle: KeysymHandle<'_>| {
-            let is_overview = state.is_overview();
+            // A menu can have the keyboard in the overview.
+            let is_overview = state.is_overview() && state.layer_with_keyboard(person).is_none();
+            let has_shell = state.has_shell;
             let used = &mut state.people[person].used_keys;
             if key_state == KeyState::Released {
                 let count = used.len();
@@ -225,6 +286,13 @@ impl State {
             let in_overview = symbol.filter(|_| is_overview);
             let in_overview = in_overview.and_then(|symbol| overview_key(modifiers, symbol));
             let action = symbol.and_then(|symbol| key(modifiers, is_nested, symbol));
+            let core = symbol.filter(|_| has_shell);
+            let core = core.and_then(|symbol| core_key(modifiers, is_nested, symbol));
+            // The core opens the terminal in the directory of the project.
+            let action = match (action, core) {
+                (Some(Key::Start) | None, Some(core)) => Some(core),
+                (action, _) => action,
+            };
             let action = in_overview.or(action);
             let console = console(handle.modified_sym()).filter(|_| !is_nested);
             match action.or(console) {
@@ -239,14 +307,53 @@ impl State {
         if self.backend.is_nested() && !keyboard.modifier_state().alt {
             self.end_gesture(person);
         }
+        // Each press and each release stops the repetition of the last key.
+        self.stop_repeat();
         if let Some(action) = action.flatten() {
+            if repeats(&action) {
+                self.repeat_key(person, action.clone());
+            }
             self.run_key(person, action);
         }
+    }
+
+    fn repeat_key(&mut self, person: usize, action: Key) {
+        let timer = Timer::from_duration(REPEAT_DELAY);
+        let token = self.events.insert_source(timer, move |_, (), state| {
+            state.run_key(person, action.clone());
+            TimeoutAction::ToDuration(REPEAT_INTERVAL)
+        });
+        match token {
+            Ok(token) => self.repeat = Some(token),
+            Err(error) => tracing::warn!("cannot repeat a key: {error}"),
+        }
+    }
+
+    /// The release of the key does not arrive if the user goes to a different window or console.
+    pub fn stop_repeat(&mut self) {
+        if let Some(token) = self.repeat.take() {
+            self.events.remove(token);
+        }
+    }
+
+    /// Asks the core to do something. The core shows its errors to the user.
+    fn ask_core(&self, action: Action) {
+        let path = self.core_socket();
+        std::thread::spawn(move || {
+            if let Err(error) = ipc::call_at(&path, &ipc::Request::Action(action)) {
+                tracing::warn!("{error:#}");
+            }
+        });
     }
 
     fn run_key(&mut self, person: usize, action: Key) {
         let now = self.now();
         self.end_gesture(person);
+        if let Key::Core(action) = action {
+            self.ask_core(action);
+            return;
+        }
+        self.people[person].layer = None;
         let monitor = &mut self.screens[self.people[person].screen].monitor;
         match action {
             Key::Focus(side) => monitor.focus_side(side, now),
@@ -260,6 +367,7 @@ impl State {
                     toplevel.send_close();
                 }
             }
+            Key::Core(_) => unreachable!("the core got this action"),
             Key::Start => self.start_command(),
             Key::Quit => self.signal.stop(),
             Key::Overview => {
@@ -282,13 +390,16 @@ impl State {
     }
 
     /// The screen at this position.
-    fn screen_at(&self, position: Point<f64, Logical>) -> Option<usize> {
+    pub fn screen_at(&self, position: Point<f64, Logical>) -> Option<usize> {
         let mut screens = self.screens.iter();
         screens.position(|screen| screen.area().contains(position))
     }
 
     /// The window at this position.
     fn window_at(&self, position: Point<f64, Logical>) -> Option<Placement<Window>> {
+        if self.layer_at(position, &FRONT).is_some() {
+            return None;
+        }
         let screen = &self.screens[self.screen_at(position)?];
         let position = position - screen.position;
         let mut placements = screen.monitor.placements(self.now()).into_iter();
@@ -301,10 +412,14 @@ impl State {
         &self,
         position: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if let Some((_, surface, corner)) = self.layer_at(position, &FRONT) {
+            return Some((surface, corner));
+        }
         let screen = &self.screens[self.screen_at(position)?];
         if screen.monitor.is_overview() {
             return None;
         }
+        let global = position;
         let position = position - screen.position;
         let placements = screen.monitor.placements(self.now());
         let find = |kind: WindowSurfaceType, inside: bool| {
@@ -322,7 +437,10 @@ impl State {
         };
         let popup = WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE;
         let window = WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE;
-        find(popup, false).or_else(|| find(window, true))
+        let back = || self.layer_at(global, &BACK);
+        find(popup, false)
+            .or_else(|| find(window, true))
+            .or_else(|| back().map(|(_, surface, corner)| (surface, corner)))
     }
 
     /// Finds the surface under the pointer again after a change of the layout.
@@ -465,10 +583,13 @@ impl State {
             let monitor = &mut self.screens[screen].monitor;
             if monitor.is_fully_visible(&place) && monitor.focused() != Some(&place.window) {
                 monitor.hover(&place.window);
+                self.people[person].layer = None;
                 self.update_windows();
             }
         }
-        let under = self.surface_at(position);
+        // The compositor uses the pointer until the user releases the button.
+        let is_free = self.people[person].press.is_none();
+        let under = self.surface_at(position).filter(|_| is_free);
         let motion = MotionEvent {
             location: position,
             serial: SERIAL_COUNTER.next_serial(),
@@ -496,11 +617,22 @@ impl State {
             return;
         }
         self.update_pointer(person);
-        if !pointer.is_grabbed() && event.state() == ButtonState::Pressed {
+        let front = self.layer_at(pointer.current_location(), &FRONT);
+        let front = front.map(|(layer, ..)| layer);
+        let is_new = !pointer.is_grabbed() && event.state() == ButtonState::Pressed;
+        if is_new {
+            let position = pointer.current_location();
+            let is_empty = front.is_none() && self.window_at(position).is_none();
+            let back = self.layer_at(position, &BACK).filter(|_| is_empty);
+            let clicked = front.clone().or(back.map(|(layer, ..)| layer));
+            self.click_layer(person, clicked);
+        }
+        let is_overview = self.is_overview() && front.is_none();
+        if is_new {
             let has_mod = has_mod(&keyboard.modifier_state(), self.backend.is_nested());
             let position = pointer.current_location();
             let window = self.window_at(position).map(|place| place.window);
-            if is_left && (self.is_overview() || (has_mod && window.is_some())) {
+            if is_left && (is_overview || (has_mod && window.is_some())) {
                 self.people[person].press = Some(Press {
                     window,
                     position,
@@ -510,7 +642,7 @@ impl State {
             }
         }
         // The overview has no use for the other buttons.
-        if !pointer.is_grabbed() && self.is_overview() {
+        if !pointer.is_grabbed() && is_overview {
             return;
         }
         if event.state() == ButtonState::Pressed
@@ -539,13 +671,16 @@ impl State {
         let keyboard = seat.get_keyboard().expect("each seat has a keyboard");
         let modifiers = keyboard.modifier_state();
         let is_nested = self.backend.is_nested();
-        if self.is_overview() && event.source() == AxisSource::Wheel {
+        // The bar uses the wheel too.
+        let front = self.layer_at(pointer.current_location(), &FRONT);
+        let is_overview = self.is_overview() && front.is_none();
+        if is_overview && event.source() == AxisSource::Wheel {
             let steps = |axis| event.amount_v120(axis).unwrap_or_default() / 120.0;
             self.overview_wheel(person, steps(Axis::Horizontal), steps(Axis::Vertical));
             return;
         }
         let is_gesture = is_nested && (modifiers.alt || self.people[person].gesture.is_some());
-        if event.source() != AxisSource::Wheel && (is_gesture || self.is_overview()) {
+        if event.source() != AxisSource::Wheel && (is_gesture || is_overview) {
             let scale = if is_nested { FINGER_SCALE } else { 1.0 };
             // The numbers are the movement of the view, and the fingers go the other way.
             let amount = |axis| -event.amount(axis).unwrap_or_default() * scale;
@@ -625,7 +760,7 @@ impl State {
                 monitor.pinch_update((*distance / PINCH_DISTANCE).exp2(), now);
             }
             Gesture::Overview => self.overview_update(y),
-            Gesture::App => return,
+            Gesture::Launchpad | Gesture::Done | Gesture::App => return,
         }
         self.update_windows();
     }
@@ -717,7 +852,7 @@ impl State {
                 self.overview_update(movement.1);
                 self.backend.request_redraw(None);
             }
-            Some(Gesture::Pinch(_)) | None => {}
+            Some(Gesture::Pinch(_) | Gesture::Launchpad | Gesture::Done) | None => {}
         }
     }
 
@@ -748,7 +883,10 @@ impl State {
             monitor.pinch_begin(now);
             Gesture::Pinch(0.0)
         } else if fingers == 4 {
-            return;
+            if !self.has_shell {
+                return;
+            }
+            Gesture::Launchpad
         } else {
             let begin = GesturePinchBeginEvent {
                 serial: SERIAL_COUNTER.next_serial(),
@@ -774,7 +912,13 @@ impl State {
                 let pointer = pointer.expect("each seat has a pointer");
                 pointer.gesture_pinch_update(self, update);
             }
-            Some(Gesture::Swipe | Gesture::Overview) | None => {}
+            Some(Gesture::Launchpad) => {
+                if update.scale < LAUNCHPAD_SCALE {
+                    self.people[person].gesture = Some(Gesture::Done);
+                    self.ask_core(Action::Launchpad);
+                }
+            }
+            Some(Gesture::Swipe | Gesture::Overview | Gesture::Done) | None => {}
         }
     }
 
@@ -835,6 +979,11 @@ mod tests {
             Some(Key::CloseOverview)
         );
         assert_eq!(overview_key(&logo, Keysym::Left), None);
+        let space = core_key(&logo, false, Keysym::space);
+        assert_eq!(space, Some(Key::Core(Action::Launchpad)));
+        assert_eq!(core_key(&logo, true, Keysym::space), None);
+        assert!(core_key(&ModifiersState::default(), false, Keysym::XF86_AudioMute).is_some());
+        assert_eq!(core_key(&ModifiersState::default(), false, Keysym::a), None);
         assert_eq!(key(&alt, true, Keysym::h), Some(Key::Focus(Side::Left)));
         assert_eq!(
             key(&with_ctrl, true, Keysym::l),

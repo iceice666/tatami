@@ -2,9 +2,11 @@
 //!
 //! There can be more than one screen and more than one seat. Each seat controls one screen.
 
+mod control;
 mod cursor;
 mod handlers;
 mod input;
+mod layer;
 mod monitor;
 mod motion;
 mod nested;
@@ -12,6 +14,7 @@ mod render;
 mod tty;
 mod workspace;
 
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,15 +24,18 @@ use smithay::backend::renderer::ImportMemWl;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::desktop::space::SpaceElement;
 use smithay::desktop::utils::send_frames_surface_tree;
-use smithay::desktop::{PopupManager, Window};
+use smithay::desktop::{LayerSurface, PopupManager, Window};
 use smithay::input::keyboard::{Keycode, ModifiersState, XkbConfig};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::reexports::calloop::{EventLoop, Interest, LoopSignal, Mode, PostAction};
+use smithay::reexports::calloop::{
+    EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
+};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as WindowState;
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeMode;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle};
@@ -46,6 +52,8 @@ use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
+use smithay::wayland::shell::kde::decoration::KdeDecorationState;
+use smithay::wayland::shell::wlr_layer::WlrLayerShellState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
@@ -53,15 +61,25 @@ use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::socket::ListeningSocketSource;
 use smithay::wayland::viewporter::ViewporterState;
 
+use self::control::{Socket, Watchers};
 use self::cursor::Cursor;
+use self::layer::LayerPlace;
 use self::monitor::{Monitor, Placement, Rect};
 use self::nested::Nested;
 use self::tty::Tty;
+use crate::action::SCRATCH_WORKSPACE;
+use crate::compositor::remote;
+use crate::ipc;
 use crate::theme::Theme;
 
 /// The apps that are not visible still get this many frames, because some apps wait for a frame
 /// before they continue.
 const HIDDEN_FRAME: Duration = Duration::from_millis(995);
+
+/// The time before the core or the shell starts again.
+const RESTART_DELAY: Duration = Duration::from_secs(1);
+/// The workspaces that are always there. The core hides the window of lazygit on the last one.
+const WORKSPACES: [&str; 2] = ["home", SCRATCH_WORKSPACE];
 
 /// An output, and the workspaces on it.
 struct Screen {
@@ -91,8 +109,13 @@ impl Screen {
 /// What a screen shows at one time.
 struct Scene {
     placements: Vec<Placement<Window>>,
+    /// The bars and the menus in front of the windows, and the surfaces behind them.
+    front: Vec<LayerPlace>,
+    back: Vec<LayerPlace>,
     /// The workspaces, if they do not fill the screen.
     rows: Vec<(u64, Rect)>,
+    /// The size of the workspaces, as a part of the size of the screen.
+    zoom: f64,
     /// The place where the dragged window goes.
     mark: Option<Rect>,
     /// Whether the next frame is different.
@@ -140,15 +163,23 @@ struct Person {
     press: Option<input::Press>,
     /// The movement of the wheel in the overview, until there is one step.
     wheel: (f64, f64),
+    /// The bar or menu that got the keyboard with a click.
+    layer: Option<LayerSurface>,
 }
 
 struct State {
     display: DisplayHandle,
     clock: Clock<Monotonic>,
     signal: LoopSignal,
+    events: LoopHandle<'static, Self>,
     /// The name of the Wayland socket for the apps.
     socket: String,
+    /// The socket for the core.
+    control: Socket,
+    watchers: Watchers,
     command: Vec<String>,
+    /// Whether the compositor also starts the core and the shell.
+    has_shell: bool,
     theme: Theme,
 
     screens: Vec<Screen>,
@@ -156,6 +187,12 @@ struct State {
     /// The windows that have no content yet.
     new_windows: Vec<Window>,
     popups: PopupManager,
+    /// The layer surfaces that have content.
+    visible_layers: Vec<LayerSurface>,
+    /// The size of a new window and the surface with the keyboard, after the last change.
+    last_layers: Option<((f64, f64), Option<LayerSurface>)>,
+    /// The timer that repeats the action of a key.
+    repeat: Option<RegistrationToken>,
     cursor: Cursor,
     backend: Backend,
     dmabuf: (DmabufState, DmabufGlobal),
@@ -168,12 +205,14 @@ struct State {
 struct Protocols {
     compositor: CompositorState,
     xdg_shell: XdgShellState,
+    layer_shell: WlrLayerShellState,
     shm: ShmState,
     seats: SeatState<State>,
     data_device: DataDeviceState,
     primary_selection: PrimarySelectionState,
     _outputs: OutputManagerState,
     _decoration: XdgDecorationState,
+    kde_decoration: KdeDecorationState,
     _viewporter: ViewporterState,
     _fractional_scale: FractionalScaleManagerState,
     _cursor_shape: CursorShapeManagerState,
@@ -186,12 +225,14 @@ impl Protocols {
         Self {
             compositor: CompositorState::new_v6::<State>(display),
             xdg_shell: XdgShellState::new::<State>(display),
+            layer_shell: WlrLayerShellState::new::<State>(display),
             shm: ShmState::new::<State>(display, Vec::new()),
             seats: SeatState::new(),
             data_device: DataDeviceState::new::<State>(display),
             primary_selection: PrimarySelectionState::new::<State>(display),
             _outputs: OutputManagerState::new_with_xdg_output::<State>(display),
             _decoration: XdgDecorationState::new::<State>(display),
+            kde_decoration: KdeDecorationState::new::<State>(display, KdeMode::Server),
             _viewporter: ViewporterState::new::<State>(display),
             _fractional_scale: FractionalScaleManagerState::new::<State>(display),
             _cursor_shape: CursorShapeManagerState::new::<State>(display),
@@ -213,8 +254,8 @@ impl ClientData for Client {
 }
 
 /// Runs until the user closes the window, or presses Mod+Shift+E.
-pub fn run(command: Vec<String>) -> Result<()> {
-    let mut events: EventLoop<State> = EventLoop::try_new()?;
+pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
+    let mut events: EventLoop<'static, State> = EventLoop::try_new()?;
     let display: Display<State> = Display::new()?;
     let handle = display.handle();
 
@@ -226,7 +267,7 @@ pub fn run(command: Vec<String>) -> Result<()> {
         Backend::Nested(Box::new(nested))
     } else {
         ensure!(
-            !command.is_empty(),
+            has_shell || !command.is_empty(),
             "give the program to start, for example: tatami compositor -- ghostty"
         );
         let (mut tty, sources) = Tty::open(&loop_handle, &handle)?;
@@ -249,10 +290,15 @@ pub fn run(command: Vec<String>) -> Result<()> {
     }
     seat.add_pointer();
 
+    let socket = listen(&events, display)?;
     let mut state = State {
         clock: Clock::new(),
         signal: events.get_signal(),
-        socket: listen(&events, display)?,
+        control: control::listen(&loop_handle, &socket)?,
+        socket,
+        events: loop_handle,
+        watchers: Watchers::default(),
+        has_shell,
         display: handle,
         command,
         theme: Theme::load(),
@@ -264,9 +310,13 @@ pub fn run(command: Vec<String>) -> Result<()> {
             gesture: None,
             press: None,
             wheel: (0.0, 0.0),
+            layer: None,
         }],
         new_windows: Vec::new(),
         popups: PopupManager::default(),
+        visible_layers: Vec::new(),
+        last_layers: None,
+        repeat: None,
         cursor: Cursor::new(backend.is_nested()),
         backend,
         dmabuf,
@@ -290,9 +340,13 @@ pub fn run(command: Vec<String>) -> Result<()> {
     timer.map_err(|error| error.error)?;
 
     tracing::info!("the apps can use WAYLAND_DISPLAY={}", state.socket);
+    if has_shell {
+        state.start_shell();
+    }
     state.start_command();
     events.run(None, &mut state, |state| {
         state.popups.cleanup();
+        state.send_snapshot();
         state.draw_displays();
         if let Err(error) = state.display.flush_clients() {
             tracing::warn!("cannot send events to the apps: {error}");
@@ -330,23 +384,64 @@ impl State {
 
     /// Starts the program of the user in this compositor.
     fn start_command(&self) {
-        let Some((program, arguments)) = self.command.split_first() else {
-            return;
-        };
+        if !self.command.is_empty()
+            && let Err(error) = self.start(&self.command)
+        {
+            tracing::warn!("{error:#}");
+        }
+    }
+
+    /// Starts a program in this compositor.
+    fn start(&self, command: &[String]) -> Result<()> {
+        let (program, arguments) = command.split_first().context("the command is empty")?;
+        let mut process = self.process(program);
+        let child = process.args(arguments).spawn();
+        let mut child = child.with_context(|| format!("cannot start {program}"))?;
+        // The system keeps a process that ended until its parent waits for it.
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    }
+
+    fn process(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(program);
         command
-            .args(arguments)
             .env("WAYLAND_DISPLAY", &self.socket)
+            .env(remote::SOCKET_ENV, &self.control.path)
+            .env(ipc::SOCKET_ENV, self.core_socket())
             .env("XDG_SESSION_TYPE", "wayland")
             // The app must not use the other compositor.
             .env_remove("DISPLAY")
             .env_remove("NIRI_SOCKET");
-        match command.spawn() {
-            Ok(mut child) => {
-                // The system keeps a process that ended until its parent waits for it.
-                std::thread::spawn(move || child.wait());
+        command
+    }
+
+    /// A different path from the core in niri, because both can run at the same time.
+    fn core_socket(&self) -> PathBuf {
+        self.control.path.with_extension("core.sock")
+    }
+
+    /// Starts the core and the shell, and starts them again if they stop. The windows do not depend
+    /// on them.
+    fn start_shell(&self) {
+        let program = match std::env::current_exe() {
+            Ok(program) => program,
+            Err(error) => {
+                tracing::warn!("cannot start the core and the shell: {error}");
+                return;
             }
-            Err(error) => tracing::warn!("cannot start {program}: {error}"),
+        };
+        for name in ["core", "shell"] {
+            let mut command = self.process(&program);
+            command.arg(name);
+            std::thread::spawn(move || {
+                loop {
+                    match command.status() {
+                        Ok(status) => tracing::warn!("the {name} stopped: {status}"),
+                        Err(error) => tracing::warn!("cannot start the {name}: {error}"),
+                    }
+                    std::thread::sleep(RESTART_DELAY);
+                }
+            });
         }
     }
 
@@ -361,6 +456,9 @@ impl State {
 
     /// Sends the sizes and the focus to the windows after a change of the layout.
     fn update_windows(&mut self) {
+        let layers: Vec<_> = (0..self.people.len())
+            .map(|person| self.layer_with_keyboard(person))
+            .collect();
         let monitors = self.people.iter();
         let monitors = monitors.map(|person| &self.screens[person.screen].monitor);
         let focused: Vec<_> = monitors.map(|monitor| monitor.focused().cloned()).collect();
@@ -372,7 +470,10 @@ impl State {
                     window.output_leave(other);
                 }
                 window.with_surfaces(|surface, data| send_scale(&screen.output, surface, data));
-                window.set_activated(focused.iter().flatten().any(|other| other == window));
+                let mut focused = focused.iter().zip(&layers);
+                window.set_activated(
+                    focused.any(|(other, layer)| other.as_ref() == Some(window) && layer.is_none()),
+                );
                 configure(window, width, height);
             }
         }
@@ -381,8 +482,15 @@ impl State {
             let window = window.filter(|_| !self.is_overview());
             let surface = window.as_ref().and_then(Window::toplevel);
             let surface = surface.map(|toplevel| toplevel.wl_surface().clone());
+            let layer = layers[index].as_ref();
+            let surface = layer.map(|layer| layer.wl_surface().clone()).or(surface);
             let keyboard = self.people[index].seat.get_keyboard();
             let keyboard = keyboard.expect("each seat has a keyboard");
+            if let Some(window) = window.filter(|_| layer.is_none())
+                && keyboard.current_focus() != surface
+            {
+                control::set_focus_time(&window, self.now());
+            }
             if keyboard.current_focus() != surface {
                 keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
             }
@@ -406,6 +514,19 @@ impl State {
             screen.monitor.show_overview(show, now);
         }
         self.update_windows();
+        self.update_pointer(0);
+    }
+
+    /// The user continues on this screen. The pointer goes there too.
+    fn go_to_screen(&mut self, index: usize) {
+        if self.people[0].screen == index {
+            return;
+        }
+        self.people[0].screen = index;
+        let area = self.screens[index].area();
+        let pointer = self.people[0].seat.get_pointer();
+        let pointer = pointer.expect("each seat has a pointer");
+        pointer.set_location(area.loc + area.size.downscale(2.0).to_point());
         self.update_pointer(0);
     }
 
@@ -443,12 +564,18 @@ impl State {
                 screen.output = output;
                 screen.is_connected = true;
             }
-            None => self.screens.push(Screen {
-                output,
-                position: Point::default(),
-                is_connected: true,
-                monitor: Monitor::new(1.0, 1.0),
-            }),
+            None => {
+                let mut monitor = Monitor::new(1.0, 1.0);
+                if self.has_shell && self.screens.is_empty() {
+                    monitor.add_named(&WORKSPACES);
+                }
+                self.screens.push(Screen {
+                    output,
+                    position: Point::default(),
+                    is_connected: true,
+                    monitor,
+                });
+            }
         }
         self.arrange_screens();
     }
@@ -462,6 +589,7 @@ impl State {
         let Some(index) = index else {
             return;
         };
+        self.close_layers(output);
         if self.screens.len() == 1 {
             self.screens[index].is_connected = false;
             return;
@@ -473,6 +601,7 @@ impl State {
         for person in &mut self.people {
             person.gesture = None;
             person.press = None;
+            person.layer = None;
             if person.screen == index {
                 person.screen = 0;
             } else if person.screen > index {
@@ -496,6 +625,9 @@ impl State {
             screen.monitor.resize(size.w, size.h, now);
             // The apps get whole numbers for the positions.
             x += size.w.ceil();
+        }
+        for index in 0..self.screens.len() {
+            self.arrange_layers(index);
         }
         for person in &self.people {
             let pointer = person.seat.get_pointer();
@@ -523,7 +655,10 @@ impl State {
         let area = screen.area();
         Scene {
             placements,
+            front: layer::layers_on(&screen.output, &layer::FRONT),
+            back: layer::layers_on(&screen.output, &layer::BACK),
             rows: screen.monitor.rows(now),
+            zoom: screen.monitor.zoom(now),
             mark: screen.monitor.mark(now),
             moves,
             pointer: area.contains(pointer).then(|| pointer - area.loc),
@@ -539,6 +674,9 @@ impl State {
         let always = Some(Duration::ZERO);
         for place in &scene.placements {
             place.window.send_frame(output, now, always, on_screen);
+        }
+        for place in scene.front.iter().chain(&scene.back) {
+            place.surface.send_frame(output, now, always, on_screen);
         }
         if scene.pointer.is_some()
             && let CursorImageStatus::Surface(surface) = self.cursor.image()

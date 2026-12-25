@@ -35,7 +35,10 @@ enum Cmd {
     Shell,
     /// Run the compositor of Tatami: on a console, or in a window of the current compositor
     Compositor {
-        /// The program that starts in the compositor. Mod+T starts it again.
+        /// Also start the core and the shell: the bar, the Launchpad, and the control center
+        #[arg(long)]
+        shell: bool,
+        /// The program that starts in the compositor. Without the shell, Mod+T starts it again.
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -63,7 +66,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Core => core::run(),
         Cmd::Shell => shell::run(),
-        Cmd::Compositor { command } => compositor::tatami::run(command),
+        Cmd::Compositor { shell, command } => compositor::tatami::run(command, shell),
         Cmd::Ctl { action } => ipc::call(&ipc::Request::Action(action)),
         Cmd::NiriConfig { program } => {
             print!("{}", niri_config::generate(&program));

@@ -14,6 +14,7 @@ use crate::action::{self, Action};
 use crate::apps;
 use crate::bar::{self, Bars};
 use crate::compositor::niri::Niri;
+use crate::compositor::remote::Remote;
 use crate::compositor::{Command, Compositor, Snapshot, Workspace};
 use crate::config::{Config, state_dir};
 use crate::ipc::{self, Event, Osd, OsdKind, Reply, Request};
@@ -35,9 +36,11 @@ pub async fn run() -> Result<()> {
     let home = std::env::home_dir()
         .context("the home directory is not known")?
         .canonicalize()?;
-    let compositor = Niri::from_env()?;
-    let listener = listen(&ipc::socket_path()?)?;
-    serve(listener, home, compositor).await
+    if let Some(tatami) = Remote::from_env() {
+        return serve(listen(&ipc::socket_path()?)?, home, tatami).await;
+    }
+    let niri = Niri::from_env()?;
+    serve(listen(&ipc::socket_path()?)?, home, niri).await
 }
 
 fn listen(path: &Path) -> Result<UnixListener> {

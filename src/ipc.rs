@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -98,8 +98,12 @@ pub fn socket_path() -> Result<PathBuf> {
 
 /// Sends a request to the core, and waits for the reply.
 pub fn call(request: &Request) -> Result<()> {
-    let path = socket_path()?;
-    let mut stream = UnixStream::connect(&path).with_context(|| {
+    call_at(&socket_path()?, request)
+}
+
+/// `path` is the socket of the core.
+pub fn call_at(path: &Path, request: &Request) -> Result<()> {
+    let mut stream = UnixStream::connect(path).with_context(|| {
         format!(
             "cannot connect to the core at {}. Is `tatami core` running?",
             path.display()

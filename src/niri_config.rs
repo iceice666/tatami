@@ -1,4 +1,4 @@
-//! Writes the part of the niri configuration that Tatami needs.
+//! The keys that start the actions of Tatami, and the part of the niri configuration for them.
 
 use clap::ValueEnum;
 
@@ -77,6 +77,15 @@ const HARDWARE_KEYS: &[(&str, &str, HardwareKey)] = &[
         HardwareKey::BrightnessDown,
     ),
 ];
+
+/// The action of a key, for the compositor of Tatami. Example: `Mod+Space`.
+pub fn action(key: &str) -> Option<Action> {
+    let is_key = |name: &str| name.eq_ignore_ascii_case(key);
+    let bind = BINDS.iter().find(|bind| is_key(bind.key));
+    let hardware = || HARDWARE_KEYS.iter().find(|(name, ..)| is_key(name));
+    bind.map(|bind| bind.action.clone())
+        .or_else(|| hardware().map(|(.., key)| Action::Key { key: *key }))
+}
 
 /// `program` is the command that starts Tatami.
 pub fn generate(program: &str) -> String {

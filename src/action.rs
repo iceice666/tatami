@@ -24,7 +24,7 @@ use crate::place::{Checkout, Place, workspace_name};
 const CODE_DIR: &str = "code";
 const TERMINAL_APP_ID: &str = "com.mitchellh.ghostty";
 /// Hidden lazygit windows are on this workspace.
-const SCRATCH_WORKSPACE: &str = "scratch";
+pub const SCRATCH_WORKSPACE: &str = "scratch";
 pub const LAZYGIT_APP_ID_PREFIX: &str = "dev.iceice666.lazygit.";
 pub const LAZYGIT_WIDTH: f64 = 90.0;
 pub const LAZYGIT_HEIGHT: f64 = 89.0;

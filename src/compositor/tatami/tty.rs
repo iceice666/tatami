@@ -419,6 +419,7 @@ impl State {
     /// The user went to a different console, or the computer goes to sleep.
     fn pause(&mut self) {
         tracing::info!("the console is not active");
+        self.stop_repeat();
         self.end_gesture(0);
         if let Backend::Tty(tty) = &mut self.backend {
             tty.libinput.suspend();

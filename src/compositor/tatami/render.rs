@@ -16,10 +16,12 @@ use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{Color32F, ImportDma};
 use smithay::desktop::{PopupManager, Window};
 use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Physical, Point, Rectangle};
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufState};
 
 use super::cursor::Cursor;
+use super::layer::LayerPlace;
 use super::monitor::{Placement, Rect};
 use super::{Scene, State};
 use crate::theme::Theme;
@@ -89,6 +91,9 @@ pub fn parts(
     if let Some(pointer) = scene.pointer {
         cursor.add(&mut parts, renderer, pointer, scale);
     }
+    for place in &scene.front {
+        add_layer(&mut parts, renderer, place, Point::default(), scale, 1.0);
+    }
     for place in &scene.placements {
         add_popups(&mut parts, renderer, place, scale);
     }
@@ -116,7 +121,17 @@ pub fn parts(
     shapes
         .rows
         .retain(|id, _| scene.rows.iter().any(|(row, _)| row == id));
+    if scene.rows.is_empty() {
+        for place in &scene.back {
+            add_layer(&mut parts, renderer, place, Point::default(), scale, 1.0);
+        }
+    }
     for (row, rect) in &scene.rows {
+        // In the overview, each workspace shows the wallpaper.
+        for place in &scene.back {
+            let corner = physical(*rect, scale).loc;
+            add_layer(&mut parts, renderer, place, corner, scale, scene.zoom);
+        }
         let id = shapes.rows.entry(*row).or_insert_with(Id::new).clone();
         add_rect(&mut parts, id, *rect, scale, color(theme.surface));
     }
@@ -169,21 +184,68 @@ fn add_popups(
         return;
     };
     let window = physical(place.rect, scale).loc;
-    for (popup, offset) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+    add_popups_of(
+        parts,
+        renderer,
+        toplevel.wl_surface(),
+        window,
+        scale,
+        place.zoom,
+    );
+}
+
+/// `parent` is the position of the surface that the menus belong to.
+fn add_popups_of(
+    parts: &mut Vec<Part>,
+    renderer: &mut GlesRenderer,
+    surface: &WlSurface,
+    parent: Point<i32, Physical>,
+    scale: f64,
+    zoom: f64,
+) {
+    for (popup, offset) in PopupManager::popups_for_surface(surface) {
         let offset = (offset - popup.geometry().loc).to_f64().to_physical(scale);
-        let corner = window + offset.to_i32_round();
+        let corner = parent + offset.to_i32_round();
         let surface = popup.wl_surface();
-        let kind = Kind::Unspecified;
-        let popup: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-            render_elements_from_surface_tree(renderer, surface, corner, scale, 1.0, kind);
-        parts.extend(popup.into_iter().map(|part| {
-            if place.zoom == 1.0 {
-                Part::from(part)
-            } else {
-                Part::from(RescaleRenderElement::from_element(part, window, place.zoom))
-            }
-        }));
+        add_surface(parts, renderer, surface, corner, parent, scale, zoom);
     }
+}
+
+/// Everything becomes smaller toward the point `origin`.
+fn add_surface(
+    parts: &mut Vec<Part>,
+    renderer: &mut GlesRenderer,
+    surface: &WlSurface,
+    corner: Point<i32, Physical>,
+    origin: Point<i32, Physical>,
+    scale: f64,
+    zoom: f64,
+) {
+    let kind = Kind::Unspecified;
+    let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+        render_elements_from_surface_tree(renderer, surface, corner, scale, 1.0, kind);
+    parts.extend(surfaces.into_iter().map(|part| {
+        if zoom == 1.0 {
+            Part::from(part)
+        } else {
+            Part::from(RescaleRenderElement::from_element(part, origin, zoom))
+        }
+    }));
+}
+
+/// `origin` is the corner of the screen, or of a workspace in the overview.
+fn add_layer(
+    parts: &mut Vec<Part>,
+    renderer: &mut GlesRenderer,
+    place: &LayerPlace,
+    origin: Point<i32, Physical>,
+    scale: f64,
+    zoom: f64,
+) {
+    let surface = place.surface.wl_surface();
+    let corner = origin + place.corner.to_f64().to_physical_precise_round(scale);
+    add_popups_of(parts, renderer, surface, corner, scale, zoom);
+    add_surface(parts, renderer, surface, corner, origin, scale, zoom);
 }
 
 /// A window can be larger than its tile until the app draws the new size.

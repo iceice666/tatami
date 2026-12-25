@@ -1,6 +1,7 @@
 //! The interface between the core and the compositor.
 
 pub mod niri;
+pub mod remote;
 pub mod tatami;
 
 use std::future::Future;
@@ -10,13 +11,13 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub workspaces: Vec<Workspace>,
     pub windows: Vec<Window>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     pub id: u64,
     /// The position on the output. It starts at 1.
@@ -28,7 +29,7 @@ pub struct Workspace {
     pub focused: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {
     pub id: u64,
     pub app_id: Option<String>,
@@ -61,7 +62,7 @@ impl Snapshot {
 }
 
 /// A connected screen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
     /// The name of the connector, for example `HDMI-A-1`.
     pub name: String,
@@ -92,7 +93,7 @@ impl Output {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
     NameWorkspace {
         workspace: u64,

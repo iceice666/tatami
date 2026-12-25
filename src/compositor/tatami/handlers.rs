@@ -15,11 +15,10 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client as WaylandClient, Resource};
-use smithay::utils::{Rectangle, Serial};
+use smithay::utils::{Logical, Point, Rectangle, Serial};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, get_parent, is_sync_subsurface,
-    with_states,
+    CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface, with_states,
 };
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::fractional_scale::{FractionalScaleHandler};
@@ -31,6 +30,7 @@ use smithay::wayland::selection::data_device::{
 use smithay::wayland::selection::primary_selection::{
     PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
 };
+use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
@@ -38,7 +38,8 @@ use smithay::wayland::shell::xdg::{
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::tablet_manager::TabletSeatHandler;
 
-use super::{Backend, Client, State, configure, find, send_scale};
+use super::layer::root_of;
+use super::{Backend, Client, Screen, State, configure, find, send_scale};
 
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -57,15 +58,13 @@ impl CompositorHandler for State {
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
         if !is_sync_subsurface(surface) {
-            let mut root = surface.clone();
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
-            }
+            let root = root_of(surface);
             if let Some(window) = self.window(&root) {
                 window.on_commit();
             }
         }
         self.show_or_hide(surface);
+        self.commit_layer(surface);
         self.popups.commit(surface);
         if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface)
             && !popup.is_initial_configure_sent()
@@ -81,10 +80,7 @@ impl State {
     /// Draws the screen with this surface again. A surface that is not in a window can be anywhere,
     /// for example the image of the pointer.
     fn redraw_surface(&mut self, surface: &WlSurface) {
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
-        }
+        let mut root = root_of(surface);
         if let Some(popup) = self.popups.find_popup(&root)
             && let Ok(window) = find_popup_root_surface(&popup)
         {
@@ -94,6 +90,8 @@ impl State {
             let mut windows = screen.monitor.windows().map(|(window, _)| window);
             find(&mut windows, &root).is_some()
         });
+        let layer = self.layer(&root);
+        let screen = screen.or_else(|| layer.map(|(index, _)| &self.screens[index]));
         self.backend
             .request_redraw(screen.map(|screen| &screen.output));
     }
@@ -132,40 +130,53 @@ impl State {
         self.update_windows();
     }
 
-    /// The window that gets the keyboard of this seat.
+    /// The surface that gets the keyboard of this seat.
     fn focused_surface(&self, seat: &Seat<Self>) -> Option<WlSurface> {
-        let person = self.people.iter().find(|person| person.seat == *seat)?;
+        let mut people = self.people.iter();
+        let index = people.position(|person| person.seat == *seat)?;
+        if let Some(layer) = self.layer_with_keyboard(index) {
+            return Some(layer.wl_surface().clone());
+        }
+        let person = &self.people[index];
         let window = self.screens[person.screen].monitor.focused()?;
         Some(window.toplevel()?.wl_surface().clone())
     }
 
     /// A new window opens on the screen of the user, so its surfaces get the scale of this screen.
     fn send_first_scale(&self, surface: &WlSurface) {
-        let output = &self.screens[self.people[0].screen].output;
+        let layer = self.layer(&root_of(surface));
+        let screen = layer.map_or(self.people[0].screen, |(screen, _)| screen);
+        let output = &self.screens[screen].output;
         with_states(surface, |data| send_scale(output, surface, data));
     }
 
     /// Moves a menu so that all of it is on the screen.
-    fn place_popup(&self, popup: &PopupSurface) {
+    pub fn place_popup(&self, popup: &PopupSurface) {
         let kind = PopupKind::Xdg(popup.clone());
         let now = self.now();
-        let window = find_popup_root_surface(&kind).ok();
-        let window = window.and_then(|root| self.window(&root));
-        let Some(window) = window else {
+        let Ok(root) = find_popup_root_surface(&kind) else {
             return;
         };
-        for screen in &self.screens {
-            let mut placements = screen.monitor.placements(now).into_iter();
-            let Some(place) = placements.find(|place| place.window == window) else {
-                continue;
-            };
-            let size = screen.size().to_i32_round();
-            let mut area = Rectangle::from_size(size);
-            area.loc -= (place.rect.x as i32, place.rect.y as i32).into();
+        let place = |screen: &Screen, corner: Point<i32, Logical>| {
+            let mut area = Rectangle::from_size(screen.size().to_i32_round());
+            area.loc -= corner;
             area.loc -= get_popup_toplevel_coords(&kind);
             popup.with_pending_state(|state| {
                 state.geometry = state.positioner.get_unconstrained_geometry(area);
             });
+        };
+        if let Some((screen, layer)) = self.layer(&root) {
+            place(&self.screens[screen], layer.corner);
+            return;
+        }
+        let Some(window) = self.window(&root) else {
+            return;
+        };
+        for screen in &self.screens {
+            let mut placements = screen.monitor.placements(now).into_iter();
+            if let Some(window) = placements.find(|place| place.window == window) {
+                place(screen, (window.rect.x as i32, window.rect.y as i32).into());
+            }
         }
     }
 }
@@ -220,8 +231,11 @@ impl XdgShellHandler for State {
         let (Some(keyboard), Some(pointer)) = (seat.get_keyboard(), seat.get_pointer()) else {
             return;
         };
-        // Only the focused window can open such a menu.
-        if self.focused_surface(&seat).as_ref() != Some(&root) {
+        // Only the focused window can open such a menu. A bar can also open one after a click, and
+        // it gets no keys if it does not want the keyboard.
+        let layer = self.layer(&root).map(|(_, place)| place.surface);
+        let wants_keys = layer.is_none_or(|layer| layer.can_receive_keyboard_focus());
+        if wants_keys && self.focused_surface(&seat).as_ref() != Some(&root) {
             if let Err(error) = PopupManager::dismiss_popup(&root, &popup) {
                 tracing::debug!("cannot close a menu: {error}");
             }
@@ -235,12 +249,14 @@ impl XdgShellHandler for State {
             keyboard.is_grabbed() && !keyboard.has_grab(serial) && !keyboard.has_grab(last);
         let has_other_pointer_grab =
             pointer.is_grabbed() && !pointer.has_grab(serial) && !pointer.has_grab(last);
-        if has_other_keyboard_grab || has_other_pointer_grab {
+        if (wants_keys && has_other_keyboard_grab) || has_other_pointer_grab {
             grab.ungrab(PopupUngrabStrategy::All);
             return;
         }
-        keyboard.set_focus(self, grab.current_grab(), serial);
-        keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+        if wants_keys {
+            keyboard.set_focus(self, grab.current_grab(), serial);
+            keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+        }
         pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
     }
 }
@@ -260,6 +276,13 @@ impl XdgDecorationHandler for State {
         if toplevel.is_initial_configure_sent() {
             toplevel.send_configure();
         }
+    }
+}
+
+/// GTK apps use this older protocol to find out that they need no title bar.
+impl KdeDecorationHandler for State {
+    fn kde_decoration_state(&self) -> &KdeDecorationState {
+        &self.protocols.kde_decoration
     }
 }
 
@@ -371,6 +394,7 @@ smithay::delegate_cursor_shape!(State);
 smithay::delegate_data_device!(State);
 smithay::delegate_dmabuf!(State);
 smithay::delegate_fractional_scale!(State);
+smithay::delegate_kde_decoration!(State);
 smithay::delegate_output!(State);
 smithay::delegate_pointer_gestures!(State);
 smithay::delegate_primary_selection!(State);

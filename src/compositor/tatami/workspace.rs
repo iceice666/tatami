@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::motion::Motion;
-use crate::place::Place;
 
 /// The space between the tiles, and around them.
 pub const GAP: f64 = 10.0;
@@ -55,7 +54,8 @@ struct Stop {
 #[derive(Debug)]
 pub struct Workspace<W> {
     pub id: u64,
-    pub place: Place,
+    /// The core finds the project from this name. The names are the same as in niri.
+    pub name: Option<String>,
     pub tiles: Vec<Tile<W>>,
     /// The index of the focused tile. It is 0 if there are no tiles.
     pub focus: usize,
@@ -70,7 +70,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            place: Place::Unbound,
+            name: None,
             tiles: Vec::new(),
             focus: 0,
             view: Motion::Rest(-GAP),
@@ -80,7 +80,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
 
     /// Whether the workspace can go away.
     pub fn is_spare(&self) -> bool {
-        self.tiles.is_empty() && self.place == Place::Unbound
+        self.tiles.is_empty() && self.name.is_none()
     }
 
     pub fn position(&self, window: &W) -> Option<usize> {
@@ -285,13 +285,22 @@ impl<W: Clone + PartialEq> Workspace<W> {
     }
 
     pub fn resize_focused(&mut self, width: f64, output_width: f64, now: Duration) {
-        if self.tiles.is_empty() {
-            return;
+        if let Some(tile) = self.tiles.get(self.focus) {
+            let window = tile.window.clone();
+            self.resize(&window, width, output_width, now);
         }
+    }
+
+    /// Changes the width of a tile. Returns whether the window is in this workspace.
+    pub fn resize(&mut self, window: &W, width: f64, output_width: f64, now: Duration) -> bool {
+        let Some(index) = self.position(window) else {
+            return false;
+        };
         self.rearrange(output_width, now, |row| {
-            row.tiles[row.focus].width = width.clamp(MIN_WIDTH, 1.0);
+            row.tiles[index].width = width.clamp(MIN_WIDTH, 1.0);
             row.show_focus(None, output_width);
         });
+        true
     }
 
     /// Finds the places again after the width of the output changed.

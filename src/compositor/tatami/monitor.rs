@@ -121,6 +121,8 @@ struct Stack {
 pub struct Monitor<W> {
     width: f64,
     height: f64,
+    /// The parts of the height that the bars use, at the top and at the bottom.
+    bars: (f64, f64),
     /// The last workspace is always empty.
     workspaces: Vec<Workspace<W>>,
     active: usize,
@@ -143,6 +145,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
         Self {
             width,
             height,
+            bars: (0.0, 0.0),
             workspaces: vec![Workspace::new()],
             active: 0,
             view: Motion::Rest(0.0),
@@ -154,6 +157,15 @@ impl<W: Clone + PartialEq> Monitor<W> {
             edge: None,
             last_frame: Duration::ZERO,
         }
+    }
+
+    /// Adds workspaces that stay when they are empty. The first one is active.
+    pub fn add_named(&mut self, names: &[&str]) {
+        let rows = names.iter().map(|name| Workspace {
+            name: Some((*name).to_owned()),
+            ..Workspace::new()
+        });
+        self.workspaces.splice(0..0, rows);
     }
 
     pub fn resize(&mut self, width: f64, height: f64, now: Duration) {
@@ -203,7 +215,17 @@ impl<W: Clone + PartialEq> Monitor<W> {
     }
 
     fn tile_height(&self) -> f64 {
-        (self.height - 2.0 * GAP).max(1.0)
+        (self.height - self.bars.0 - self.bars.1 - 2.0 * GAP).max(1.0)
+    }
+
+    /// The distance from the top of a workspace to its tiles.
+    fn tile_top(&self) -> f64 {
+        self.bars.0 + GAP
+    }
+
+    /// Changes the space for the bars. Returns whether it is different from before.
+    pub fn set_bars(&mut self, top: f64, bottom: f64) -> bool {
+        std::mem::replace(&mut self.bars, (top, bottom)) != (top, bottom)
     }
 
     /// The size of a new window.
@@ -230,6 +252,75 @@ impl<W: Clone + PartialEq> Monitor<W> {
         let was_here = rows.any(|row| row.remove(window, width, now).is_some());
         self.tidy(now);
         was_here
+    }
+
+    /// All workspaces, from top to bottom.
+    pub fn workspaces(&self) -> &[Workspace<W>] {
+        &self.workspaces
+    }
+
+    /// The ID of the workspace with the focus.
+    pub fn active_id(&self) -> u64 {
+        self.active().id
+    }
+
+    fn workspace(&mut self, id: u64) -> Option<&mut Workspace<W>> {
+        self.workspaces.iter_mut().find(|row| row.id == id)
+    }
+
+    /// Changes the name of a workspace. Returns whether the workspace is on this output.
+    pub fn set_name(&mut self, id: u64, name: Option<String>, now: Duration) -> bool {
+        let Some(row) = self.workspace(id) else {
+            return false;
+        };
+        row.name = name;
+        self.tidy(now);
+        true
+    }
+
+    /// Goes to a workspace. Returns whether the workspace is on this output.
+    pub fn show_workspace(&mut self, id: u64, now: Duration) -> bool {
+        let Some(index) = self.workspaces.iter().position(|row| row.id == id) else {
+            return false;
+        };
+        self.gesture_end(now);
+        self.go_to(index, now);
+        true
+    }
+
+    /// Goes to a window on any workspace. Returns whether the window is on this output.
+    pub fn show_window(&mut self, window: &W, now: Duration) -> bool {
+        let mut rows = self.workspaces.iter();
+        let Some(row) = rows.position(|row| row.position(window).is_some()) else {
+            return false;
+        };
+        self.gesture_end(now);
+        self.go_to(row, now);
+        self.focus_window(window, now);
+        true
+    }
+
+    /// Takes a window out of its workspace, to give it to a different one.
+    pub fn take(&mut self, window: &W, now: Duration) -> Option<Tile<W>> {
+        let width = self.width;
+        let mut rows = self.workspaces.iter_mut();
+        rows.find_map(|row| row.remove(window, width, now))
+    }
+
+    /// Adds a window at the end of a workspace. The active workspace does not change.
+    pub fn give(&mut self, id: u64, tile: Tile<W>, now: Duration) {
+        let width = self.width;
+        if let Some(row) = self.workspace(id) {
+            row.insert(row.tiles.len(), tile, width, now);
+        }
+        self.tidy(now);
+    }
+
+    /// Changes the width of a window. Returns whether the window is on this output.
+    pub fn set_width(&mut self, window: &W, part: f64, now: Duration) -> bool {
+        let width = self.width;
+        let mut rows = self.workspaces.iter_mut();
+        rows.any(|row| row.resize(window, part, width, now))
     }
 
     /// Keeps one empty workspace at the end, and removes the other empty ones. The number of a
@@ -681,7 +772,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
         };
         let mark = Rect {
             x: stack.left + (start - row.view.value(now)) * stack.zoom,
-            y: self.row_top(&stack, index, now) + GAP * stack.zoom,
+            y: self.row_top(&stack, index, now) + self.tile_top() * stack.zoom,
             width: width * stack.zoom,
             height: self.tile_height() * stack.zoom,
         };
@@ -730,12 +821,12 @@ impl<W: Clone + PartialEq> Monitor<W> {
         let top = self.row_top(&stack, row, now);
         let x = (rect.x - stack.left) / stack.zoom;
         let y = (rect.y - top) / stack.zoom;
-        let width = self.width;
+        let (width, tile_top) = (self.width, self.tile_top());
         let row = &mut self.workspaces[row];
         row.insert_here(index, drag.tile, width, now);
         let place = row.on_screen(index, width, now);
         row.tiles[index].offset = Motion::from_to(x - place, 0.0, 0.0, now);
-        row.tiles[index].lift = Motion::from_to(y - GAP, 0.0, 0.0, now);
+        row.tiles[index].lift = Motion::from_to(y - tile_top, 0.0, 0.0, now);
     }
 
     /// After the drag, the workspace from its start is active again. Returns whether the overview was
@@ -821,7 +912,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
             for (tile_index, tile) in row.tiles.iter().enumerate() {
                 let is_focused = tile_index == row.focus;
                 let x = row.on_screen(tile_index, self.width, now);
-                let y = GAP + tile.lift.value(now);
+                let y = self.tile_top() + tile.lift.value(now);
                 let rect = Rect {
                     x: stack.left + x * stack.zoom,
                     y: top + y * stack.zoom,
@@ -852,6 +943,11 @@ impl<W: Clone + PartialEq> Monitor<W> {
             && rect.x + rect.width > 0.0
             && rect.y < self.height
             && rect.y + rect.height > 0.0
+    }
+
+    /// The size of the workspaces, as a part of the size of the output.
+    pub fn zoom(&self, now: Duration) -> f64 {
+        self.stack(now).zoom
     }
 
     /// The IDs and the places of the visible workspaces, if they do not fill the output.
@@ -1274,5 +1370,45 @@ mod tests {
         rest_and_end(&mut monitor, 7000);
         assert_eq!(monitor.active, 0);
         assert!(monitor.workspaces[1].view.value(ms(12000)) > 0.0);
+    }
+
+    #[test]
+    fn a_bar_makes_the_windows_smaller() {
+        let mut monitor = monitor(&[1]);
+        assert!(monitor.set_bars(40.0, 0.0));
+        assert!(!monitor.set_bars(40.0, 0.0));
+        let rect = rect_of(&monitor, 0, 6000);
+        assert_eq!((rect.y, rect.height), (50.0, 540.0));
+        monitor.show_overview(true, ms(6000));
+        monitor.settle(ms(12000));
+        let rect = rect_of(&monitor, 0, 12000);
+        assert_eq!((rect.y, rect.height), (150.0 + 25.0, 270.0));
+        drag(&mut monitor, 0, (300.0, 500.0), 12000);
+        assert_eq!(rect_of(&monitor, 0, 19000).height, 270.0);
+    }
+
+    #[test]
+    fn the_core_moves_windows_and_names_workspaces() {
+        let mut monitor = monitor(&[2, 1]);
+        let ids: Vec<_> = monitor.workspaces().iter().map(|row| row.id).collect();
+        // The window goes to the other workspace, and the user stays.
+        let tile = monitor.take(&0, ms(6000)).expect("the window is there");
+        monitor.give(ids[1], tile, ms(6000));
+        assert_eq!(windows(&monitor), [vec![1], vec![2, 0], vec![]]);
+        assert_eq!(monitor.active_id(), ids[0]);
+
+        assert!(monitor.show_window(&2, ms(7000)));
+        assert_eq!((monitor.active_id(), monitor.focused()), (ids[1], Some(&2)));
+        assert!(monitor.show_workspace(ids[0], ms(8000)));
+        assert_eq!(monitor.focused(), Some(&1));
+        assert!(!monitor.show_window(&9, ms(8000)) && !monitor.show_workspace(0, ms(8000)));
+
+        // An empty workspace with a name stays, and there is a new empty one after it.
+        assert!(monitor.set_name(ids[2], Some("home".into()), ms(9000)));
+        monitor.settle(ms(15000));
+        assert_eq!(windows(&monitor), [vec![1], vec![2, 0], vec![], vec![]]);
+        assert!(monitor.set_name(ids[2], None, ms(16000)));
+        monitor.settle(ms(17000));
+        assert_eq!(windows(&monitor), [vec![1], vec![2, 0], vec![]]);
     }
 }

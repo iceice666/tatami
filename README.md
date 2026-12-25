@@ -191,11 +191,14 @@ Tatami will replace niri with its own compositor. It is not complete, but you ca
 niri. You do not need to log out of niri:
 
 1. Press `Ctrl+Alt+F3` to go to a different console, and log in.
-2. Start the compositor with one terminal:
+2. Start the compositor together with the core and the shell:
 
    ```sh
-   tatami compositor -- ghostty --gtk-single-instance=false 2> /tmp/tatami-compositor.log
+   dbus-run-session tatami compositor --shell 2> /tmp/tatami-compositor.log
    ```
+
+   `dbus-run-session` gives the compositor its own D-Bus session. Without it, some apps open their
+   windows in niri, and the notifications go to the core in niri.
 
 3. Press `Mod+Shift+E` to stop it. Then press `Ctrl+Alt+F1` to go back to niri. The number of the
    console can be different.
@@ -210,6 +213,7 @@ niri. You do not need to log out of niri:
 | Move the window in its workspace | Drag it in the overview, or drag it with Mod | `Mod+Ctrl+H`, `Mod+Ctrl+L` |
 | Move the window to a different workspace | The same | `Mod+Ctrl+J`, `Mod+Ctrl+K` |
 | Change the width of the window | Mod and a pinch with two fingers | `Mod+-`, `Mod+=` |
+| Open the Launchpad | Four fingers that come together | `Mod+Space` |
 
 To drag on the touchpad, tap, and then move the finger immediately. A mark shows where the window
 will go: between two windows, or between two workspaces, which makes a new workspace. Near an edge of
@@ -219,14 +223,20 @@ The overview stays open after a drag. Tap a window or press `Esc` to close it. W
 outside the overview, the view is small only during the drag, and then goes back to the same
 workspace. In the overview, two fingers also scroll.
 
-`Mod+T` starts the command again, and `Mod+Q` closes the window. When you remove a display, its
-windows go to a different display. The bar, the Launchpad, floating windows, and X11 apps do not work
-in this compositor yet.
+The other keys of Tatami are the same as in niri, and `Mod+Q` closes the window. When you remove a
+display, its windows go to a different display. If the core or the shell stops, the compositor starts
+it again, and the windows stay.
 
-The same command also works in a window of niri. niri uses the swipes with three fingers itself, and
+You can also start one program without the shell: `tatami compositor -- ghostty`. `Mod+T` starts it
+again.
+
+These things do not work in this compositor yet: input methods, floating windows, the lock screen,
+screen capture and the mirror, changes of the resolution, and X11 apps.
+
+The compositor also works in a window of niri. niri uses the swipes with three fingers itself, and
 does not send them to a window. In the window, Mod is Alt, and two fingers do the operations: together
 with Alt, they go to a window or workspace. With Alt+Shift, they open the overview. With Alt+Ctrl,
-they change the width of the window.
+they change the width of the window. `Alt+J` goes to a workspace, and does not start `just`.
 
 ## Installation
 
