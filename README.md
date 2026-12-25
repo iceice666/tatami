@@ -4,7 +4,7 @@ Tatami is a personal desktop environment in one Rust binary. It runs on
 [niri](https://github.com/niri-wm/niri).
 
 These parts are implemented: the core, the message that shows the project after each workspace
-switch, and the Launchpad.
+switch, the Launchpad, the control center, and the control of an external display.
 
 ## Processes
 
@@ -33,6 +33,8 @@ because all Ghostty windows are in one process.
 | Key | Action |
 |---|---|
 | Mod+Space | Opens or closes the Launchpad. |
+| Mod+A | Opens or closes the control center. |
+| Mod+P | Opens or closes the menu for an external display. |
 | Mod+T | Opens a terminal in the project directory. |
 | Alt+G | Shows or hides lazygit. Hidden windows are on the workspace `scratch`. |
 | Alt+J | Shows the `just` recipes in fuzzel, and runs the selected recipe. |
@@ -83,6 +85,60 @@ Tatami does not close a worktree that has uncommitted changes, or that has no br
 a question before it closes, Tatami waits 30 seconds for your answer. Git also deletes the ignored
 files in the worktree, for example `target/` or `.env`. The branch stays.
 
+## Control center
+
+The first page has the switches and the sliders. The arrow next to an item opens a page with more
+settings. The control center shows only the parts that the computer has.
+
+| Part | Source |
+|---|---|
+| Wi-Fi | NetworkManager |
+| Bluetooth | BlueZ |
+| Sound, and the volume of each app | PipeWire or PulseAudio |
+| Media | The players with MPRIS |
+| Battery | UPower |
+| Power mode | `org.freedesktop.UPower.PowerProfiles`, for example from tlp-pd |
+| Tailscale | The local API of `tailscaled` |
+| Dark style | darkman |
+| Do not disturb | The dconf key of AstalNotifd |
+
+Tab and the arrow keys select an item. Left and Right change a slider. Enter activates the item. Esc
+goes back or closes the panel. A click outside the panel also closes it.
+
+An item is less visible until the system confirms the change. If a change is not possible, the reason
+is below the item. Tatami keeps a password only until it sends the password to NetworkManager.
+
+For a Wi-Fi network with an account, such as eduroam, write the domain of the login server. Without
+the domain, a false network with the same name can read your login. Tatami supports only PEAP with
+MSCHAPv2.
+
+`tailscaled` allows only root and one selected user to change its state. To select your user, run
+`sudo tailscale set --operator=$USER`.
+
+## External display
+
+When you connect a display for the first time, it shows only the wallpaper, and a menu opens. Tatami
+remembers the mode, the resolution, and the scale of each display. It uses them again the next time.
+
+| Mode | Function |
+|---|---|
+| Laptop only | The external display is off. |
+| Mirror | The external display shows the laptop screen. |
+| Extend | The external display has its own workspaces. |
+| External only | The laptop screen is off. |
+
+In the modes "Mirror" and "Extend", the menu has more tools:
+
+- "Presentation mode" turns on "Do not disturb", and prevents the lock and the sleep of an idle
+  computer.
+- "Black screen" makes the external display black. The laptop screen does not change.
+- "Freeze" keeps the current picture on the external display. It needs the mode "Mirror".
+- "Show a part" shows only the area that you select. It needs the mode "Mirror".
+- "Play the sound on the display" changes the sound output.
+
+When you disconnect the display, Tatami turns on the laptop screen. It also restores the sound output
+and "Do not disturb".
+
 ## Installation
 
 Add this repository to the flake inputs, and import `homeModules.default`:
@@ -100,8 +156,8 @@ workspace "scratch"
 include "tatami.kdl"
 ```
 
-`ghostty`, `lazygit`, `just`, `direnv`, and `fuzzel` must be in the `PATH` of the systemd user
-session.
+`ghostty`, `lazygit`, `just`, `direnv`, `fuzzel`, `wl-mirror`, `slurp`, and `dconf` must be in the
+`PATH` of the systemd user session.
 
 ## Colors
 

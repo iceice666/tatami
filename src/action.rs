@@ -67,6 +67,10 @@ pub enum Action {
         #[arg(value_parser = absolute)]
         path: PathBuf,
     },
+    /// Open or close the control center
+    ControlCenter,
+    /// Open or close the menu for an external display
+    Projection,
     /// Let direnv load an `.envrc` file with this content. Only the shell uses this action.
     #[command(skip)]
     AllowEnvrc { path: PathBuf, content: String },
@@ -138,6 +142,8 @@ pub async fn run(action: Action, context: &Context, compositor: &impl Compositor
             worktree::create(&repo, &branch, context, compositor).await
         }
         Action::CloseWorktree { path } => worktree::close(&path, context, compositor).await,
+        Action::ControlCenter => context.send(Event::ControlCenter(context.output())),
+        Action::Projection => context.send(Event::Projection(context.output())),
         Action::AllowEnvrc { path, content } => worktree::allow_envrc(&path, &content).await,
     }
 }
@@ -490,6 +496,10 @@ mod tests {
         async fn run(&self, command: Command) -> Result<()> {
             self.0.lock().unwrap().push(command);
             Ok(())
+        }
+
+        async fn outputs(&self) -> Result<Vec<crate::compositor::Output>> {
+            unreachable!()
         }
     }
 

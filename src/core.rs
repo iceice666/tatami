@@ -16,6 +16,8 @@ use crate::config::{Config, state_dir};
 use crate::ipc::{self, Event, Osd, OsdKind, Reply, Request};
 use crate::layout::Layout;
 use crate::place::Place;
+use crate::projection;
+use crate::system::{Control, Services, State, System};
 
 /// A request that has one reply.
 type Call = (Request, oneshot::Sender<Reply>);
@@ -46,12 +48,22 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
     // Fill the icon cache, so that the Launchpad opens quickly the first time.
     tokio::task::spawn_blocking(apps::list);
 
+    let compositor = Arc::new(compositor);
+    let live = watch::Sender::default();
+    let services = Services::start(State::default());
+    let projection = projection::start(
+        compositor.clone(),
+        services.clone(),
+        events.clone(),
+        live.subscribe(),
+        state_dir(&home).join("displays.json"),
+    );
     let mut core = Core {
         home,
-        compositor: Arc::new(compositor),
+        compositor,
         events: events.clone(),
         snapshot: Snapshot::default(),
-        live: watch::Sender::default(),
+        live,
         shown: None,
     };
 
@@ -66,13 +78,21 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
                 Request::SaveLayout(layout) => {
                     let _ = reply.send(core.save(&layout));
                 }
+                Request::Control(control) => {
+                    let (services, projection) = (services.clone(), projection.clone());
+                    // A control can wait for a device or for the user.
+                    tokio::spawn(async move {
+                        let _ = reply.send(run_control(control, &services, &projection).await);
+                    });
+                }
                 Request::Subscribe => unreachable!("serve_client handles this request"),
             },
             client = listener.accept() => {
                 let (stream, _) = client?;
                 let (calls, events) = (calls.clone(), events.clone());
+                let system = services.state.subscribe();
                 tokio::spawn(async move {
-                    if let Err(error) = serve_client(stream, calls, events).await {
+                    if let Err(error) = serve_client(stream, calls, events, system).await {
                         tracing::debug!("a client disconnected: {error:#}");
                     }
                 });
@@ -85,6 +105,7 @@ async fn serve_client(
     stream: UnixStream,
     calls: mpsc::Sender<Call>,
     events: broadcast::Sender<Event>,
+    mut system: watch::Receiver<System>,
 ) -> Result<()> {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
@@ -92,13 +113,24 @@ async fn serve_client(
     match serde_json::from_str(&line)? {
         Request::Subscribe => {
             let mut events = events.subscribe();
+            // Send the current state first.
+            system.mark_changed();
             loop {
-                match events.recv().await {
-                    Ok(event) => write_line(&mut stream, &event).await?,
-                    // The client is slow. It continues with the next event.
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                }
+                let event = tokio::select! {
+                    // The menus need the newest state, so this has the priority.
+                    biased;
+                    changed = system.changed() => {
+                        changed?;
+                        Event::System(Box::new(system.borrow_and_update().clone()))
+                    }
+                    event = events.recv() => match event {
+                        Ok(event) => event,
+                        // The client is slow. It continues with the next event.
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    },
+                };
+                write_line(&mut stream, &event).await?;
             }
         }
         request => {
@@ -107,6 +139,23 @@ async fn serve_client(
             write_line(&mut stream, &reply.await?).await
         }
     }
+}
+
+async fn run_control(
+    control: Control,
+    services: &Services,
+    projection: &projection::Handle,
+) -> Reply {
+    let name = format!("{control:?}");
+    let result = match control {
+        Control::Projection(control) => projection.run(control).await,
+        control => services.run(control).await,
+    };
+    result.map_err(|error| {
+        let message = format!("{error:#}");
+        tracing::info!("{name} failed: {message}");
+        message
+    })
 }
 
 async fn write_line(
@@ -194,7 +243,7 @@ fn workspace_osd(workspace: &Workspace, home: &Path) -> Osd {
         Place::Unbound => (format!("Workspace {}", workspace.index), None),
     };
     Osd {
-        kind: OsdKind::Workspace,
+        kind: OsdKind::Info,
         title,
         detail,
         output: workspace.output.clone(),
@@ -204,7 +253,7 @@ fn workspace_osd(workspace: &Workspace, home: &Path) -> Osd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compositor::Command;
+    use crate::compositor::{Command, Output};
     use crate::git::tests::golem;
 
     struct Nothing;
@@ -215,6 +264,10 @@ mod tests {
         }
 
         async fn run(&self, _: Command) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn outputs(&self) -> Result<Vec<Output>> {
             unreachable!()
         }
     }

@@ -29,6 +29,16 @@ const BINDS: &[Bind] = &[
         title: "Run just recipe",
         action: Action::Just,
     },
+    Bind {
+        key: "Mod+A",
+        title: "Open control center",
+        action: Action::ControlCenter,
+    },
+    Bind {
+        key: "Mod+P",
+        title: "Open projection menu",
+        action: Action::Projection,
+    },
 ];
 
 /// `program` is the command that starts Tatami.
@@ -61,6 +71,12 @@ window-rule {{
     default-column-width {{ proportion {width:?}; }}
     default-window-height {{ proportion {height:?}; }}
 }}
+
+// The mirror on a projector must not take the focus from the laptop.
+window-rule {{
+    match app-id=r#"^at\.yrlf\.wl_mirror$"#
+    open-focused false
+}}
 "##
     )
 }
@@ -71,6 +87,8 @@ fn subcommand(action: &Action) -> &'static str {
         Action::Lazygit => "lazygit",
         Action::Just => "just",
         Action::Launchpad => "launchpad",
+        Action::ControlCenter => "control-center",
+        Action::Projection => "projection",
         _ => unreachable!("no key starts this action"),
     }
 }

@@ -8,8 +8,10 @@ mod ipc;
 mod layout;
 mod niri_config;
 mod place;
+mod projection;
 mod projects;
 mod shell;
+mod system;
 mod theme;
 
 use anyhow::Result;

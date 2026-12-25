@@ -4,12 +4,15 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use niri_ipc::socket::{SOCKET_PATH_ENV, Socket};
 use niri_ipc::state::{EventStreamState, EventStreamStatePart};
-use niri_ipc::{Action, Reply, Request, Response, SizeChange, WorkspaceReferenceArg};
+use niri_ipc::{
+    Action, ConfiguredMode, ModeToSet, OutputAction, Reply, Request, Response, ScaleToSet,
+    SizeChange, WorkspaceReferenceArg,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
-use super::{Command, Compositor, Snapshot, Window, Workspace};
+use super::{Command, Compositor, Output, Resolution, Snapshot, Window, Workspace};
 
 pub struct Niri {
     socket: PathBuf,
@@ -22,6 +25,17 @@ impl Niri {
         Ok(Self {
             socket: socket.into(),
         })
+    }
+
+    async fn request(&self, request: Request) -> Result<Response> {
+        let mut stream = BufReader::new(UnixStream::connect(&self.socket).await?);
+        let mut line = serde_json::to_string(&request)?;
+        line.push('\n');
+        stream.write_all(line.as_bytes()).await?;
+        line.clear();
+        stream.read_line(&mut line).await?;
+        serde_json::from_str::<Reply>(&line)?
+            .map_err(|message| anyhow!("niri refused the action: {message}"))
     }
 }
 
@@ -69,18 +83,67 @@ impl Compositor for Niri {
     }
 
     async fn run(&self, command: Command) -> Result<()> {
-        for action in actions(command) {
-            let mut stream = BufReader::new(UnixStream::connect(&self.socket).await?);
-            let mut line = serde_json::to_string(&Request::Action(action))?;
-            line.push('\n');
-            stream.write_all(line.as_bytes()).await?;
-            line.clear();
-            stream.read_line(&mut line).await?;
-            serde_json::from_str::<Reply>(&line)?
-                .map_err(|message| anyhow!("niri refused the action: {message}"))?;
+        for request in requests(command) {
+            self.request(request).await?;
         }
         Ok(())
     }
+
+    async fn outputs(&self) -> Result<Vec<Output>> {
+        let Response::Outputs(outputs) = self.request(Request::Outputs).await? else {
+            bail!("niri sent an unexpected response");
+        };
+        let mut outputs: Vec<_> = outputs.into_values().map(output).collect();
+        outputs.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(outputs)
+    }
+}
+
+fn output(output: niri_ipc::Output) -> Output {
+    let resolutions: Vec<_> = output
+        .modes
+        .iter()
+        .map(|mode| Resolution {
+            width: mode.width,
+            height: mode.height,
+            refresh: mode.refresh_rate,
+        })
+        .collect();
+    Output {
+        resolution: output
+            .current_mode
+            .and_then(|mode| resolutions.get(mode).copied()),
+        enabled: output.logical.is_some(),
+        scale: output
+            .logical
+            .map(|logical| (logical.scale * 100.0).round() as u32),
+        name: output.name,
+        make: output.make,
+        model: output.model,
+        serial: output.serial,
+        resolutions,
+    }
+}
+
+fn requests(command: Command) -> Vec<Request> {
+    let (output, action) = match command {
+        Command::EnableOutput { output, on: true } => (output, OutputAction::On),
+        Command::EnableOutput { output, on: false } => (output, OutputAction::Off),
+        Command::SetResolution { output, resolution } => {
+            let mode = ModeToSet::Specific(ConfiguredMode {
+                width: resolution.width,
+                height: resolution.height,
+                refresh: Some(f64::from(resolution.refresh) / 1000.0),
+            });
+            (output, OutputAction::Mode { mode })
+        }
+        Command::SetScale { output, scale } => {
+            let scale = ScaleToSet::Specific(f64::from(scale) / 100.0);
+            (output, OutputAction::Scale { scale })
+        }
+        command => return actions(command).into_iter().map(Request::Action).collect(),
+    };
+    vec![Request::Output { output, action }]
 }
 
 fn snapshot(state: &EventStreamState) -> Snapshot {
@@ -156,5 +219,8 @@ fn actions(command: Command) -> Vec<Action> {
         ],
         Command::CenterWindow(id) => vec![Action::CenterWindow { id: Some(id) }],
         Command::Spawn(command) => vec![Action::Spawn { command }],
+        Command::EnableOutput { .. } | Command::SetResolution { .. } | Command::SetScale { .. } => {
+            unreachable!("these commands are not actions")
+        }
     }
 }

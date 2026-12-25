@@ -6,6 +6,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -51,6 +52,38 @@ impl Snapshot {
     }
 }
 
+/// A connected screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    /// The name of the connector, for example `HDMI-A-1`.
+    pub name: String,
+    pub make: String,
+    pub model: String,
+    pub serial: Option<String>,
+    pub enabled: bool,
+    pub resolutions: Vec<Resolution>,
+    pub resolution: Option<Resolution>,
+    /// In percent.
+    pub scale: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolution {
+    pub width: u16,
+    pub height: u16,
+    /// In millihertz.
+    pub refresh: u32,
+}
+
+impl Output {
+    /// Whether this is the screen of the laptop.
+    pub fn is_laptop(&self) -> bool {
+        ["eDP", "LVDS", "DSI"]
+            .iter()
+            .any(|kind| self.name.starts_with(kind))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     NameWorkspace {
@@ -77,6 +110,19 @@ pub enum Command {
     /// Starts a program. The compositor is its parent process, so the program continues to run
     /// when the core stops.
     Spawn(Vec<String>),
+    EnableOutput {
+        output: String,
+        on: bool,
+    },
+    SetResolution {
+        output: String,
+        resolution: Resolution,
+    },
+    /// Sets the scale, in percent.
+    SetScale {
+        output: String,
+        scale: u32,
+    },
 }
 
 pub trait Compositor: Send + Sync + 'static {
@@ -85,4 +131,7 @@ pub trait Compositor: Send + Sync + 'static {
     fn watch(&self) -> Result<mpsc::UnboundedReceiver<Snapshot>>;
 
     fn run(&self, command: Command) -> impl Future<Output = Result<()>> + Send;
+
+    /// The connected screens, also the disabled ones.
+    fn outputs(&self) -> impl Future<Output = Result<Vec<Output>>> + Send;
 }

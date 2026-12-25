@@ -11,6 +11,7 @@ use crate::action::Action;
 use crate::apps::App;
 use crate::layout::Layout;
 use crate::projects::Project;
+use crate::system::{Control, System};
 
 pub const SOCKET_ENV: &str = "TATAMI_SOCKET";
 
@@ -20,7 +21,9 @@ pub enum Request {
     Action(Action),
     /// Saves the order of the apps in the Launchpad. The core sends one `Reply`.
     SaveLayout(Layout),
-    /// Sends each `Event` to this client until the client disconnects.
+    /// Changes a system setting. The core sends one `Reply` when the system confirms the change.
+    Control(Control),
+    /// Sends the `System` state and each `Event` to this client until the client disconnects.
     Subscribe,
 }
 
@@ -32,6 +35,12 @@ pub enum Event {
     /// Opens the Launchpad, or closes it if it is open.
     Launchpad(Launchpad),
     AskEnvrc(AskEnvrc),
+    /// The new state of the system services.
+    System(Box<System>),
+    /// Opens the control center on this output, or closes it if it is open.
+    ControlCenter(Option<String>),
+    /// Opens the menu for an external display on this output, or closes it if it is open.
+    Projection(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +72,7 @@ pub struct Osd {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OsdKind {
-    Workspace,
+    Info,
     Error,
 }
 
