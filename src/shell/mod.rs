@@ -339,6 +339,7 @@ fn view_osd(osd: &Osd, theme: Theme) -> Element<'_, Message> {
     )
     .padding([16, 28])
     .style(move |_| container::Style {
+        text_color: Some(theme.text),
         background: Some(theme.surface.scale_alpha(0.94).into()),
         border: Border {
             color: theme.outline.scale_alpha(0.34),
