@@ -14,7 +14,7 @@ use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRender
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmEventTime, DrmNode};
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLContext, EGLDisplay};
-use smithay::backend::input::InputEvent;
+use smithay::backend::input::{InputEvent, Switch, SwitchState, SwitchToggleEvent};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::session::libseat::{LibSeatSession, LibSeatSessionNotifier};
@@ -37,7 +37,7 @@ use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use super::control::resolution_of;
 use super::render::Part;
 use super::{Backend, Scene, State, render};
-use crate::compositor::Resolution;
+use crate::compositor::{Resolution, is_laptop};
 
 /// The first format that the screen can use wins.
 const FORMATS: [Fourcc; 4] = [
@@ -68,8 +68,9 @@ pub struct Tty {
     session: LibSeatSession,
     /// Whether the user, or the time without input, turned off the screens.
     is_off: bool,
-    /// The displays that the user turned off.
+    /// The displays that the user turned off, and the one of the laptop while its lid is closed.
     disabled: Vec<Disabled>,
+    is_lid_closed: bool,
     /// The first output has the picture for the second one.
     pub mirror: Option<(Output, Output)>,
 }
@@ -80,6 +81,8 @@ struct Disabled {
     connector: connector::Info,
     /// It keeps the settings for later.
     output: Output,
+    /// The user wants this display, but the lid of the laptop is closed.
+    by_lid: bool,
 }
 
 /// A connected display.
@@ -195,6 +198,7 @@ impl Tty {
             scanner: DrmScanner::new(),
             is_off: false,
             disabled: Vec::new(),
+            is_lid_closed: false,
             mirror: None,
         };
         let sources = Sources {
@@ -232,8 +236,16 @@ impl Tty {
         }
     }
 
-    pub fn disabled(&self) -> impl Iterator<Item = &Output> {
-        self.disabled.iter().map(|disabled| &disabled.output)
+    /// The displays that show nothing, and whether the user wants them.
+    pub fn disabled(&self) -> impl Iterator<Item = (&Output, bool)> {
+        let disabled = self.disabled.iter();
+        disabled.map(|disabled| (&disabled.output, disabled.by_lid))
+    }
+
+    /// Whether the display of the laptop must be off. niri has the same rule.
+    fn hides_laptop(&self) -> bool {
+        let mut surfaces = self.surfaces.iter();
+        self.is_lid_closed && surfaces.any(|surface| !is_laptop(&surface.output.name()))
     }
 
     fn is_active(&self) -> bool {
@@ -521,6 +533,39 @@ impl State {
         {
             tracing::warn!("cannot turn on {name}: {error:#}");
         }
+        self.follow_lid();
+    }
+
+    fn set_lid(&mut self, is_closed: bool) {
+        if let Backend::Tty(tty) = &mut self.backend
+            && std::mem::replace(&mut tty.is_lid_closed, is_closed) != is_closed
+        {
+            tracing::info!("the lid is {}", if is_closed { "closed" } else { "open" });
+            self.follow_lid();
+        }
+    }
+
+    /// Nobody sees the display of the laptop while its lid is closed. It stays on if it is the only
+    /// one.
+    fn follow_lid(&mut self) {
+        let Backend::Tty(tty) = &self.backend else {
+            return;
+        };
+        let result = if tty.hides_laptop() {
+            let mut names = tty.surfaces.iter().map(|surface| surface.output.name());
+            names
+                .find(|name| is_laptop(name))
+                .map(|name| self.turn_off(&name, true))
+        } else {
+            let mut disabled = tty.disabled.iter();
+            let laptop = disabled.find(|disabled| disabled.by_lid);
+            laptop
+                .map(|laptop| laptop.output.name())
+                .map(|name| self.enable_output(&name, true))
+        };
+        if let Some(Err(error)) = result {
+            tracing::warn!("cannot follow the lid: {error:#}");
+        }
     }
 
     pub fn enable_output(&mut self, name: &str, on: bool) -> Result<()> {
@@ -528,40 +573,62 @@ impl State {
             ensure!(on, "The window of the compositor is always on");
             return Ok(());
         };
+        if tty.surfaces.iter().any(|one| one.output.name() == name) {
+            return if on {
+                Ok(())
+            } else {
+                self.turn_off(name, false)
+            };
+        }
+        let mut disabled = tty.disabled.iter();
+        let index = disabled.position(|disabled| disabled.output.name() == name);
+        let index = index.context("The display is not connected")?;
+        if !on || (is_laptop(name) && tty.hides_laptop()) {
+            tty.disabled[index].by_lid = on;
+            return Ok(());
+        }
+        let old = tty.disabled.remove(index);
+        match tty.connect(&old.connector, old.crtc, Some(&old.output)) {
+            Ok(output) => self.add_screen(output),
+            Err(error) => {
+                tty.disabled.push(old);
+                return Err(error);
+            }
+        }
+        // This can be the display that replaces the one of the laptop.
+        self.follow_lid();
+        Ok(())
+    }
+
+    fn turn_off(&mut self, name: &str, by_lid: bool) -> Result<()> {
+        // The user must always have a screen, also with a closed lid.
+        if let Backend::Tty(tty) = &mut self.backend
+            && tty.surfaces.len() == 1
+            && let Some(laptop) = tty.disabled.iter().position(|disabled| disabled.by_lid)
+        {
+            let laptop = tty.disabled.remove(laptop);
+            let output = tty.connect(&laptop.connector, laptop.crtc, Some(&laptop.output))?;
+            self.add_screen(output);
+        }
+        let Backend::Tty(tty) = &mut self.backend else {
+            return Ok(());
+        };
+        ensure!(tty.surfaces.len() > 1, "One screen must be on");
         let mut surfaces = tty.surfaces.iter();
         let surface = surfaces.find(|surface| surface.output.name() == name);
-        match surface {
-            Some(surface) if !on => {
-                ensure!(tty.surfaces.len() > 1, "One screen must be on");
-                let (crtc, connector) = (surface.crtc, surface.connector.clone());
-                if let Err(error) = surface.drm.with_compositor(|display| display.clear()) {
-                    tracing::warn!("cannot turn off {name}: {error}");
-                }
-                let output = tty.disconnect(crtc).context("the display is gone")?;
-                tty.disabled.push(Disabled {
-                    crtc,
-                    connector,
-                    output: output.clone(),
-                });
-                self.remove_screen(&output);
-            }
-            None => {
-                let mut disabled = tty.disabled.iter();
-                let index = disabled.position(|disabled| disabled.output.name() == name);
-                let index = index.context("The display is not connected")?;
-                if on {
-                    let old = tty.disabled.remove(index);
-                    match tty.connect(&old.connector, old.crtc, Some(&old.output)) {
-                        Ok(output) => self.add_screen(output),
-                        Err(error) => {
-                            tty.disabled.push(old);
-                            return Err(error);
-                        }
-                    }
-                }
-            }
-            Some(_) => {}
+        let surface = surface.context("The display is not connected")?;
+        let (crtc, connector) = (surface.crtc, surface.connector.clone());
+        if let Err(error) = surface.drm.with_compositor(|display| display.clear()) {
+            tracing::warn!("cannot turn off {name}: {error}");
         }
+        let output = tty.disconnect(crtc).context("the display is gone")?;
+        tty.disabled.push(Disabled {
+            crtc,
+            connector,
+            output: output.clone(),
+            by_lid,
+        });
+        self.remove_screen(&output);
         Ok(())
     }
 
@@ -603,6 +670,8 @@ impl State {
         let Backend::Tty(tty) = &mut self.backend else {
             return;
         };
+        // The lid could open in the meantime. If not, libinput sends its event again.
+        tty.is_lid_closed = false;
         if tty.libinput.resume().is_err() {
             tracing::warn!("cannot use the input devices");
         }
@@ -712,6 +781,13 @@ impl State {
             InputEvent::DeviceRemoved { device } => {
                 if let Backend::Tty(tty) = &mut self.backend {
                     tty.keyboards.retain(|keyboard| *keyboard != device);
+                }
+            }
+            // A lid that is closed at the start also sends this event.
+            InputEvent::SwitchToggle { event } => {
+                if SwitchToggleEvent::switch(&event) == Some(Switch::Lid) {
+                    let state = SwitchToggleEvent::state(&event);
+                    self.set_lid(state == SwitchState::On);
                 }
             }
             InputEvent::GestureSwipeUpdate { event } => {

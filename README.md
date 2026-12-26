@@ -260,6 +260,8 @@ swayidle -w timeout 300 'your-lock-command' timeout 600 'tatami ctl screens-off'
 
 A video in a visible window, or the presentation mode, stops this.
 
+While the lid of the laptop is closed and a different display is on, the display of the laptop is off.
+
 The other keys of Tatami are the same as in niri, and `Mod+Q` closes the window. When you remove a
 display, its windows go to a different display. If the core or the shell stops, the compositor starts
 it again, and the windows stay.

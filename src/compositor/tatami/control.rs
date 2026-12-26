@@ -202,7 +202,7 @@ impl State {
         let outputs = screens.map(|screen| describe(&screen.output, true));
         let mut outputs: Vec<_> = outputs.collect();
         if let Backend::Tty(tty) = &self.backend {
-            outputs.extend(tty.disabled().map(|output| describe(output, false)));
+            outputs.extend(tty.disabled().map(|(output, on)| describe(output, on)));
         }
         outputs.sort_by(|a, b| a.name.cmp(&b.name));
         outputs
