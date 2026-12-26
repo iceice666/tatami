@@ -15,6 +15,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::channel::{self, Sender};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 use zbus::fdo::{self, DBusProxy, RequestNameFlags};
@@ -53,6 +54,8 @@ enum Call {
     Start((u64, u64), Source, CursorMode),
     Stop(u64),
     Connect(UnixStream),
+    /// The system or the user ends the program with a signal.
+    Quit,
 }
 
 /// What the compositor tells the portal.
@@ -488,6 +491,7 @@ impl State {
             Call::Windows(reply) => drop(reply.send(self.window_list())),
             Call::Start(ids, source, cursor) => self.start_cast(ids, source, cursor),
             Call::Stop(session) => self.stop_cast(session),
+            Call::Quit => self.signal.stop(),
             Call::Connect(stream) => {
                 let client = Arc::new(Client::default());
                 if let Err(error) = self.display.insert_client(stream, client) {
@@ -564,9 +568,36 @@ pub fn listen(
         .name("bus".into())
         .spawn(move || {
             let _end: mpsc::Sender<()> = end;
-            runtime.block_on(run(Link(sender), notices, awake, socket));
+            runtime.block_on(async {
+                let link = Link(sender);
+                tokio::spawn(quit_after_signal(link.clone()));
+                run(link, notices, awake, socket).await;
+            });
         })?;
     Ok(Listener(listener))
+}
+
+/// The end of the login session also sends a signal. The compositor must then remove its files and its
+/// variables, as it does after Mod+Shift+E.
+async fn quit_after_signal(link: Link) {
+    let signals = [
+        SignalKind::terminate(),
+        SignalKind::interrupt(),
+        SignalKind::hangup(),
+    ];
+    for kind in signals {
+        match signal(kind) {
+            Ok(mut signal) => {
+                let link = link.clone();
+                tokio::spawn(async move {
+                    while signal.recv().await.is_some() {
+                        let _ = link.send(Call::Quit);
+                    }
+                });
+            }
+            Err(error) => tracing::warn!("cannot wait for a signal: {error}"),
+        }
+    }
 }
 
 async fn run(
@@ -581,6 +612,8 @@ async fn run(
         Err(error) => {
             let _ = calls.send(Call::Ready);
             tracing::info!("the apps cannot use D-Bus: {error}");
+            // The signals need this thread until the end.
+            while notices.recv().await.is_some() {}
             return;
         }
     };
@@ -708,6 +741,18 @@ async fn share_environment(bus: &Connection, socket: &str) -> Environment {
         ("XDG_CURRENT_DESKTOP", Some(DESKTOP.to_owned())),
         ("XDG_SESSION_TYPE", Some("wayland".to_owned())),
     ];
+    // Some sessions have no systemd, for example the ones in a test. D-Bus can also change the
+    // variables of systemd, so this must happen first.
+    let old = async {
+        let systemd = systemd(bus).await?;
+        let old: Vec<String> = systemd.get_property("Environment").await?;
+        change_systemd(bus, &new).await?;
+        zbus::Result::Ok(old_values(&new, &old))
+    };
+    let old = old.await.unwrap_or_else(|error| {
+        tracing::debug!("cannot change the environment of systemd: {error}");
+        Vec::new()
+    });
     let variables = new
         .iter()
         .filter_map(|(name, value)| Some((*name, value.as_deref()?)));
@@ -721,17 +766,7 @@ async fn share_environment(bus: &Connection, socket: &str) -> Environment {
     if let Err(error) = result.await {
         tracing::warn!("the services of D-Bus cannot find the compositor: {error}");
     }
-    // Some sessions have no systemd, for example the ones in a test.
-    let old = async {
-        let systemd = systemd(bus).await?;
-        let old: Vec<String> = systemd.get_property("Environment").await?;
-        change_systemd(bus, &new).await?;
-        zbus::Result::Ok(old_values(&new, &old))
-    };
-    old.await.unwrap_or_else(|error| {
-        tracing::debug!("cannot change the environment of systemd: {error}");
-        Vec::new()
-    })
+    old
 }
 
 /// The values of the same variables in the list of systemd.
