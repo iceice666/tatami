@@ -12,6 +12,7 @@ use smithay::backend::input::{
     InputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
     PointerMotionEvent,
 };
+use smithay::desktop::utils::under_from_surface_tree;
 use smithay::desktop::{Window, WindowSurfaceType};
 use smithay::input::keyboard::{FilterResult, Keysym, KeysymHandle, ModifiersState, xkb};
 use smithay::input::pointer::{
@@ -27,10 +28,13 @@ use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 
 use super::layer::{BACK, FRONT};
 use super::monitor::{Monitor, Placement};
+use super::render::content_corner;
 use super::workspace::Side;
 use super::{Backend, State};
 use crate::action::Action;
 use crate::keys::HardwareKey;
+use crate::system::Control;
+use crate::system::session::SessionAction;
 use crate::{ipc, niri_config};
 
 /// Makes the movement of two fingers smaller for the apps.
@@ -70,7 +74,12 @@ enum Key {
     Float,
     /// The focus goes from the floating windows to the row, or back.
     SwitchFocus,
+    /// The window fills the screen, or goes back to its place.
+    Fullscreen,
     Start,
+    /// The core starts the lock screen.
+    Lock,
+    ScreensOff,
     /// The core does this action.
     Core(Action),
     Quit,
@@ -89,6 +98,14 @@ fn has_mod(modifiers: &ModifiersState, is_nested: bool) -> bool {
 
 /// The action of a key together with Mod.
 fn key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Key> {
+    // In a window, the outer compositor uses these keys.
+    if !is_nested && modifiers.logo && modifiers.alt && !modifiers.ctrl && !modifiers.shift {
+        return match symbol {
+            Keysym::l => Some(Key::Lock),
+            Keysym::p => Some(Key::ScreensOff),
+            _ => None,
+        };
+    }
     if !has_mod(modifiers, is_nested) {
         return None;
     }
@@ -96,6 +113,7 @@ fn key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Ke
         return match symbol {
             Keysym::e if !modifiers.ctrl => Some(Key::Quit),
             Keysym::f if !modifiers.ctrl => Some(Key::SwitchFocus),
+            Keysym::m if !modifiers.ctrl => Some(Key::Fullscreen),
             _ => None,
         };
     }
@@ -153,6 +171,15 @@ fn repeats(key: &Key) -> bool {
         }
         _ => false,
     }
+}
+
+/// The lock screen gets the other keys. The end of the session is not here, because the console
+/// behind it can be open.
+fn works_when_locked(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Core(Action::Key { .. }) | Key::Lock | Key::ScreensOff | Key::Console(_)
+    )
 }
 
 /// The keys without Mod in the overview.
@@ -291,6 +318,7 @@ impl State {
             // A menu can have the keyboard in the overview.
             let is_overview = state.is_overview() && state.layer_with_keyboard(person).is_none();
             let has_shell = state.has_shell;
+            let is_locked = state.is_locked();
             let used = &mut state.people[person].used_keys;
             if key_state == KeyState::Released {
                 let count = used.len();
@@ -315,7 +343,8 @@ impl State {
             };
             let action = in_overview.or(action);
             let console = console(handle.modified_sym()).filter(|_| !is_nested);
-            match action.or(console) {
+            let action = action.or(console);
+            match action.filter(|action| !is_locked || works_when_locked(action)) {
                 Some(action) => {
                     used.push(code);
                     FilterResult::Intercept(Some(action))
@@ -357,10 +386,10 @@ impl State {
     }
 
     /// Asks the core to do something. The core shows its errors to the user.
-    fn ask_core(&self, action: Action) {
+    fn ask_core(&self, request: ipc::Request) {
         let path = self.core_socket();
         std::thread::spawn(move || {
-            if let Err(error) = ipc::call_at(&path, &ipc::Request::Action(action)) {
+            if let Err(error) = ipc::call_at(&path, &request) {
                 tracing::warn!("{error:#}");
             }
         });
@@ -370,7 +399,7 @@ impl State {
         let now = self.now();
         self.end_gesture(person);
         if let Key::Core(action) = action {
-            self.ask_core(action);
+            self.ask_core(ipc::Request::Action(action));
             return;
         }
         self.people[person].layer = None;
@@ -391,6 +420,12 @@ impl State {
             Key::Start => self.start_command(),
             Key::Quit => self.signal.stop(),
             Key::Float => monitor.toggle_floating(now),
+            Key::Fullscreen => monitor.toggle_fullscreen(now),
+            Key::Lock => {
+                let lock = Control::Session(SessionAction::Lock);
+                self.ask_core(ipc::Request::Control(lock));
+            }
+            Key::ScreensOff => self.turn_off_screens(),
             Key::SwitchFocus => monitor.switch_focus(now),
             Key::Overview => {
                 self.stop_drag(false);
@@ -419,7 +454,7 @@ impl State {
 
     /// The window at this position.
     fn window_at(&self, position: Point<f64, Logical>) -> Option<Placement<Window>> {
-        if self.layer_at(position, &FRONT).is_some() {
+        if self.is_locked() || self.layer_at(position, &FRONT).is_some() {
             return None;
         }
         let screen = &self.screens[self.screen_at(position)?];
@@ -443,6 +478,17 @@ impl State {
             return Some((surface, corner));
         }
         let screen = &self.screens[self.screen_at(position)?];
+        if self.is_locked() {
+            let root = screen
+                .lock
+                .as_ref()
+                .filter(|lock| lock.alive())?
+                .wl_surface();
+            let (kind, corner) = (WindowSurfaceType::ALL, (0, 0));
+            let position = position - screen.position;
+            let (surface, corner) = under_from_surface_tree(root, position, corner, kind)?;
+            return Some((surface, screen.position + corner.to_f64()));
+        }
         if screen.monitor.is_overview() {
             return None;
         }
@@ -514,6 +560,8 @@ impl State {
             }
             let start = start - corner;
             let monitor = &mut self.screens[screen].monitor;
+            // A window that fills the screen cannot move.
+            monitor.leave_fullscreen(&window, now);
             let is_floating = monitor.is_floating(&window);
             if !monitor.drag_begin(&window, (start.x, start.y), now) {
                 self.people[person].press = None;
@@ -788,7 +836,9 @@ impl State {
             self.overview_wheel(person, steps(Axis::Horizontal), steps(Axis::Vertical));
             return;
         }
-        let is_gesture = is_nested && (modifiers.alt || self.people[person].gesture.is_some());
+        let is_nested_gesture = is_nested && !self.is_locked();
+        let is_gesture =
+            is_nested_gesture && (modifiers.alt || self.people[person].gesture.is_some());
         if event.source() != AxisSource::Wheel && (is_gesture || is_overview) {
             let scale = if is_nested { FINGER_SCALE } else { 1.0 };
             // The numbers are the movement of the view, and the fingers go the other way.
@@ -909,15 +959,16 @@ impl State {
         }
         let pointer = self.people[person].seat.get_pointer();
         let pointer = pointer.expect("each seat has a pointer");
+        let is_locked = self.is_locked();
         let gesture = match fingers {
-            3 => {
+            3 if !is_locked => {
                 let now = self.now();
                 let height = self.pointer_height(person);
                 let monitor = &mut self.screens[self.people[person].screen].monitor;
                 monitor.swipe_begin(height, now);
                 Gesture::Swipe
             }
-            4 => {
+            4 if !is_locked => {
                 self.overview_begin(person);
                 return;
             }
@@ -986,12 +1037,13 @@ impl State {
         let pointer = seat.get_pointer().expect("each seat has a pointer");
         let keyboard = seat.get_keyboard().expect("each seat has a keyboard");
         let has_mod = has_mod(&keyboard.modifier_state(), self.backend.is_nested());
-        let gesture = if fingers == 2 && has_mod {
+        let is_locked = self.is_locked();
+        let gesture = if fingers == 2 && has_mod && !is_locked {
             let now = self.now();
             let monitor = &mut self.screens[self.people[person].screen].monitor;
             monitor.pinch_begin(now);
             Gesture::Pinch(0.0)
-        } else if fingers == 4 {
+        } else if fingers == 4 && !is_locked {
             if !self.has_shell {
                 return;
             }
@@ -1024,7 +1076,7 @@ impl State {
             Some(Gesture::Launchpad) => {
                 if update.scale < LAUNCHPAD_SCALE {
                     self.people[person].gesture = Some(Gesture::Done);
-                    self.ask_core(Action::Launchpad);
+                    self.ask_core(ipc::Request::Action(Action::Launchpad));
                 }
             }
             Some(Gesture::Swipe | Gesture::Overview | Gesture::Done) | None => {}
@@ -1063,7 +1115,7 @@ fn surface_in(
     position: Point<f64, Logical>,
     kind: WindowSurfaceType,
 ) -> Option<(WlSurface, Point<f64, Logical>)> {
-    let corner = Point::from((place.rect.x, place.rect.y));
+    let corner = Point::from(content_corner(place));
     // The overview can still be on its way back to the full size.
     let position = corner + (position - corner).downscale(place.zoom);
     let corner = corner - place.window.geometry().loc.to_f64();
@@ -1096,6 +1148,10 @@ mod tests {
         };
         assert_eq!(key(&with_shift, false, Keysym::e), Some(Key::Quit));
         assert_eq!(key(&with_shift, false, Keysym::h), None);
+        let with_alt = ModifiersState { alt: true, ..logo };
+        assert_eq!(key(&with_alt, false, Keysym::l), Some(Key::Lock));
+        assert_eq!(key(&with_alt, true, Keysym::l), None);
+        assert_eq!(key(&with_alt, false, Keysym::h), None);
         assert_eq!(console(Keysym::XF86_Switch_VT_3), Some(Key::Console(3)));
         assert_eq!(console(Keysym::h), None);
         assert_eq!(

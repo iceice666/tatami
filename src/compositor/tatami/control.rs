@@ -293,6 +293,7 @@ impl State {
                     screen.monitor.center(&window, now);
                 }
             }
+            Command::TurnOffScreens => self.turn_off_screens(),
             Command::Quit => self.signal.stop(),
             Command::Spawn(command) => self.start(&command)?,
             Command::SetScale { output, scale } => {

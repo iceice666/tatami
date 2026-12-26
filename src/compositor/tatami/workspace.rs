@@ -25,6 +25,15 @@ pub struct Tile<W> {
     pub lift: Motion,
     /// The last place of the window when it was floating.
     pub floated: Option<Rect>,
+    pub fullscreen: Option<Fullscreen>,
+}
+
+/// The window fills the output, also behind the bars. This is the way back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fullscreen {
+    /// The distance from the tile to the view.
+    pub view: f64,
+    pub was_floating: bool,
 }
 
 impl<W> Tile<W> {
@@ -35,11 +44,15 @@ impl<W> Tile<W> {
             offset: Motion::Rest(0.0),
             lift: Motion::Rest(0.0),
             floated: None,
+            fullscreen: None,
         }
     }
 
     /// The width in pixels. Two tiles with a half of the width fill the output.
     pub fn pixels(&self, output_width: f64) -> f64 {
+        if self.fullscreen.is_some() {
+            return output_width;
+        }
         ((output_width - GAP) * self.width - GAP).max(1.0)
     }
 }
@@ -71,6 +84,9 @@ pub struct Workspace<W> {
     pub floats: Vec<Float<W>>,
     /// The floating window with the focus. If there is none, the focused tile has it.
     pub float_focus: Option<W>,
+    /// Whether the user worked with the floating windows after the tiles. A window that fills the
+    /// screen hides them only if this is false.
+    pub floats_in_front: bool,
     /// The distance from the place of the workspace in the overview, as a number of workspaces.
     pub shift: Motion,
 }
@@ -86,6 +102,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
             view: Motion::Rest(-GAP),
             floats: Vec::new(),
             float_focus: None,
+            floats_in_front: false,
             shift: Motion::Rest(0.0),
         }
     }
@@ -122,6 +139,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
     /// Adds a floating window in front of the others, and gives it the focus.
     pub fn insert_float(&mut self, float: Float<W>) {
         self.float_focus = Some(float.window.clone());
+        self.floats_in_front = true;
         self.floats.insert(0, float);
     }
 
@@ -161,6 +179,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
     pub fn switch_focus(&mut self) {
         if self.float_focus.is_some() && !self.tiles.is_empty() {
             self.float_focus = None;
+            self.floats_in_front = false;
         } else if !self.floats.is_empty() {
             self.focus_float(0);
         }
@@ -352,6 +371,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
             row.tiles.insert(index, tile);
             row.focus = index;
             row.float_focus = None;
+            row.floats_in_front = false;
             row.show_focus(last, output_width);
         });
     }
@@ -362,6 +382,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
             row.tiles.insert(index, tile);
             row.focus = index;
             row.float_focus = None;
+            row.floats_in_front = false;
             row.show_focus(None, output_width);
         });
     }
@@ -404,10 +425,58 @@ impl<W: Clone + PartialEq> Workspace<W> {
             return false;
         };
         self.rearrange(output_width, now, |row| {
-            row.tiles[index].width = width.clamp(MIN_WIDTH, 1.0);
+            let tile = &mut row.tiles[index];
+            if tile.fullscreen.is_none() {
+                tile.width = width.clamp(MIN_WIDTH, 1.0);
+            }
             row.show_focus(None, output_width);
         });
         true
+    }
+
+    /// Makes a tile as large as the output.
+    pub fn enter_fullscreen(
+        &mut self,
+        index: usize,
+        was_floating: bool,
+        output_width: f64,
+        now: Duration,
+    ) {
+        self.rearrange(output_width, now, |row| {
+            let (start, _) = row.span(index, output_width);
+            let view = row.view.target() - start;
+            row.tiles[index].fullscreen = Some(Fullscreen { view, was_floating });
+            row.show_focus(None, output_width);
+        });
+    }
+
+    /// Gives a tile the size from before, and shows the same tiles next to it.
+    pub fn leave_fullscreen(&mut self, index: usize, output_width: f64, now: Duration) {
+        self.rearrange(output_width, now, |row| {
+            let Some(old) = row.tiles[index].fullscreen.take() else {
+                return;
+            };
+            if index == row.focus && !matches!(row.view, Motion::Fingers(_)) {
+                let (start, _) = row.span(index, output_width);
+                row.view = Motion::Rest(start + old.view);
+            }
+            row.show_focus(None, output_width);
+        });
+    }
+
+    /// Whether the focused tile fills the output, and nothing moves.
+    pub fn is_filled(&self) -> bool {
+        let is_still = |motion: Motion| matches!(motion, Motion::Rest(_));
+        let tile = self.tiles.get(self.focus);
+        is_still(self.view)
+            && tile.is_some_and(|tile| {
+                tile.fullscreen.is_some() && is_still(tile.offset) && is_still(tile.lift)
+            })
+    }
+
+    /// Whether a tile that fills the output hides the floating windows.
+    pub fn hides_floats(&self) -> bool {
+        self.is_filled() && !self.floats_in_front
     }
 
     /// Finds the places again after the width of the output changed.
@@ -434,6 +503,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
     /// Gives the focus to a tile, and scrolls to it.
     pub fn focus_tile(&mut self, index: usize, output_width: f64, now: Duration) {
         self.float_focus = None;
+        self.floats_in_front = false;
         let last = std::mem::replace(&mut self.focus, index);
         if !matches!(self.view, Motion::Fingers(_)) {
             let view = self.view_for_focus(Some(last), output_width);

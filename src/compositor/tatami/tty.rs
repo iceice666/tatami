@@ -62,6 +62,8 @@ pub struct Tty {
     events: LoopHandle<'static, State>,
     display: DisplayHandle,
     session: LibSeatSession,
+    /// Whether the user, or the time without input, turned off the screens.
+    is_off: bool,
 }
 
 /// A connected display.
@@ -153,6 +155,7 @@ impl Tty {
             surfaces: Vec::new(),
             device,
             scanner: DrmScanner::new(),
+            is_off: false,
         };
         let sources = Sources {
             session: session_events,
@@ -187,6 +190,32 @@ impl Tty {
 
     fn is_active(&self) -> bool {
         self.device.device().is_active()
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.is_active() && !self.is_off
+    }
+
+    pub fn turn_off_screens(&mut self) {
+        if !self.is_visible() {
+            return;
+        }
+        self.is_off = true;
+        for surface in &mut self.surfaces {
+            if let Wait::Timer(token) = std::mem::replace(&mut surface.wait, Wait::Nothing) {
+                self.events.remove(token);
+            }
+            // The next frame turns the display on again.
+            if let Err(error) = surface.drm.with_compositor(|display| display.clear()) {
+                tracing::warn!("cannot turn off {}: {error}", surface.output.name());
+            }
+        }
+    }
+
+    pub fn turn_on_screens(&mut self) {
+        if std::mem::take(&mut self.is_off) {
+            self.request_redraw(None);
+        }
     }
 
     /// Turns on a display with its preferred mode.
@@ -444,6 +473,7 @@ impl State {
             }
             surface.needs_frame = true;
         }
+        self.wake();
         self.scan_displays();
     }
 
@@ -453,7 +483,7 @@ impl State {
         while let Backend::Tty(tty) = &self.backend
             && let Some(surface) = tty.surfaces.get(index)
         {
-            if surface.needs_frame && matches!(surface.wait, Wait::Nothing) && tty.is_active() {
+            if surface.needs_frame && matches!(surface.wait, Wait::Nothing) && tty.is_visible() {
                 self.draw_display(index);
             }
             index += 1;
@@ -486,7 +516,11 @@ impl State {
         let surface = &mut tty.surfaces[index];
         surface.needs_frame = scene.moves;
         let background = render::background(&scene, &self.theme);
-        match draw(&mut surface.drm, &mut tty.renderer, &parts, background) {
+        let result = draw(&mut surface.drm, &mut tty.renderer, &parts, background);
+        if result.is_ok() {
+            self.screens[screen].shows_lock = scene.is_locked;
+        }
+        match result {
             Ok(true) => surface.wait = Wait::Display,
             Ok(false) => tty.wait_for_timer(index),
             Err(error) => {
@@ -503,6 +537,7 @@ impl State {
     }
 
     fn tty_input(&mut self, event: InputEvent<LibinputInputBackend>) {
+        self.note_input(&event);
         match event {
             InputEvent::DeviceAdded { mut device } => {
                 configure(&mut device);

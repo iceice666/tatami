@@ -80,7 +80,8 @@ impl State {
         let person = &self.people[person];
         let output = &self.screens[person.screen].output;
         let clicked = |surface: &LayerSurface| Some(surface) == person.layer.as_ref();
-        let front = FRONT.iter().find_map(|layer| {
+        let mut front = self.screens[person.screen].front_layers().iter();
+        let front = front.find_map(|layer| {
             let surfaces = layers_on(output, &[*layer]);
             let surfaces = || surfaces.iter().map(|place| &place.surface);
             let is_exclusive = |surface: &&LayerSurface| {
@@ -104,8 +105,13 @@ impl State {
         position: Point<f64, Logical>,
         layers: &[Layer],
     ) -> Option<(LayerSurface, WlSurface, Point<f64, Logical>)> {
+        if self.is_locked() {
+            return None;
+        }
         let screen = &self.screens[self.screen_at(position)?];
-        let places = layers_on(&screen.output, layers).into_iter();
+        let is_visible = |layer: &&Layer| **layer != Layer::Top || !screen.monitor.is_filled();
+        let layers: Vec<_> = layers.iter().filter(is_visible).copied().collect();
+        let places = layers_on(&screen.output, &layers).into_iter();
         let mut places = places.filter(|place| has_content(&place.surface));
         places.find_map(|place| {
             let corner = screen.position + place.corner.to_f64();

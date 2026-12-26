@@ -11,9 +11,11 @@ use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
 use smithay::input::keyboard::LedState;
 use smithay::input::pointer::{CursorImageStatus, Focus};
 use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{ResizeEdge, State as WindowState};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client as WaylandClient, Resource};
@@ -43,6 +45,7 @@ use smithay::wayland::tablet_manager::TabletSeatHandler;
 
 use super::layer::root_of;
 use super::monitor::Request;
+use super::render::content_corner;
 use super::{Backend, Client, Screen, State, configure, find, rules, send_scale};
 
 impl CompositorHandler for State {
@@ -81,7 +84,12 @@ impl CompositorHandler for State {
         {
             tracing::warn!("cannot open a menu: {error}");
         }
+        self.continue_lock();
         self.redraw_surface(surface);
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        self.remove_lock_surface(surface);
     }
 }
 
@@ -118,8 +126,10 @@ impl State {
                 && !toplevel.is_initial_configure_sent()
             {
                 let monitor = &self.screens[self.people[0].screen].monitor;
-                let floating = rules::opens_floating(&window);
-                let size = if floating {
+                let fullscreen = wants_fullscreen(toplevel);
+                let size = if fullscreen {
+                    Some(monitor.size())
+                } else if rules::opens_floating(&window) {
                     rules::first_size(&window).map(|size| monitor.part_of_area(size))
                 } else {
                     Some(monitor.new_size())
@@ -128,7 +138,7 @@ impl State {
                 toplevel.with_pending_state(|state| {
                     state.bounds = Some((width as i32, height as i32).into());
                 });
-                configure(&window, size);
+                configure(&window, size, fullscreen);
                 toplevel.send_configure();
             }
         } else if !has_content && let Some(window) = self.window(surface) {
@@ -141,6 +151,11 @@ impl State {
     fn open(&mut self, window: Window) {
         let now = self.now();
         let mut screen = self.people[0].screen;
+        let toplevel = window.toplevel();
+        let fullscreen = toplevel
+            .filter(|toplevel| wants_fullscreen(toplevel))
+            .is_some();
+        let opened = window.clone();
         if rules::opens_floating(&window) {
             let parent = window.toplevel().and_then(ToplevelSurface::parent);
             let parent = parent.and_then(|parent| self.window(&parent));
@@ -155,6 +170,9 @@ impl State {
             monitor.insert_float(window, (size.w, size.h), parent.as_ref(), now);
         } else {
             self.screens[screen].monitor.insert(window, now);
+        }
+        if fullscreen {
+            self.screens[screen].monitor.enter_fullscreen(&opened, now);
         }
         self.update_windows();
     }
@@ -205,6 +223,9 @@ impl State {
     fn focused_surface(&self, seat: &Seat<Self>) -> Option<WlSurface> {
         let mut people = self.people.iter();
         let index = people.position(|person| person.seat == *seat)?;
+        if self.is_locked() {
+            return self.lock_with_keyboard(index);
+        }
         if let Some(layer) = self.layer_with_keyboard(index) {
             return Some(layer.wl_surface().clone());
         }
@@ -255,7 +276,8 @@ impl State {
         for screen in &self.screens {
             let mut placements = screen.monitor.placements(now).into_iter();
             if let Some(window) = placements.find(|place| place.window == window) {
-                place(screen, (window.rect.x as i32, window.rect.y as i32).into());
+                let (x, y) = content_corner(&window);
+                place(screen, (x as i32, y as i32).into());
             }
         }
     }
@@ -333,6 +355,53 @@ impl XdgShellHandler for State {
             && let Some(person) = self.person_with_press(&seat, serial)
         {
             self.take_press(person, window, Some(edges));
+        }
+    }
+
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
+        let now = self.now();
+        if let Some(window) = self.window(surface.wl_surface()) {
+            let output = output.as_ref().and_then(Output::from_resource);
+            let mut screens = self.screens.iter();
+            let target = screens.position(|screen| Some(&screen.output) == output.as_ref());
+            if let Some(target) = target
+                && !self.screens[target].monitor.has(&window)
+            {
+                let mut monitors = self.screens.iter_mut().map(|screen| &mut screen.monitor);
+                if let Some(item) = monitors.find_map(|monitor| monitor.take(&window, now)) {
+                    let monitor = &mut self.screens[target].monitor;
+                    monitor.give(monitor.active_id(), item, now);
+                }
+            }
+            for screen in &mut self.screens {
+                screen.monitor.enter_fullscreen(&window, now);
+            }
+            self.update_windows();
+        } else {
+            let size = self.screens[self.people[0].screen].size().to_i32_round();
+            surface.with_pending_state(|state| {
+                state.states.set(WindowState::Fullscreen);
+                state.size = Some(size);
+            });
+        }
+        // The app must get an answer, also without a change.
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        let now = self.now();
+        if let Some(window) = self.window(surface.wl_surface()) {
+            for screen in &mut self.screens {
+                screen.monitor.leave_fullscreen(&window, now);
+            }
+            self.update_windows();
+        } else {
+            surface.with_pending_state(|state| {
+                state.states.unset(WindowState::Fullscreen);
+                state.size = None;
+            });
         }
     }
 
@@ -426,6 +495,11 @@ impl InputMethodHandler for State {
         let window = self.window(parent);
         window.map_or_else(Rectangle::default, |window| window.geometry())
     }
+}
+
+/// Whether an app without a window yet asks for the full screen.
+fn wants_fullscreen(toplevel: &ToplevelSurface) -> bool {
+    toplevel.with_pending_state(|state| state.states.contains(WindowState::Fullscreen))
 }
 
 /// The position for the list of the input method: below the text, or above it if there is not enough

@@ -118,6 +118,8 @@ pub enum Command {
     /// Ends the session.
     Quit,
     CenterWindow(u64),
+    /// Turns off all screens until the next input.
+    TurnOffScreens,
     /// Starts a program. The compositor is its parent process, so the program continues to run
     /// when the core stops.
     Spawn(Vec<String>),

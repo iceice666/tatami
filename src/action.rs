@@ -74,6 +74,8 @@ pub enum Action {
     Projection,
     /// Do the action of a hardware key
     Key { key: HardwareKey },
+    /// Turn off the screens until the next input
+    ScreensOff,
     /// Read the colors again
     ReloadTheme,
     /// Let direnv load an `.envrc` file with this content. Only the shell uses this action.
@@ -135,6 +137,7 @@ impl Context {
 pub async fn run(action: Action, context: &Context, compositor: &impl Compositor) -> Result<()> {
     match action {
         Action::Terminal => terminal(context, compositor).await,
+        Action::ScreensOff => compositor.run(Command::TurnOffScreens).await,
         Action::Lazygit => lazygit(context, compositor).await,
         Action::Just => just(context, compositor).await,
         Action::Cwd { path } => bind(&path, context, compositor).await,

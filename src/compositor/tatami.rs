@@ -6,8 +6,10 @@ mod control;
 mod cursor;
 mod floating;
 mod handlers;
+mod idle;
 mod input;
 mod layer;
+mod lock;
 mod monitor;
 mod motion;
 mod nested;
@@ -36,7 +38,7 @@ use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{
     EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
 };
-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as WindowState;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{State as WindowState, WmCapabilities};
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeMode;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -50,13 +52,16 @@ use smithay::wayland::compositor::{
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
 use smithay::wayland::fractional_scale::{FractionalScaleManagerState, with_fractional_scale};
+use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
+use smithay::wayland::idle_notify::IdleNotifierState;
 use smithay::wayland::input_method::{InputMethodManagerState, InputMethodSeat};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
+use smithay::wayland::session_lock::{LockSurface, SessionLockManagerState};
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
-use smithay::wayland::shell::wlr_layer::WlrLayerShellState;
+use smithay::wayland::shell::wlr_layer::{Layer, WlrLayerShellState};
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
@@ -68,8 +73,10 @@ use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 
 use self::control::{Socket, Watchers};
 use self::cursor::Cursor;
+use self::idle::Awake;
 use self::layer::LayerPlace;
-use self::monitor::{Monitor, Placement, Rect, Request};
+use self::lock::Lock;
+use self::monitor::{Monitor, Placement, Rect};
 use self::nested::Nested;
 use self::tty::Tty;
 use crate::action::SCRATCH_WORKSPACE;
@@ -94,6 +101,10 @@ struct Screen {
     /// The last screen stays when the user removes its display, so the windows have a place.
     is_connected: bool,
     monitor: Monitor<Window>,
+    /// The lock screen on this output.
+    lock: Option<LockSurface>,
+    /// Whether the last picture on the output was the lock screen.
+    shows_lock: bool,
 }
 
 impl Screen {
@@ -106,6 +117,15 @@ impl Screen {
         Rectangle::new(self.position, self.size())
     }
 
+    /// The bars are behind a window that fills the screen.
+    fn front_layers(&self) -> &'static [Layer] {
+        if self.monitor.is_filled() {
+            &layer::FRONT[..1]
+        } else {
+            &layer::FRONT
+        }
+    }
+
     fn scale(&self) -> f64 {
         self.output.current_scale().fractional_scale()
     }
@@ -113,6 +133,9 @@ impl Screen {
 
 /// What a screen shows at one time.
 struct Scene {
+    /// While the session is locked, there are no windows and no bars.
+    is_locked: bool,
+    lock: Option<WlSurface>,
     placements: Vec<Placement<Window>>,
     /// The bars and the menus in front of the windows, and the surfaces behind them.
     front: Vec<LayerPlace>,
@@ -140,6 +163,14 @@ impl Backend {
         match self {
             Self::Nested(nested) => nested.renderer(),
             Self::Tty(tty) => tty.renderer(),
+        }
+    }
+
+    /// Whether the user can see the screens.
+    fn is_visible(&self) -> bool {
+        match self {
+            Self::Nested(_) => true,
+            Self::Tty(tty) => tty.is_visible(),
         }
     }
 
@@ -198,6 +229,8 @@ struct State {
     last_layers: Option<((f64, f64), Option<LayerSurface>)>,
     /// The timer that repeats the action of a key.
     repeat: Option<RegistrationToken>,
+    lock: Lock,
+    awake: Awake,
     cursor: Cursor,
     backend: Backend,
     dmabuf: (DmabufState, DmabufGlobal),
@@ -223,6 +256,9 @@ struct Protocols {
     _cursor_shape: CursorShapeManagerState,
     _single_pixel: SinglePixelBufferState,
     _pointer_gestures: PointerGesturesState,
+    session_lock: SessionLockManagerState,
+    idle_notifier: IdleNotifierState<State>,
+    _idle_inhibit: IdleInhibitManagerState,
     _text_input: TextInputManagerState,
     _input_method: InputMethodManagerState,
     /// The input method sends the keys that it does not use back to the app with this protocol.
@@ -230,10 +266,13 @@ struct Protocols {
 }
 
 impl Protocols {
-    fn new(display: &DisplayHandle) -> Self {
+    fn new(display: &DisplayHandle, events: LoopHandle<'static, State>) -> Self {
         Self {
             compositor: CompositorState::new_v6::<State>(display),
-            xdg_shell: XdgShellState::new::<State>(display),
+            xdg_shell: XdgShellState::new_with_capabilities::<State>(
+                display,
+                [WmCapabilities::Fullscreen],
+            ),
             layer_shell: WlrLayerShellState::new::<State>(display),
             shm: ShmState::new::<State>(display, Vec::new()),
             seats: SeatState::new(),
@@ -247,6 +286,9 @@ impl Protocols {
             _cursor_shape: CursorShapeManagerState::new::<State>(display),
             _single_pixel: SinglePixelBufferState::new::<State>(display),
             _pointer_gestures: PointerGesturesState::new::<State>(display),
+            session_lock: SessionLockManagerState::new::<State, _>(display, |_| true),
+            idle_notifier: IdleNotifierState::new(display, events),
+            _idle_inhibit: IdleInhibitManagerState::new::<State>(display),
             _text_input: TextInputManagerState::new::<State>(display),
             _input_method: InputMethodManagerState::new::<State, _>(display, |_| true),
             _virtual_keyboard: VirtualKeyboardManagerState::new::<State, _>(display, |_| true),
@@ -287,7 +329,7 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
         Backend::Tty(Box::new(tty))
     };
     let dmabuf = render::share_gpu_buffers(backend.renderer(), &handle)?;
-    let mut protocols = Protocols::new(&handle);
+    let mut protocols = Protocols::new(&handle, loop_handle.clone());
     protocols
         .shm
         .update_formats(backend.renderer().shm_formats());
@@ -329,6 +371,8 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
         visible_layers: Vec::new(),
         last_layers: None,
         repeat: None,
+        lock: Lock::default(),
+        awake: Awake::default(),
         cursor: Cursor::new(backend.is_nested()),
         backend,
         dmabuf,
@@ -352,6 +396,7 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
     timer.map_err(|error| error.error)?;
 
     tracing::info!("the apps can use WAYLAND_DISPLAY={}", state.socket);
+    state.listen_on_bus();
     if has_shell {
         state.start_shell();
     }
@@ -360,6 +405,8 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
         state.popups.cleanup();
         state.send_snapshot();
         state.draw_displays();
+        state.confirm_lock();
+        state.refresh_awake();
         if let Err(error) = state.display.flush_clients() {
             tracing::warn!("cannot send events to the apps: {error}");
         }
@@ -468,12 +515,20 @@ impl State {
 
     /// Sends the sizes and the focus to the windows after a change of the layout.
     fn update_windows(&mut self) {
-        let layers: Vec<_> = (0..self.people.len())
-            .map(|person| self.layer_with_keyboard(person))
-            .collect();
+        let is_locked = self.is_locked();
+        // The bars and the lock screen get the keyboard before the windows.
+        let in_front = |person: usize| {
+            if is_locked {
+                return self.lock_with_keyboard(person);
+            }
+            let layer = self.layer_with_keyboard(person);
+            layer.map(|layer| layer.wl_surface().clone())
+        };
+        let in_front: Vec<_> = (0..self.people.len()).map(in_front).collect();
         let monitors = self.people.iter();
         let monitors = monitors.map(|person| &self.screens[person.screen].monitor);
-        let focused: Vec<_> = monitors.map(|monitor| monitor.focused().cloned()).collect();
+        let focused = monitors.map(|monitor| monitor.focused().filter(|_| !is_locked).cloned());
+        let focused: Vec<_> = focused.collect();
         for screen in &mut self.screens {
             screen.monitor.raise_dialogs(|dialog, parent| {
                 let parent = parent.toplevel().map(|parent| parent.wl_surface());
@@ -484,16 +539,16 @@ impl State {
         for screen in &self.screens {
             let others = self.screens.iter().map(|other| &other.output);
             let others = others.filter(|other| **other != screen.output);
-            for (window, Request { size, .. }) in screen.monitor.windows() {
+            for (window, request) in screen.monitor.windows() {
                 for other in others.clone() {
                     window.output_leave(other);
                 }
                 window.with_surfaces(|surface, data| send_scale(&screen.output, surface, data));
-                let mut focused = focused.iter().zip(&layers);
+                let mut focused = focused.iter().zip(&in_front);
                 window.set_activated(
-                    focused.any(|(other, layer)| other.as_ref() == Some(window) && layer.is_none()),
+                    focused.any(|(other, front)| other.as_ref() == Some(window) && front.is_none()),
                 );
-                configure(window, Some(size));
+                configure(window, Some(request.size), request.fullscreen);
             }
         }
         for (index, window) in focused.into_iter().enumerate() {
@@ -501,11 +556,12 @@ impl State {
             let window = window.filter(|_| !self.is_overview());
             let surface = window.as_ref().and_then(Window::toplevel);
             let surface = surface.map(|toplevel| toplevel.wl_surface().clone());
-            let layer = layers[index].as_ref();
-            let surface = layer.map(|layer| layer.wl_surface().clone()).or(surface);
+            let front = in_front[index].clone();
+            let has_front = front.is_some();
+            let surface = front.or(surface);
             let keyboard = self.people[index].seat.get_keyboard();
             let keyboard = keyboard.expect("each seat has a keyboard");
-            if let Some(window) = window.filter(|_| layer.is_none())
+            if let Some(window) = window.filter(|_| !has_front)
                 && keyboard.current_focus() != surface
             {
                 control::set_focus_time(&window, self.now());
@@ -588,6 +644,7 @@ impl State {
             Some(screen) => {
                 screen.output = output;
                 screen.is_connected = true;
+                screen.shows_lock = false;
             }
             None => {
                 let mut monitor = Monitor::new(1.0, 1.0);
@@ -599,6 +656,8 @@ impl State {
                     position: Point::default(),
                     is_connected: true,
                     monitor,
+                    lock: None,
+                    shows_lock: false,
                 });
             }
         }
@@ -617,6 +676,7 @@ impl State {
         self.close_layers(output);
         if self.screens.len() == 1 {
             self.screens[index].is_connected = false;
+            self.screens[index].lock = None;
             return;
         }
         self.stop_drag(false);
@@ -634,6 +694,7 @@ impl State {
             }
         }
         self.arrange_screens();
+        self.continue_lock();
     }
 
     /// Puts the screens next to each other after a change of a size.
@@ -654,6 +715,7 @@ impl State {
         for index in 0..self.screens.len() {
             self.arrange_layers(index);
         }
+        self.arrange_locks();
         for person in &self.people {
             let pointer = person.seat.get_pointer();
             let pointer = pointer.expect("each seat has a pointer");
@@ -678,15 +740,34 @@ impl State {
         let pointer = self.people[0].seat.get_pointer();
         let pointer = pointer.expect("each seat has a pointer").current_location();
         let area = screen.area();
+        let pointer = area.contains(pointer).then(|| pointer - area.loc);
+        if matches!(self.lock, Lock::Closing(_) | Lock::Closed(_)) {
+            let lock = screen.lock.as_ref().filter(|lock| lock.alive());
+            return Scene {
+                is_locked: true,
+                lock: lock.map(|lock| lock.wl_surface().clone()),
+                placements: Vec::new(),
+                front: Vec::new(),
+                back: Vec::new(),
+                rows: Vec::new(),
+                zoom: 1.0,
+                mark: None,
+                moves: false,
+                pointer,
+                scale: screen.scale(),
+            };
+        }
         Scene {
+            is_locked: false,
+            lock: None,
             placements,
-            front: layer::layers_on(&screen.output, &layer::FRONT),
+            front: layer::layers_on(&screen.output, screen.front_layers()),
             back: layer::layers_on(&screen.output, &layer::BACK),
             rows: screen.monitor.rows(now),
             zoom: screen.monitor.zoom(now),
             mark: screen.monitor.mark(now),
             moves,
-            pointer: area.contains(pointer).then(|| pointer - area.loc),
+            pointer,
             scale: screen.scale(),
         }
     }
@@ -697,6 +778,9 @@ impl State {
         let output = &self.screens[index].output;
         let on_screen = |_: &_, _: &_| Some(output.clone());
         let always = Some(Duration::ZERO);
+        if let Some(surface) = &scene.lock {
+            send_frames_surface_tree(surface, output, now, always, on_screen);
+        }
         for place in &scene.placements {
             place.window.send_frame(output, now, always, on_screen);
         }
@@ -734,7 +818,7 @@ fn send_scale(output: &Output, surface: &WlSurface, data: &SurfaceData) {
 }
 
 /// Sends the size to a window if it is different from the last one. Without a size, the app decides.
-fn configure(window: &Window, size: Option<(f64, f64)>) {
+fn configure(window: &Window, size: Option<(f64, f64)>, fullscreen: bool) {
     let Some(toplevel) = window.toplevel() else {
         return;
     };
@@ -749,6 +833,11 @@ fn configure(window: &Window, size: Option<(f64, f64)>) {
             WindowState::TiledBottom,
         ] {
             state.states.set(side);
+        }
+        if fullscreen {
+            state.states.set(WindowState::Fullscreen);
+        } else {
+            state.states.unset(WindowState::Fullscreen);
         }
     });
     if toplevel.is_initial_configure_sent() {

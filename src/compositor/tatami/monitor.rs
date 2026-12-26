@@ -64,6 +64,7 @@ pub struct Placement<W> {
     /// Whether the user drags the window.
     pub dragged: bool,
     pub floating: bool,
+    pub fullscreen: bool,
 }
 
 /// What the layout wants from an app.
@@ -71,6 +72,7 @@ pub struct Placement<W> {
 pub struct Request {
     pub size: (f64, f64),
     pub floating: bool,
+    pub fullscreen: bool,
 }
 
 #[derive(Debug)]
@@ -236,12 +238,14 @@ impl<W: Clone + PartialEq> Monitor<W> {
     /// All windows, and what they must do.
     pub fn windows(&self) -> impl Iterator<Item = (&W, Request)> {
         let tile = |tile: &Tile<W>| Request {
-            size: (tile.pixels(self.width), self.tile_height()),
+            size: (tile.pixels(self.width), self.vertical(tile).1),
             floating: false,
+            fullscreen: tile.fullscreen.is_some(),
         };
         let float = |float: &Float<W>| Request {
             size: float.ask.unwrap_or((float.rect.width, float.rect.height)),
             floating: true,
+            fullscreen: false,
         };
         let rows = self.workspaces.iter().flat_map(move |row| {
             let tiles = row.tiles.iter().map(move |one| (&one.window, tile(one)));
@@ -280,6 +284,15 @@ impl<W: Clone + PartialEq> Monitor<W> {
         self.bars.0 + GAP
     }
 
+    /// The distance from the top of the workspace to a tile, and the height of the tile.
+    fn vertical(&self, tile: &Tile<W>) -> (f64, f64) {
+        if tile.fullscreen.is_some() {
+            (0.0, self.height)
+        } else {
+            (self.tile_top(), self.tile_height())
+        }
+    }
+
     /// Changes the space for the bars. Returns whether it is different from before.
     pub fn set_bars(&mut self, top: f64, bottom: f64) -> bool {
         let is_new = std::mem::replace(&mut self.bars, (top, bottom)) != (top, bottom);
@@ -300,6 +313,10 @@ impl<W: Clone + PartialEq> Monitor<W> {
         let index = (row.focus + 1).min(row.tiles.len());
         row.insert(index, Tile::new(window), self.width, now);
         self.tidy(now);
+    }
+
+    pub fn size(&self) -> (f64, f64) {
+        (self.width, self.height)
     }
 
     /// The size of a floating window, as parts of the free space.
@@ -328,12 +345,17 @@ impl<W: Clone + PartialEq> Monitor<W> {
             return Some(row.floats[index].rect);
         }
         let index = row.position(window)?;
+        let (top, height) = self.vertical(&row.tiles[index]);
         Some(Rect {
             x: row.on_screen(index, self.width, now),
-            y: self.tile_top(),
+            y: top + row.tiles[index].lift.value(now),
             width: row.tiles[index].pixels(self.width),
-            height: self.tile_height(),
+            height,
         })
+    }
+
+    pub fn has(&self, window: &W) -> bool {
+        self.workspaces.iter().any(|row| row.has(window))
     }
 
     pub fn is_floating(&self, window: &W) -> bool {
@@ -345,16 +367,26 @@ impl<W: Clone + PartialEq> Monitor<W> {
     /// Makes the focused window floating, or puts it back into the row.
     pub fn toggle_floating(&mut self, now: Duration) {
         self.gesture_end(now);
-        let area = self.free_area();
-        let (width, active) = (self.width, self.active);
         let Some(window) = self.active().focused().cloned() else {
             return;
         };
-        let Some(old) = self.place_in_row(active, &window, now) else {
+        let is_floating = self.is_floating(&window);
+        self.leave_fullscreen(&window, now);
+        if self.is_floating(&window) == is_floating {
+            self.switch_kind(self.active, &window, now);
+        }
+    }
+
+    /// Makes a tile floating, or puts a floating window into the row.
+    fn switch_kind(&mut self, row: usize, window: &W, now: Duration) {
+        let area = self.free_area();
+        let width = self.width;
+        let Some(old) = self.place_in_row(row, window, now) else {
             return;
         };
-        let row = &mut self.workspaces[active];
-        match row.take(&window, width, now) {
+        let tile_top = self.tile_top();
+        let row = &mut self.workspaces[row];
+        match row.take(window, width, now) {
             Some(Item::Tile(tile)) => {
                 let moved = Rect {
                     x: old.x + floating::STEP,
@@ -374,13 +406,77 @@ impl<W: Clone + PartialEq> Monitor<W> {
                 let index = (row.focus + 1).min(row.tiles.len());
                 row.insert(index, tile, width, now);
                 let place = row.on_screen(index, width, now);
-                row.tiles[index].offset = Motion::from_to(old.x - place, 0.0, 0.0, now);
-                let lift = old.y - self.tile_top();
-                let tile = &mut self.workspaces[active].tiles[index];
-                tile.lift = Motion::from_to(lift, 0.0, 0.0, now);
+                let tile = &mut row.tiles[index];
+                tile.offset = Motion::from_to(old.x - place, 0.0, 0.0, now);
+                tile.lift = Motion::from_to(old.y - tile_top, 0.0, 0.0, now);
             }
             None => {}
         }
+    }
+
+    /// The workspace with this window, and the index of its tile.
+    fn find_tile(&self, window: &W) -> Option<(usize, usize)> {
+        let mut rows = self.workspaces.iter().enumerate();
+        rows.find_map(|(index, row)| Some((index, row.position(window)?)))
+    }
+
+    /// Makes a window as large as the screen. Returns whether the window is in a workspace here.
+    pub fn enter_fullscreen(&mut self, window: &W, now: Duration) -> bool {
+        self.gesture_end(now);
+        let Some(row) = self.workspaces.iter().position(|row| row.has(window)) else {
+            return false;
+        };
+        let was_floating = self.is_floating(window);
+        if was_floating {
+            self.switch_kind(row, window, now);
+        }
+        let (width, top) = (self.width, self.tile_top());
+        let row = &mut self.workspaces[row];
+        if let Some(index) = row.position(window)
+            && row.tiles[index].fullscreen.is_none()
+        {
+            row.enter_fullscreen(index, was_floating, width, now);
+            let lift = &mut row.tiles[index].lift;
+            *lift = Motion::from_to(lift.value(now) + top, 0.0, 0.0, now);
+        }
+        true
+    }
+
+    /// Gives a window its size and place from before.
+    pub fn leave_fullscreen(&mut self, window: &W, now: Duration) {
+        let Some((place, index)) = self.find_tile(window) else {
+            return;
+        };
+        let (width, top) = (self.width, self.tile_top());
+        let Some(old) = self.workspaces[place].tiles[index].fullscreen else {
+            return;
+        };
+        self.gesture_end(now);
+        let row = &mut self.workspaces[place];
+        row.leave_fullscreen(index, width, now);
+        let lift = &mut row.tiles[index].lift;
+        *lift = Motion::from_to(lift.value(now) - top, 0.0, 0.0, now);
+        if old.was_floating {
+            self.switch_kind(place, window, now);
+        }
+    }
+
+    pub fn toggle_fullscreen(&mut self, now: Duration) {
+        let Some(window) = self.active().focused().cloned() else {
+            return;
+        };
+        let tile = self.find_tile(&window);
+        if tile.is_some_and(|(row, tile)| self.workspaces[row].tiles[tile].fullscreen.is_some()) {
+            self.leave_fullscreen(&window, now);
+        } else {
+            self.enter_fullscreen(&window, now);
+        }
+    }
+
+    /// Whether a window fills the screen now, so that the bars are not visible.
+    pub fn is_filled(&self) -> bool {
+        let is_still = matches!(self.view, Motion::Rest(_)) && self.overview == Motion::Rest(0.0);
+        is_still && self.drag.is_none() && self.active().is_filled()
     }
 
     /// The focus goes from the floating windows to the tiles, or back.
@@ -587,7 +683,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
         if let Some(index) = row.float(window) {
             row.focus_float(index);
         } else if let Some(index) = row.position(window)
-            && (index != row.focus || row.float_focus.is_some())
+            && (index != row.focus || row.float_focus.is_some() || row.floats_in_front)
         {
             row.focus_tile(index, self.width, now);
         }
@@ -1152,6 +1248,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
             focused: true,
             dragged: true,
             floating: matches!(drag.item, Item::Float(_)),
+            fullscreen: false,
         });
         let mut floats = Vec::from_iter(dragged);
         let mut front = Vec::new();
@@ -1160,7 +1257,8 @@ impl<W: Clone + PartialEq> Monitor<W> {
             let top = self.row_top(&stack, index, now);
             // In the overview, only one window has the line.
             let has_line = self.drag.is_none() && (index == self.active || !self.is_overview);
-            for float in &row.floats {
+            let is_hidden = index == self.active && row.hides_floats() && self.is_filled();
+            for float in row.floats.iter().filter(|_| !is_hidden) {
                 let (x, y) = float.position(now);
                 let rect = Rect {
                     x: stack.left + x * stack.zoom,
@@ -1176,18 +1274,21 @@ impl<W: Clone + PartialEq> Monitor<W> {
                         focused: has_line && row.float_focus.as_ref() == Some(&float.window),
                         dragged: false,
                         floating: true,
+                        fullscreen: false,
                     });
                 }
             }
             for (tile_index, tile) in row.tiles.iter().enumerate() {
                 let is_focused = tile_index == row.focus;
                 let x = row.on_screen(tile_index, self.width, now);
-                let y = self.tile_top() + tile.lift.value(now);
+                let (tile_top, height) = self.vertical(tile);
+                let y = tile_top + tile.lift.value(now);
+                let fullscreen = tile.fullscreen.is_some();
                 let rect = Rect {
                     x: stack.left + x * stack.zoom,
                     y: top + y * stack.zoom,
                     width: tile.pixels(self.width) * stack.zoom,
-                    height: self.tile_height() * stack.zoom,
+                    height: height * stack.zoom,
                 };
                 if self.is_visible(&rect) {
                     let list = if is_focused { &mut front } else { &mut back };
@@ -1195,9 +1296,13 @@ impl<W: Clone + PartialEq> Monitor<W> {
                         window: tile.window.clone(),
                         rect,
                         zoom: stack.zoom,
-                        focused: is_focused && has_line && row.float_focus.is_none(),
+                        focused: is_focused
+                            && has_line
+                            && row.float_focus.is_none()
+                            && (!fullscreen || self.is_overview),
                         dragged: false,
                         floating: false,
+                        fullscreen,
                     });
                 }
             }
@@ -1781,5 +1886,117 @@ mod tests {
         monitor.drag_to(0.0, 0.0);
         monitor.cancel_drag(ms(15000));
         assert_eq!(monitor.workspaces[1].floats[0].rect, old);
+    }
+
+    fn place_of(monitor: &Monitor<usize>, window: usize, now: Duration) -> Option<(f64, f64, f64)> {
+        let places = monitor.placements(now);
+        let place = places.iter().find(|place| place.window == window)?;
+        Some((place.rect.x, place.rect.y, place.rect.width))
+    }
+
+    #[test]
+    fn a_window_fills_the_screen_and_goes_back() {
+        let mut monitor = monitor(&[3]);
+        monitor.set_bars(40.0, 0.0);
+        monitor.focus_side(Side::Left, ms(6000));
+        assert!(!monitor.settle(ms(9000)));
+        let before = monitor.placements(ms(9000));
+        monitor.toggle_fullscreen(ms(9000));
+        // It starts at its old place, and the bar goes away at the end.
+        let (x, y, _) = place_of(&monitor, 1, ms(9000)).unwrap();
+        let old = before.iter().find(|place| place.window == 1).unwrap().rect;
+        assert!((x - old.x).abs() < 0.01 && (y - old.y).abs() < 0.01);
+        assert!(!monitor.is_filled());
+        assert!(!monitor.settle(ms(12000)));
+        assert!(monitor.is_filled());
+        assert_eq!(place_of(&monitor, 1, ms(12000)), Some((0.0, 0.0, 1000.0)));
+        let request = monitor.windows().find(|(window, _)| **window == 1);
+        let request = request.unwrap().1;
+        assert_eq!((request.size, request.fullscreen), ((1000.0, 600.0), true));
+        // The width stays the same for later.
+        monitor.resize_by(0.1, ms(12000));
+        monitor.toggle_fullscreen(ms(13000));
+        assert!(!monitor.settle(ms(16000)));
+        assert_eq!(monitor.placements(ms(16000)), before);
+    }
+
+    #[test]
+    fn the_bar_is_visible_while_the_view_moves() {
+        let mut monitor = monitor(&[1, 1]);
+        monitor.toggle_fullscreen(ms(6000));
+        monitor.settle(ms(9000));
+        assert!(monitor.is_filled());
+        monitor.show_overview(true, ms(9000));
+        assert!(!monitor.is_filled());
+        monitor.show_overview(false, ms(12000));
+        monitor.settle(ms(15000));
+        assert!(monitor.is_filled());
+        monitor.focus_workspace(true, ms(15000));
+        assert!(!monitor.is_filled());
+        monitor.settle(ms(18000));
+        assert!(!monitor.is_filled());
+        monitor.focus_workspace(false, ms(18000));
+        monitor.settle(ms(21000));
+        assert!(monitor.is_filled());
+    }
+
+    #[test]
+    fn a_full_screen_hides_the_floating_windows_behind_it() {
+        let mut monitor = monitor(&[1]);
+        monitor.insert_float(7, (200.0, 100.0), None, ms(6000));
+        monitor.focus_window(&0, ms(6000));
+        monitor.toggle_fullscreen(ms(6000));
+        monitor.settle(ms(9000));
+        assert_eq!(place_of(&monitor, 7, ms(9000)), None);
+        // A new dialog is visible, also when the pointer leaves it.
+        monitor.insert_float(8, (200.0, 100.0), Some(&0), ms(9000));
+        assert!(place_of(&monitor, 8, ms(9000)).is_some());
+        assert!(monitor.is_filled());
+        monitor.hover(&0);
+        assert_eq!(monitor.focused(), Some(&0));
+        assert!(place_of(&monitor, 8, ms(9000)).is_some());
+        monitor.focus_window(&0, ms(9000));
+        assert_eq!(place_of(&monitor, 8, ms(9000)), None);
+    }
+
+    #[test]
+    fn a_floating_window_floats_again_after_the_full_screen() {
+        let mut monitor = monitor(&[1]);
+        monitor.insert_float(7, (200.0, 100.0), None, ms(6000));
+        let before = place_of(&monitor, 7, ms(6000));
+        assert!(monitor.enter_fullscreen(&7, ms(6000)));
+        monitor.settle(ms(9000));
+        assert!(!monitor.is_floating(&7) && monitor.is_filled());
+        monitor.leave_fullscreen(&7, ms(9000));
+        monitor.settle(ms(12000));
+        assert!(monitor.is_floating(&7));
+        monitor.drew(&7, (200.0, 100.0), true);
+        assert_eq!(place_of(&monitor, 7, ms(12000)), before);
+        assert_eq!(monitor.focused(), Some(&7));
+        // Mod+F also ends the full screen.
+        monitor.enter_fullscreen(&0, ms(12000));
+        monitor.settle(ms(15000));
+        monitor.focus_window(&0, ms(15000));
+        monitor.toggle_floating(ms(15000));
+        assert!(monitor.is_floating(&0));
+        assert!(!monitor.enter_fullscreen(&99, ms(15000)));
+    }
+
+    #[test]
+    fn a_full_window_goes_to_a_different_workspace() {
+        let mut monitor = monitor(&[2]);
+        monitor.toggle_fullscreen(ms(6000));
+        monitor.settle(ms(9000));
+        monitor.move_to_workspace(true, ms(9000));
+        monitor.settle(ms(12000));
+        assert!(monitor.is_filled());
+        assert_eq!(windows(&monitor), [vec![0], vec![1], vec![]]);
+        // A window that opens next to it takes the focus.
+        monitor.insert(5, ms(12000));
+        monitor.settle(ms(15000));
+        assert!(!monitor.is_filled());
+        monitor.remove(&5, ms(15000));
+        monitor.settle(ms(18000));
+        assert!(monitor.is_filled());
     }
 }

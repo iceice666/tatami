@@ -194,11 +194,13 @@ niri. You do not need to log out of niri:
 2. Start the compositor together with the core and the shell:
 
    ```sh
-   dbus-run-session tatami compositor --shell 2> /tmp/tatami-compositor.log
+   exec dbus-run-session tatami compositor --shell 2> /tmp/tatami-compositor.log
    ```
 
    `dbus-run-session` gives the compositor its own D-Bus session. Without it, some apps open their
-   windows in niri, and the notifications go to the core in niri.
+   windows in niri, and the notifications go to the core in niri. With `exec`, the console shows
+   the login prompt when the compositor stops. Without it, a person who is at the locked computer
+   gets a shell if the compositor stops.
 
 3. Press `Mod+Shift+E` to stop it. Then press `Ctrl+Alt+F1` to go back to niri. The number of the
    console can be different.
@@ -215,6 +217,9 @@ niri. You do not need to log out of niri:
 | Change the width of the window | Mod and a pinch with two fingers | `Mod+-`, `Mod+=` |
 | Make the window floating, or put it back | | `Mod+F` |
 | Switch between the floating windows and the others | | `Mod+Shift+F` |
+| Make the window fill the screen, or put it back | | `Mod+Shift+M` |
+| Lock the session | | `Mod+Alt+L` |
+| Turn off the screens until the next input | | `Mod+Alt+P` |
 | Open the Launchpad | Four fingers that come together | `Mod+Space` |
 
 To drag on the touchpad, tap, and then move the finger immediately. A mark shows where the window
@@ -229,6 +234,25 @@ A floating window has a free position in front of the other windows. Dialogs, la
 picture-in-picture windows open floating. The same operations move a floating window and change its
 size. A drag with Mod moves it without the overview, and a drag with Mod and the right button changes
 its size.
+
+A window that fills the screen hides the bar and the floating windows behind it. Dialogs that open
+later, the Launchpad, and the notifications are still in front of it. An app can also ask for the full
+screen, for example with `F11`.
+
+`Mod+Alt+L` runs `lock_command` from the settings. The program must use the protocol
+`ext-session-lock-v1`. While the session is locked, only this program gets the input, and only the
+keys for the volume, the brightness, the media players, the screens, and the consoles work. If the
+program crashes, the session stays locked, and the screen is dark red. Press `Mod+Alt+L` to start the
+program again.
+
+A different program decides what happens after some time without input. For example, this command locks
+the session after 5 minutes, and turns off the screens after 10 minutes:
+
+```sh
+swayidle -w timeout 300 'your-lock-command' timeout 600 'tatami ctl screens-off'
+```
+
+A video in a visible window, or the presentation mode, stops this.
 
 The other keys of Tatami are the same as in niri, and `Mod+Q` closes the window. When you remove a
 display, its windows go to a different display. If the core or the shell stops, the compositor starts
@@ -247,8 +271,8 @@ DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus busctl --user call org.f
 
 Fcitx 5 continues to run in niri, also after Tatami stops.
 
-These things do not work in this compositor yet: full screen, the lock screen, screen capture and the
-mirror, changes of the resolution, and X11 apps.
+These things do not work in this compositor yet: screen capture and the mirror, changes of the
+resolution, and X11 apps.
 
 The compositor also works in a window of niri. niri uses the swipes with three fingers itself, and
 does not send them to a window. In the window, Mod is Alt, and two fingers do the operations: together

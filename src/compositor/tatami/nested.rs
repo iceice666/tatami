@@ -80,7 +80,10 @@ pub fn listen(events: &LoopHandle<'static, State>, host: WinitEventLoop) -> Resu
                 state.arrange_screens();
             }
         }
-        WinitEvent::Input(event) => state.input(0, event),
+        WinitEvent::Input(event) => {
+            state.note_input(&event);
+            state.input(0, event);
+        }
         WinitEvent::Redraw => {
             if let Err(error) = state.draw_window() {
                 tracing::warn!("cannot draw: {error:#}");
@@ -119,6 +122,7 @@ impl State {
         if let Some(damage) = damage {
             nested.backend.submit(Some(&damage))?;
         }
+        self.screens[0].shows_lock = scene.is_locked;
         if scene.moves {
             nested.request_redraw();
         }

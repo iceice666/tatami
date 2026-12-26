@@ -224,6 +224,7 @@ fn actions(command: Command) -> Vec<Action> {
         Command::Quit => vec![Action::Quit {
             skip_confirmation: true,
         }],
+        Command::TurnOffScreens => vec![Action::PowerOffMonitors {}],
         Command::CenterWindow(id) => vec![Action::CenterWindow { id: Some(id) }],
         Command::Spawn(command) => vec![Action::Spawn { command }],
         Command::EnableOutput { .. } | Command::SetResolution { .. } | Command::SetScale { .. } => {

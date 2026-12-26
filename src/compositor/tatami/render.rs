@@ -15,6 +15,7 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{Color32F, ImportDma};
 use smithay::desktop::{PopupManager, Window};
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as WindowState;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Physical, Point, Rectangle};
@@ -48,6 +49,9 @@ impl Default for Ring {
     }
 }
 
+/// The ID of the black area behind a window that fills the screen.
+struct Backdrop(Id);
+
 /// The IDs of the shapes that are not windows.
 #[derive(Default)]
 pub struct Shapes {
@@ -58,6 +62,9 @@ pub struct Shapes {
 /// How much of the dragged window hides the things behind it.
 const DRAG_ALPHA: f32 = 0.75;
 const MARK_ALPHA: f32 = 0.5;
+/// The user sees this dark red if the lock screen stopped, and the session is still locked. It is
+/// the same color as in niri.
+const LOCKED: Color32F = Color32F::new(0.3, 0.1, 0.1, 1.0);
 
 /// Lets the apps draw with the GPU.
 pub fn share_gpu_buffers(
@@ -90,6 +97,11 @@ pub fn parts(
     let mut parts = Vec::new();
     if let Some(pointer) = scene.pointer {
         cursor.add(&mut parts, renderer, pointer, scale);
+    }
+    if let Some(surface) = &scene.lock {
+        let corner = Point::default();
+        add_popups_of(&mut parts, renderer, surface, corner, scale, 1.0);
+        add_surface(&mut parts, renderer, surface, corner, corner, scale, 1.0);
     }
     for place in &scene.front {
         add_layer(&mut parts, renderer, place, Point::default(), scale, 1.0);
@@ -140,6 +152,9 @@ pub fn parts(
 
 /// The color behind everything. In the overview, it is darker than the workspaces.
 pub fn background(scene: &Scene, theme: &Theme) -> Color32F {
+    if scene.is_locked {
+        return LOCKED;
+    }
     let color = color(theme.surface);
     if scene.rows.is_empty() {
         return color;
@@ -168,10 +183,42 @@ fn physical(rect: Rect, scale: f64) -> Rectangle<i32, Physical> {
     Rectangle::from_extremities(start, end)
 }
 
+/// Whether the app already drew its content for the full screen.
+fn fills_screen(place: &Placement<Window>) -> bool {
+    let toplevel = place.window.toplevel().filter(|_| place.fullscreen);
+    toplevel.is_some_and(|toplevel| {
+        toplevel.with_committed_state(|state| {
+            state.is_some_and(|state| state.states.contains(WindowState::Fullscreen))
+        })
+    })
+}
+
+/// The corner of the content of a window on the screen. A window can be smaller than the full
+/// screen, and is then in the center.
+pub fn content_corner(place: &Placement<Window>) -> (f64, f64) {
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = place.rect;
+    if !fills_screen(place) {
+        return (x, y);
+    }
+    let size = place.window.geometry().size.to_f64().upscale(place.zoom);
+    let space = |full: f64, used: f64| ((full - used) / 2.0).max(0.0).floor();
+    (x + space(width, size.w), y + space(height, size.h))
+}
+
 /// The position of the buffer of a window. Some apps draw a shadow outside the window.
 fn buffer_place(place: &Placement<Window>, scale: f64) -> Point<i32, Physical> {
     let shadow = place.window.geometry().loc.to_f64().to_physical(scale);
-    physical(place.rect, scale).loc - shadow.to_i32_round()
+    content_place(place, scale) - shadow.to_i32_round()
+}
+
+fn content_place(place: &Placement<Window>, scale: f64) -> Point<i32, Physical> {
+    let (x, y) = content_corner(place);
+    physical(Rect { x, y, ..place.rect }, scale).loc
 }
 
 fn add_popups(
@@ -183,7 +230,7 @@ fn add_popups(
     let Some(toplevel) = place.window.toplevel() else {
         return;
     };
-    let window = physical(place.rect, scale).loc;
+    let window = content_place(place, scale);
     add_popups_of(
         parts,
         renderer,
@@ -286,6 +333,11 @@ fn add_window(
         })
     });
     parts.extend(cropped);
+    if fills_screen(place) {
+        let id = place.window.user_data();
+        let id = id.get_or_insert(|| Backdrop(Id::new())).0.clone();
+        add_rect(parts, id, place.rect, scale, Color32F::BLACK);
+    }
 }
 
 fn add_ring(parts: &mut Vec<Part>, place: &Placement<Window>, scale: f64, color: Color32F) {
