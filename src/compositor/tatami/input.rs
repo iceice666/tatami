@@ -72,6 +72,8 @@ enum Key {
     },
     Wider,
     Narrower,
+    /// The window gets the full width, or its width from before.
+    FullWidth,
     Close,
     /// Makes the window floating, or puts it back into the row.
     Float,
@@ -144,6 +146,7 @@ fn key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Ke
         (Keysym::k | Keysym::i, true) => Key::MoveToWorkspace { down: false },
         (Keysym::equal, false) => Key::Wider,
         (Keysym::minus, false) => Key::Narrower,
+        (Keysym::m, false) => Key::FullWidth,
         (Keysym::o, false) => Key::Overview,
         (Keysym::q, false) => Key::Close,
         (Keysym::f, false) => Key::Float,
@@ -439,6 +442,7 @@ impl State {
             Key::MoveToWorkspace { down } => monitor.move_to_workspace(down, now),
             Key::Wider => monitor.resize_by(0.1, now),
             Key::Narrower => monitor.resize_by(-0.1, now),
+            Key::FullWidth => monitor.toggle_full_width(now),
             Key::Close => {
                 if let Some(toplevel) = monitor.focused().and_then(|window| window.toplevel()) {
                     toplevel.send_close();
@@ -1176,6 +1180,8 @@ mod tests {
         };
         assert_eq!(key(&with_shift, false, Keysym::e), Some(Key::Quit));
         assert_eq!(key(&with_shift, false, Keysym::h), None);
+        assert_eq!(key(&logo, false, Keysym::m), Some(Key::FullWidth));
+        assert_eq!(key(&with_shift, false, Keysym::m), Some(Key::Fullscreen));
         let with_alt = ModifiersState { alt: true, ..logo };
         assert_eq!(key(&with_alt, false, Keysym::l), Some(Key::Lock));
         assert_eq!(key(&with_alt, true, Keysym::l), None);

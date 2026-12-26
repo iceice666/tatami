@@ -19,6 +19,8 @@ pub struct Tile<W> {
     pub window: W,
     /// A part of the width of the output, from `MIN_WIDTH` to 1.
     pub width: f64,
+    /// The tile uses the full width now, and `width` is for later.
+    pub is_full_width: bool,
     /// The distance from the place of the tile. It is not 0 while the tile moves to its place.
     pub offset: Motion,
     /// The same for the height, after the user drops the tile.
@@ -41,6 +43,7 @@ impl<W> Tile<W> {
         Self {
             window,
             width: DEFAULT_WIDTH,
+            is_full_width: false,
             offset: Motion::Rest(0.0),
             lift: Motion::Rest(0.0),
             floated: None,
@@ -48,12 +51,17 @@ impl<W> Tile<W> {
         }
     }
 
+    /// The width that the user sees, as a part of the width of the output.
+    pub fn part(&self) -> f64 {
+        if self.is_full_width { 1.0 } else { self.width }
+    }
+
     /// The width in pixels. Two tiles with a half of the width fill the output.
     pub fn pixels(&self, output_width: f64) -> f64 {
         if self.fullscreen.is_some() {
             return output_width;
         }
-        ((output_width - GAP) * self.width - GAP).max(1.0)
+        ((output_width - GAP) * self.part() - GAP).max(1.0)
     }
 }
 
@@ -432,10 +440,23 @@ impl<W: Clone + PartialEq> Workspace<W> {
             let tile = &mut row.tiles[index];
             if tile.fullscreen.is_none() {
                 tile.width = width.clamp(MIN_WIDTH, 1.0);
+                tile.is_full_width = false;
             }
             row.show_focus(None, output_width);
         });
         true
+    }
+
+    /// Gives the focused tile the full width, or its width from before.
+    pub fn toggle_full_width(&mut self, output_width: f64, now: Duration) {
+        self.rearrange(output_width, now, |row| {
+            if let Some(tile) = row.tiles.get_mut(row.focus)
+                && tile.fullscreen.is_none()
+            {
+                tile.is_full_width = !tile.is_full_width;
+            }
+            row.show_focus(None, output_width);
+        });
     }
 
     /// Makes a tile as large as the output.
@@ -485,9 +506,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
 
     /// Finds the places again after the width of the output changed.
     pub fn fit(&mut self, output_width: f64, now: Duration) {
-        if let Some(tile) = self.tiles.get(self.focus) {
-            self.resize_focused(tile.width, output_width, now);
-        }
+        self.rearrange(output_width, now, |row| row.show_focus(None, output_width));
     }
 
     fn next_to_focus(&self, side: Side) -> Option<usize> {

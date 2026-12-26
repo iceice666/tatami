@@ -795,8 +795,18 @@ impl<W: Clone + PartialEq> Monitor<W> {
             let (width, height) = float.ask.unwrap_or((float.rect.width, float.rect.height));
             float.resize((width + step, height), (0.5, 0.5));
         } else if let Some(tile) = row.tiles.get(row.focus) {
-            let width = tile.width + change;
+            let width = tile.part() + change;
             self.workspaces[self.active].resize_focused(width, self.width, now);
+        }
+    }
+
+    /// Gives the focused tile the full width, or its width from before. As in niri, this does
+    /// nothing for a floating window.
+    pub fn toggle_full_width(&mut self, now: Duration) {
+        self.gesture_end(now);
+        let row = &mut self.workspaces[self.active];
+        if row.float_focus.is_none() {
+            row.toggle_full_width(self.width, now);
         }
     }
 
@@ -986,7 +996,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
             let start = (float.rect.width, float.rect.height);
             self.gesture = Some(Gesture::Size { start });
         } else if let Some(tile) = row.tiles.get(row.focus) {
-            let start = tile.width;
+            let start = tile.part();
             self.gesture = Some(Gesture::Width { start });
         }
     }
@@ -2004,6 +2014,46 @@ mod tests {
         monitor.toggle_fullscreen(ms(13000));
         assert!(!monitor.settle(ms(16000)));
         assert_eq!(monitor.placements(ms(16000)), before);
+    }
+
+    #[test]
+    fn a_window_gets_the_full_width_and_goes_back() {
+        let mut monitor = monitor(&[2]);
+        monitor.resize_by(-0.1, ms(6000));
+        monitor.settle(ms(9000));
+        let before = monitor.placements(ms(9000));
+        let full = Some((GAP, GAP, 1000.0 - 2.0 * GAP));
+        monitor.toggle_full_width(ms(9000));
+        monitor.settle(ms(12000));
+        assert_eq!(place_of(&monitor, 1, ms(12000)), full);
+        assert!(!monitor.is_filled());
+        // The full width stays when the size of the screen changes, and after the full screen.
+        monitor.resize(800.0, 600.0, ms(12000));
+        monitor.resize(1000.0, 600.0, ms(12000));
+        monitor.toggle_fullscreen(ms(12000));
+        monitor.toggle_full_width(ms(12000));
+        monitor.toggle_fullscreen(ms(15000));
+        monitor.settle(ms(18000));
+        assert_eq!(place_of(&monitor, 1, ms(18000)), full);
+        monitor.toggle_full_width(ms(18000));
+        monitor.settle(ms(21000));
+        assert_eq!(monitor.placements(ms(21000)), before);
+        // The next change of the width starts from the full width.
+        monitor.toggle_full_width(ms(21000));
+        monitor.resize_by(-0.1, ms(21000));
+        monitor.settle(ms(24000));
+        let (_, _, width) = place_of(&monitor, 1, ms(24000)).unwrap();
+        assert!((width - (990.0 * 0.9 - GAP)).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_floating_window_does_not_get_the_full_width() {
+        let mut monitor = monitor(&[1]);
+        monitor.insert_float(None, 7, (200.0, 100.0), None, ms(6000));
+        let before = monitor.placements(ms(6000));
+        monitor.toggle_full_width(ms(6000));
+        assert_eq!(monitor.placements(ms(9000)), before);
+        Monitor::<usize>::new(1000.0, 600.0).toggle_full_width(ms(0));
     }
 
     #[test]

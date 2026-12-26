@@ -219,6 +219,7 @@ niri. You do not need to log out of niri:
 | Move the window in its workspace | Drag it in the overview, or drag it with Mod | `Mod+Ctrl+H`, `Mod+Ctrl+L` |
 | Move the window to a different workspace | The same | `Mod+Ctrl+J`, `Mod+Ctrl+K` |
 | Change the width of the window | Mod and a pinch with two fingers | `Mod+-`, `Mod+=` |
+| Give the window the full width, or its old width | | `Mod+M` |
 | Make the window floating, or put it back | | `Mod+F` |
 | Switch between the floating windows and the others | | `Mod+Shift+F` |
 | Make the window fill the screen, or put it back | | `Mod+Shift+M` |
