@@ -1,15 +1,16 @@
 //! The picture of a screen, or of one window, for a different program.
 
 use anyhow::{Result, anyhow};
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::{Element, RenderElementStates};
-use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::sync::SyncPoint;
-use smithay::backend::renderer::{Bind, Color32F};
+use smithay::backend::renderer::{Bind, Color32F, ExportMem, Offscreen};
 use smithay::desktop::Window;
-use smithay::utils::{Logical, Physical, Point, Rectangle, Size};
+use smithay::utils::{Logical, Physical, Point, Rectangle, Size, Transform};
 
 use super::monitor::Placement;
 use super::render::{self, Part};
@@ -103,6 +104,28 @@ impl State {
         }
     }
 
+    /// The pixels of a window without the pointer.
+    pub fn window_pixels(&mut self, index: usize, window: &Window) -> Result<Pixels> {
+        let mut picture = self.window_picture(index, window);
+        picture.parts.drain(..picture.pointer_parts);
+        let size = picture.size.to_logical(1).to_buffer(1, Transform::Normal);
+        let format = Fourcc::Abgr8888;
+        let renderer = self.backend.renderer();
+        let mut texture: GlesTexture = renderer.create_buffer(format, size)?;
+        let mut target = renderer.bind(&mut texture)?;
+        let mut changes = OutputDamageTracker::new(picture.size, picture.scale, Transform::Normal);
+        let background = picture.background;
+        changes
+            .render_output(renderer, &mut target, 0, &picture.parts, background)
+            .map_err(|error| anyhow!("{error}"))?;
+        let all = Rectangle::from_size(size);
+        let copy = renderer.copy_framebuffer(&target, all, format)?;
+        Ok(Pixels {
+            data: renderer.map_texture(&copy)?.to_vec(),
+            size: (size.w as u32, size.h as u32),
+        })
+    }
+
     fn pointer_parts(&mut self, pointer: Option<Point<f64, Logical>>, scale: f64) -> Vec<Part> {
         let mut parts = Vec::new();
         if let Some(pointer) = pointer {
@@ -122,6 +145,12 @@ impl State {
         let content = pointer - self.screens[index].position - corner;
         Some(content + window.geometry().loc.to_f64())
     }
+}
+
+/// The pixels of a picture. Each one has the bytes red, green, blue, and alpha.
+pub struct Pixels {
+    pub data: Vec<u8>,
+    pub size: (u32, u32),
 }
 
 /// The size of the picture of a window. The corner is a position in the coordinates of the surface.

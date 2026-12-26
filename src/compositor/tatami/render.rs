@@ -100,6 +100,10 @@ pub fn parts(
     if let Some(pointer) = scene.pointer {
         cursor.add(&mut parts, renderer, pointer, scale);
     }
+    if let Some((surface, corner)) = &scene.drag_image {
+        let corner = corner.to_physical(scale).to_i32_round();
+        add_surface(&mut parts, renderer, surface, corner, corner, scale, 1.0);
+    }
     if let Some(surface) = &scene.lock {
         let corner = Point::default();
         add_popups_of(&mut parts, renderer, surface, corner, scale, 1.0);

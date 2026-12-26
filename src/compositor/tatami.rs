@@ -20,9 +20,11 @@ mod picture;
 mod render;
 mod rules;
 mod screencopy;
+mod screenshot;
 mod stream;
 mod tty;
 mod workspace;
+mod x11;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -39,6 +41,7 @@ use smithay::input::keyboard::{Keycode, ModifiersState, XkbConfig};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
+use smithay::reexports::calloop::channel::Sender;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{
@@ -48,7 +51,7 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{St
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeMode;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Display, DisplayHandle};
+use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
 use smithay::utils::{
     Clock, Logical, Monotonic, Point, Rectangle, SERIAL_COUNTER, Size, Transform,
 };
@@ -64,7 +67,9 @@ use smithay::wayland::input_method::{InputMethodManagerState, InputMethodSeat};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::selection::ext_data_control::DataControlState as ExtDataControlState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
+use smithay::wayland::selection::wlr_data_control::DataControlState as WlrDataControlState;
 use smithay::wayland::session_lock::{LockSurface, SessionLockManagerState};
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::wlr_layer::{Layer, WlrLayerShellState};
@@ -86,6 +91,7 @@ use self::lock::Lock;
 use self::monitor::{Monitor, Placement, Rect};
 use self::nested::Nested;
 use self::tty::Tty;
+use self::x11::X11;
 use crate::action::SCRATCH_WORKSPACE;
 use crate::compositor::{is_laptop, remote};
 use crate::ipc;
@@ -161,6 +167,8 @@ struct Scene {
     moves: bool,
     /// The position of the pointer on this screen.
     pointer: Option<Point<f64, Logical>>,
+    /// The image of the content that the user drags between apps, and its corner.
+    drag_image: Option<(WlSurface, Point<f64, Logical>)>,
     scale: f64,
 }
 
@@ -214,6 +222,13 @@ struct Person {
     layer: Option<LayerSurface>,
 }
 
+/// The image that an app shows while the user drags some of its content.
+struct DragImage {
+    surface: WlSurface,
+    /// The position of the corner, relative to the pointer.
+    offset: Point<i32, Logical>,
+}
+
 /// The size of a new window on each screen, and the surface with the keyboard.
 type LayerChange = (Vec<(f64, f64)>, Option<LayerSurface>);
 
@@ -250,6 +265,11 @@ struct State {
     casts: Casts,
     /// The copies that wait for a change on their screens.
     copies: Vec<screencopy::Copy>,
+    /// The channel for the clipboard.
+    clipboard: Sender<screenshot::Image>,
+    /// `None` if the X11 apps cannot run.
+    x11: Option<X11>,
+    drag_image: Option<DragImage>,
     cursor: Cursor,
     backend: Backend,
     dmabuf: (DmabufState, DmabufGlobal),
@@ -267,6 +287,9 @@ struct Protocols {
     seats: SeatState<State>,
     data_device: DataDeviceState,
     primary_selection: PrimarySelectionState,
+    /// The programs for the history of the clipboard use one of these two.
+    wlr_data_control: WlrDataControlState,
+    ext_data_control: ExtDataControlState,
     _outputs: OutputManagerState,
     _decoration: XdgDecorationState,
     kde_decoration: KdeDecorationState,
@@ -286,6 +309,9 @@ struct Protocols {
 
 impl Protocols {
     fn new(display: &DisplayHandle, events: LoopHandle<'static, State>) -> Self {
+        let primary = PrimarySelectionState::new::<State>(display);
+        let wlr = WlrDataControlState::new::<State, _>(display, Some(&primary), |_| true);
+        let ext = ExtDataControlState::new::<State, _>(display, Some(&primary), |_| true);
         Self {
             compositor: CompositorState::new_v6::<State>(display),
             xdg_shell: XdgShellState::new_with_capabilities::<State>(
@@ -296,7 +322,9 @@ impl Protocols {
             shm: ShmState::new::<State>(display, Vec::new()),
             seats: SeatState::new(),
             data_device: DataDeviceState::new::<State>(display),
-            primary_selection: PrimarySelectionState::new::<State>(display),
+            primary_selection: primary,
+            wlr_data_control: wlr,
+            ext_data_control: ext,
             _outputs: OutputManagerState::new_with_xdg_output::<State>(display),
             _decoration: XdgDecorationState::new::<State>(display),
             kde_decoration: KdeDecorationState::new::<State>(display, KdeMode::Server),
@@ -367,6 +395,9 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
     let socket = listen(&events, display)?;
     let (to_bus, notices) = tokio::sync::mpsc::unbounded_channel();
     let casts = Casts::new(&loop_handle, to_bus)?;
+    let clipboard = screenshot::listen(&loop_handle)?;
+    let x11 = x11::open(&loop_handle)
+        .inspect_err(|error| tracing::info!("X11 apps cannot run: {error:#}"));
     let mut state = State {
         clock: Clock::new(),
         signal: events.get_signal(),
@@ -399,6 +430,9 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
         mirror: None,
         casts,
         copies: Vec::new(),
+        clipboard,
+        x11: x11.ok(),
+        drag_image: None,
         cursor: Cursor::new(backend.is_nested()),
         backend,
         dmabuf,
@@ -412,6 +446,7 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
     }
     state.scan_displays();
     ensure!(!state.screens.is_empty(), "no display found");
+    state.wait_for_x11();
     let timer =
         events
             .handle()
@@ -422,8 +457,12 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
     timer.map_err(|error| error.error)?;
 
     tracing::info!("the apps can use WAYLAND_DISPLAY={}", state.socket);
-    let socket = (!state.backend.is_nested()).then(|| state.socket.clone());
-    let bus = bus::listen(&state.events, notices, state.awake.on_bus.clone(), socket)?;
+    let address = bus::Address {
+        socket: state.socket.clone(),
+        x11: state.x11.as_ref().map(|x11| x11.display.clone()),
+    };
+    let address = (!state.backend.is_nested()).then_some(address);
+    let bus = bus::listen(&state.events, notices, state.awake.on_bus.clone(), address)?;
     if state.backend.is_nested() {
         state.start_programs();
     } else {
@@ -519,6 +558,9 @@ impl State {
             // The app must not use the other compositor.
             .env_remove("DISPLAY")
             .env_remove("NIRI_SOCKET");
+        if let Some(x11) = &self.x11 {
+            command.env("DISPLAY", &x11.display);
+        }
         command
     }
 
@@ -818,6 +860,10 @@ impl State {
         let area = screen.area();
         let pointer = area.contains(pointer).then(|| pointer - area.loc);
         let is_locked = matches!(self.lock, Lock::Closing(_) | Lock::Closed(_));
+        let drag_image = self.drag_image.as_ref().zip(pointer);
+        let drag_image = drag_image
+            .filter(|(image, _)| image.surface.is_alive())
+            .map(|(image, pointer)| (image.surface.clone(), pointer + image.offset.to_f64()));
         let mirror = self.mirror.as_ref();
         let is_mirror = mirror.is_some_and(|mirror| mirror.is_on(&screen.output));
         if is_locked || is_mirror {
@@ -840,6 +886,7 @@ impl State {
                 mark: None,
                 moves: false,
                 pointer,
+                drag_image: None,
                 scale: screen.scale(),
             };
         }
@@ -855,6 +902,7 @@ impl State {
             mark: screen.monitor.mark(now),
             moves,
             pointer,
+            drag_image,
             scale: screen.scale(),
         }
     }
@@ -866,6 +914,9 @@ impl State {
         let on_screen = |_: &_, _: &_| Some(output.clone());
         let always = Some(Duration::ZERO);
         if let Some(surface) = &scene.lock {
+            send_frames_surface_tree(surface, output, now, always, on_screen);
+        }
+        if let Some((surface, _)) = &scene.drag_image {
             send_frames_surface_tree(surface, output, now, always, on_screen);
         }
         for place in &scene.placements {

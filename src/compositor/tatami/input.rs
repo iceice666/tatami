@@ -29,6 +29,7 @@ use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use super::layer::{BACK, FRONT};
 use super::monitor::{Monitor, Placement};
 use super::render::content_corner;
+use super::screenshot::Shot;
 use super::workspace::Side;
 use super::{Backend, State};
 use crate::action::Action;
@@ -80,6 +81,7 @@ enum Key {
     /// The core starts the lock screen.
     Lock,
     ScreensOff,
+    Screenshot(Shot),
     /// The core does this action.
     Core(Action),
     Quit,
@@ -94,6 +96,18 @@ fn has_mod(modifiers: &ModifiersState, is_nested: bool) -> bool {
     } else {
         modifiers.logo && !modifiers.alt
     }
+}
+
+/// The keys are the same as in niri.
+fn screenshot_key(modifiers: &ModifiersState, symbol: Keysym) -> Option<Key> {
+    let shot = match (modifiers.ctrl, modifiers.alt, modifiers.shift) {
+        (false, false, false) => Shot::Area,
+        (false, false, true) => Shot::Edit,
+        (true, false, false) => Shot::Screen,
+        (false, true, false) => Shot::Window,
+        _ => return None,
+    };
+    (symbol == Keysym::Print && !modifiers.logo).then_some(Key::Screenshot(shot))
 }
 
 /// The action of a key together with Mod.
@@ -344,6 +358,8 @@ impl State {
             let action = in_overview.or(action);
             let console = console(handle.modified_sym()).filter(|_| !is_nested);
             let action = action.or(console);
+            let screenshot = symbol.and_then(|symbol| screenshot_key(modifiers, symbol));
+            let action = action.or(screenshot);
             match action.filter(|action| !is_locked || works_when_locked(action)) {
                 Some(action) => {
                     used.push(code);
@@ -402,6 +418,11 @@ impl State {
             self.ask_core(ipc::Request::Action(action));
             return;
         }
+        // The control center and the Launchpad stay open.
+        if let Key::Screenshot(shot) = action {
+            self.take_screenshot(person, shot);
+            return;
+        }
         self.people[person].layer = None;
         let monitor = &mut self.screens[self.people[person].screen].monitor;
         match action {
@@ -416,7 +437,7 @@ impl State {
                     toplevel.send_close();
                 }
             }
-            Key::Core(_) => unreachable!("the core got this action"),
+            Key::Core(_) | Key::Screenshot(_) => unreachable!("these actions are done"),
             Key::Start => self.start_command(),
             Key::Quit => self.signal.stop(),
             Key::Float => monitor.toggle_floating(now),
@@ -733,7 +754,7 @@ impl State {
         pointer.motion(self, under, &motion);
         pointer.frame(self);
         // The window shows the pointer of the outer compositor.
-        if !self.backend.is_nested() {
+        if !self.backend.is_nested() || self.drag_image.is_some() {
             self.backend.request_redraw(None);
         }
     }
@@ -1174,5 +1195,11 @@ mod tests {
             Some(Key::MoveToWorkspace { down: false })
         );
         assert_eq!(key(&alt, true, Keysym::a), None);
+        let shot = |modifiers: &ModifiersState| screenshot_key(modifiers, Keysym::Print);
+        let area = shot(&ModifiersState::default());
+        assert_eq!(area, Some(Key::Screenshot(Shot::Area)));
+        assert_eq!(shot(&alt), Some(Key::Screenshot(Shot::Window)));
+        assert_eq!((shot(&logo), shot(&with_ctrl)), (None, None));
+        assert_eq!(screenshot_key(&alt, Keysym::a), None);
     }
 }

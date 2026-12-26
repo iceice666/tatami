@@ -5,7 +5,9 @@
 //! and GNOME Shell. Copyright: Ivan Molodetskikh and the niri contributors, GPL-3.0-or-later.
 
 use std::collections::HashMap;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
@@ -28,6 +30,7 @@ use zbus::zvariant::{
 use zbus::{Connection, interface};
 
 use super::control::{names, window_id};
+use super::screenshot::{self, Tools};
 use super::{Client, Screen, State, idle};
 use crate::compositor::{self, is_laptop};
 
@@ -68,6 +71,17 @@ pub enum Notice {
     /// The session with this ID ended.
     Stopped(u64),
     DisplaysChanged,
+    /// The file with the new screenshot, or the error.
+    Screenshot(Result<PathBuf, String>),
+}
+
+/// How the apps find the compositor.
+#[derive(Clone)]
+pub struct Address {
+    /// The name of the Wayland socket.
+    pub socket: String,
+    /// The X11 display, if X11 apps can run.
+    pub x11: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -459,6 +473,60 @@ fn describe(display: Display) -> (Monitor, LogicalMonitor) {
     (monitor, logical)
 }
 
+/// The screenshots for the apps. The files go to the same directory as the ones of the user.
+struct Screenshot(Tools);
+
+impl Screenshot {
+    async fn take(
+        &self,
+        copy: impl FnOnce(&Tools) -> Result<Option<Vec<u8>>> + Send + 'static,
+    ) -> fdo::Result<PathBuf> {
+        let tools = self.0.clone();
+        let task = tokio::task::spawn_blocking(move || match copy(&tools)? {
+            Some(png) => screenshot::save(&png),
+            None => Err(anyhow!("the user cancelled")),
+        });
+        let result = task.await.map_err(|error| failed(error.to_string()))?;
+        result.map_err(|error| failed(format!("{error:#}")))
+    }
+}
+
+#[interface(name = "org.gnome.Shell.Screenshot")]
+impl Screenshot {
+    /// Copies all screens.
+    async fn screenshot(
+        &self,
+        include_cursor: bool,
+        _flash: bool,
+        _filename: &str,
+    ) -> fdo::Result<(bool, String)> {
+        let copy = move |tools: &Tools| {
+            let arguments: &[&str] = if include_cursor { &["-c"] } else { &[] };
+            tools.copy(arguments).map(Some)
+        };
+        let path = self.take(copy).await?;
+        Ok((true, path.to_string_lossy().into_owned()))
+    }
+
+    /// Copies the area that the user selects.
+    async fn interactive_screenshot(&self) -> fdo::Result<(bool, String)> {
+        let path = self.take(Tools::copy_area).await?;
+        Ok((true, file_url(&path)))
+    }
+}
+
+fn file_url(path: &Path) -> String {
+    let mut url = "file://".to_owned();
+    for byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(byte) {
+            url.push(char::from(*byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
 struct DisplayConfig(Link);
 
 #[interface(name = "org.gnome.Mutter.DisplayConfig")]
@@ -551,7 +619,7 @@ pub fn listen(
     events: &LoopHandle<'static, State>,
     notices: UnboundedReceiver<Notice>,
     awake: idle::OnBus,
-    socket: Option<String>,
+    address: Option<Address>,
 ) -> Result<Listener> {
     let (sender, calls) = channel::channel();
     let source = events.insert_source(calls, |event, (), state| {
@@ -571,7 +639,7 @@ pub fn listen(
             runtime.block_on(async {
                 let link = Link(sender);
                 tokio::spawn(quit_after_signal(link.clone()));
-                run(link, notices, awake, socket).await;
+                run(link, notices, awake, address).await;
             });
         })?;
     Ok(Listener(listener))
@@ -604,7 +672,7 @@ async fn run(
     link: Link,
     mut notices: UnboundedReceiver<Notice>,
     awake: idle::OnBus,
-    socket: Option<String>,
+    address: Option<Address>,
 ) {
     let calls = link.clone();
     let bus = match Connection::session().await {
@@ -625,13 +693,17 @@ async fn run(
         std::future::pending::<()>().await;
     };
     let portal = async {
-        if let Some(socket) = socket
-            && let Err(error) = serve(&bus, link, &mut notices, &socket).await
+        if let Some(address) = address
+            && let Err(error) = serve(&bus, link, &mut notices, &address).await
         {
             tracing::info!("the apps cannot record the screen: {error:#}");
         }
         let _ = calls.send(Call::Ready);
-        while notices.recv().await.is_some() {}
+        while let Some(notice) = notices.recv().await {
+            if let Notice::Screenshot(result) = notice {
+                show_result(&bus, result);
+            }
+        }
     };
     tokio::select! {
         () = screen_saver => {}
@@ -644,7 +716,7 @@ async fn serve(
     bus: &Connection,
     link: Link,
     notices: &mut UnboundedReceiver<Notice>,
-    socket: &str,
+    address: &Address,
 ) -> Result<()> {
     let casts = ScreenCast {
         link: link.clone(),
@@ -658,6 +730,10 @@ async fn serve(
         .await?;
     let introspect = Introspect(link.clone());
     server.at("/org/gnome/Shell/Introspect", introspect).await?;
+    let screenshot = Screenshot(Tools {
+        socket: address.socket.clone(),
+    });
+    server.at("/org/gnome/Shell/Screenshot", screenshot).await?;
     let channel = ServiceChannel(link.clone());
     server
         .at("/org/gnome/Mutter/ServiceChannel", channel)
@@ -671,6 +747,7 @@ async fn serve(
         "Mutter.ServiceChannel",
         "Mutter.DisplayConfig",
         "Shell.Introspect",
+        "Shell.Screenshot",
         "Mutter.ScreenCast",
     ] {
         let name = format!("org.gnome.{name}");
@@ -678,7 +755,7 @@ async fn serve(
             .await
             .with_context(|| format!("a different program has the name {name}"))?;
     }
-    let old = share_environment(bus, socket).await;
+    let old = share_environment(bus, address).await;
     if let Err(error) = start_session(bus).await {
         tracing::info!("cannot start {TARGET}: {error}");
         // Without systemd, nothing can start the portal again. So it must not start too early.
@@ -727,7 +804,39 @@ async fn tell(bus: &Connection, casts: &ScreenCast, notice: Notice) -> zbus::Res
             let emitter = SignalEmitter::new(bus, "/org/gnome/Mutter/DisplayConfig")?;
             DisplayConfig::monitors_changed(&emitter).await
         }
+        Notice::Screenshot(result) => {
+            show_result(bus, result);
+            Ok(())
+        }
     }
+}
+
+/// Tells the user about a new screenshot.
+fn show_result(bus: &Connection, result: Result<PathBuf, String>) {
+    let bus = bus.clone();
+    // The service for the notifications can be slow or not there.
+    tokio::spawn(async move {
+        let (image, title, text) = match &result {
+            Ok(path) => (
+                file_url(path),
+                "Screenshot captured",
+                "You can paste the image from the clipboard.",
+            ),
+            Err(error) => (String::new(), "Cannot take a screenshot", error.as_str()),
+        };
+        let name = "org.freedesktop.Notifications";
+        let actions: &[&str] = &[];
+        let hints = HashMap::from([
+            ("transient", Value::from(true)),
+            ("urgency", Value::from(1_u8)),
+        ]);
+        let message = ("Tatami", 0_u32, image, title, text, actions, hints, -1);
+        let path = "/org/freedesktop/Notifications";
+        let answer = bus.call_method(Some(name), path, Some(name), "Notify", &message);
+        if let Err(error) = answer.await {
+            tracing::info!("cannot show a notification: {error}");
+        }
+    });
 }
 
 /// The variables, and `None` for each one that must not exist.
@@ -735,9 +844,10 @@ type Environment = Vec<(&'static str, Option<String>)>;
 
 /// The programs that D-Bus and systemd start must find this compositor. Returns the old variables
 /// of systemd.
-async fn share_environment(bus: &Connection, socket: &str) -> Environment {
+async fn share_environment(bus: &Connection, address: &Address) -> Environment {
     let new: Environment = vec![
-        ("WAYLAND_DISPLAY", Some(socket.to_owned())),
+        ("WAYLAND_DISPLAY", Some(address.socket.clone())),
+        ("DISPLAY", address.x11.clone()),
         ("XDG_CURRENT_DESKTOP", Some(DESKTOP.to_owned())),
         ("XDG_SESSION_TYPE", Some("wayland".to_owned())),
     ];
@@ -883,6 +993,12 @@ mod tests {
             ("XDG_CURRENT_DESKTOP", Some("niri".into())),
         ];
         assert_eq!(old_values(&new, &old), expected);
+    }
+
+    #[test]
+    fn a_url_has_no_special_letters() {
+        let url = file_url(Path::new("/a/Screenshot 1 (é).png"));
+        assert_eq!(url, "file:///a/Screenshot%201%20%28%C3%A9%29.png");
     }
 
     #[test]

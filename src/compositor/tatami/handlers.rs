@@ -1,5 +1,7 @@
 //! What the compositor does with the requests of the apps.
 
+use std::os::fd::OwnedFd;
+
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::ImportDma;
 use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
@@ -7,7 +9,7 @@ use smithay::desktop::{
     PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Window, find_popup_root_surface, get_popup_toplevel_coords,
 };
 use smithay::desktop::utils::bbox_from_surface_tree;
-use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
+use smithay::input::dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source};
 use smithay::input::keyboard::LedState;
 use smithay::input::pointer::{CursorImageStatus, Focus};
 use smithay::input::{Seat, SeatHandler, SeatState};
@@ -22,12 +24,19 @@ use smithay::reexports::wayland_server::{Client as WaylandClient, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface, with_states,
+    CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
+    is_sync_subsurface, with_states,
 };
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::fractional_scale::{FractionalScaleHandler};
 use smithay::wayland::output::OutputHandler;
-use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
+use smithay::wayland::selection::ext_data_control::{
+    DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
+};
+use smithay::wayland::selection::wlr_data_control::{
+    DataControlHandler as WlrDataControlHandler, DataControlState as WlrDataControlState,
+};
 use smithay::wayland::input_method::{self, InputMethodHandler, InputMethodSeat};
 use smithay::wayland::selection::data_device::{
     DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
@@ -46,7 +55,8 @@ use smithay::wayland::tablet_manager::TabletSeatHandler;
 use super::layer::root_of;
 use super::monitor::Request;
 use super::render::content_corner;
-use super::{Backend, Client, Screen, State, configure, find, rules, send_scale};
+use super::screenshot::{self, Image};
+use super::{Backend, Client, DragImage, Screen, State, configure, find, rules, send_scale};
 
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -85,6 +95,7 @@ impl CompositorHandler for State {
             tracing::warn!("cannot open a menu: {error}");
         }
         self.continue_lock();
+        self.move_drag_image(surface);
         self.redraw_surface(surface);
     }
 
@@ -94,6 +105,18 @@ impl CompositorHandler for State {
 }
 
 impl State {
+    /// The app can change the position of the image with each new picture.
+    fn move_drag_image(&mut self, surface: &WlSurface) {
+        let image = self.drag_image.as_mut();
+        if let Some(image) = image.filter(|image| image.surface == *surface) {
+            let movement = with_states(surface, |states| {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                attributes.current().buffer_delta.take()
+            });
+            image.offset += movement.unwrap_or_default();
+        }
+    }
+
     /// Draws the screen with this surface again. A surface that is not in a window can be anywhere,
     /// for example the image of the pointer.
     fn redraw_surface(&mut self, surface: &WlSurface) {
@@ -572,13 +595,44 @@ impl DmabufHandler for State {
     }
 }
 
-impl DndGrabHandler for State {}
+impl DndGrabHandler for State {
+    /// The user continues in the window that got the content.
+    fn dropped(
+        &mut self,
+        _: Option<DndTarget<'_, Self>>,
+        is_accepted: bool,
+        seat: Seat<Self>,
+        location: Point<f64, Logical>,
+    ) {
+        self.drag_image = None;
+        // The pointer still has its grab here.
+        self.events.insert_idle(move |state| {
+            let mut people = state.people.iter();
+            let person = people.position(|person| person.seat == seat);
+            if let Some((person, screen)) = person.zip(state.screen_at(location)) {
+                state.people[person].screen = screen;
+                if let Some(place) = state.window_at(location).filter(|_| is_accepted) {
+                    let now = state.now();
+                    let monitor = &mut state.screens[screen].monitor;
+                    monitor.focus_window(&place.window, now);
+                    state.people[person].layer = None;
+                }
+            }
+            state.update_windows();
+        });
+    }
+
+    fn cancelled(&mut self, _: Seat<Self>, _: Point<f64, Logical>) {
+        self.drag_image = None;
+        self.backend.request_redraw(None);
+    }
+}
 
 impl WaylandDndGrabHandler for State {
     fn dnd_requested<S: Source>(
         &mut self,
         source: S,
-        _: Option<WlSurface>,
+        image: Option<WlSurface>,
         seat: Seat<Self>,
         serial: Serial,
         kind: GrabType,
@@ -590,6 +644,11 @@ impl WaylandDndGrabHandler for State {
         if let Some((pointer, start)) = pointer.zip(start) {
             let grab = DnDGrab::new_pointer(&self.display, start, source, seat);
             pointer.set_grab(self, grab, serial, Focus::Keep);
+            self.drag_image = image.map(|surface| DragImage {
+                surface,
+                offset: Point::default(),
+            });
+            self.backend.request_redraw(None);
         } else {
             source.cancel();
         }
@@ -609,7 +668,31 @@ impl PrimarySelectionHandler for State {
 }
 
 impl SelectionHandler for State {
-    type SelectionUserData = ();
+    type SelectionUserData = Image;
+
+    /// An app reads the picture that a screenshot put into the clipboard.
+    fn send_selection(
+        &mut self,
+        _: SelectionTarget,
+        _: String,
+        file: OwnedFd,
+        _: Seat<Self>,
+        image: &Image,
+    ) {
+        screenshot::send(image.clone(), file);
+    }
+}
+
+impl WlrDataControlHandler for State {
+    fn data_control_state(&mut self) -> &mut WlrDataControlState {
+        &mut self.protocols.wlr_data_control
+    }
+}
+
+impl ExtDataControlHandler for State {
+    fn data_control_state(&mut self) -> &mut ExtDataControlState {
+        &mut self.protocols.ext_data_control
+    }
 }
 
 impl ShmHandler for State {
@@ -632,8 +715,10 @@ impl OutputHandler for State {}
 
 smithay::delegate_compositor!(State);
 smithay::delegate_cursor_shape!(State);
+smithay::delegate_data_control!(State);
 smithay::delegate_data_device!(State);
 smithay::delegate_dmabuf!(State);
+smithay::delegate_ext_data_control!(State);
 smithay::delegate_fractional_scale!(State);
 smithay::delegate_input_method_manager!(State);
 smithay::delegate_kde_decoration!(State);
