@@ -4,6 +4,7 @@
 
 mod control;
 mod cursor;
+mod floating;
 mod handlers;
 mod input;
 mod layer;
@@ -11,6 +12,7 @@ mod monitor;
 mod motion;
 mod nested;
 mod render;
+mod rules;
 mod tty;
 mod workspace;
 
@@ -24,7 +26,7 @@ use smithay::backend::renderer::ImportMemWl;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::desktop::space::SpaceElement;
 use smithay::desktop::utils::send_frames_surface_tree;
-use smithay::desktop::{LayerSurface, PopupManager, Window};
+use smithay::desktop::{LayerSurface, PopupKind, PopupManager, Window};
 use smithay::input::keyboard::{Keycode, ModifiersState, XkbConfig};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
@@ -48,6 +50,7 @@ use smithay::wayland::compositor::{
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
 use smithay::wayland::fractional_scale::{FractionalScaleManagerState, with_fractional_scale};
+use smithay::wayland::input_method::{InputMethodManagerState, InputMethodSeat};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::selection::data_device::DataDeviceState;
@@ -59,12 +62,14 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::socket::ListeningSocketSource;
+use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
+use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 
 use self::control::{Socket, Watchers};
 use self::cursor::Cursor;
 use self::layer::LayerPlace;
-use self::monitor::{Monitor, Placement, Rect};
+use self::monitor::{Monitor, Placement, Rect, Request};
 use self::nested::Nested;
 use self::tty::Tty;
 use crate::action::SCRATCH_WORKSPACE;
@@ -218,6 +223,10 @@ struct Protocols {
     _cursor_shape: CursorShapeManagerState,
     _single_pixel: SinglePixelBufferState,
     _pointer_gestures: PointerGesturesState,
+    _text_input: TextInputManagerState,
+    _input_method: InputMethodManagerState,
+    /// The input method sends the keys that it does not use back to the app with this protocol.
+    _virtual_keyboard: VirtualKeyboardManagerState,
 }
 
 impl Protocols {
@@ -238,6 +247,9 @@ impl Protocols {
             _cursor_shape: CursorShapeManagerState::new::<State>(display),
             _single_pixel: SinglePixelBufferState::new::<State>(display),
             _pointer_gestures: PointerGesturesState::new::<State>(display),
+            _text_input: TextInputManagerState::new::<State>(display),
+            _input_method: InputMethodManagerState::new::<State, _>(display, |_| true),
+            _virtual_keyboard: VirtualKeyboardManagerState::new::<State, _>(display, |_| true),
         }
     }
 }
@@ -462,10 +474,17 @@ impl State {
         let monitors = self.people.iter();
         let monitors = monitors.map(|person| &self.screens[person.screen].monitor);
         let focused: Vec<_> = monitors.map(|monitor| monitor.focused().cloned()).collect();
+        for screen in &mut self.screens {
+            screen.monitor.raise_dialogs(|dialog, parent| {
+                let parent = parent.toplevel().map(|parent| parent.wl_surface());
+                let wanted = dialog.toplevel().and_then(|dialog| dialog.parent());
+                wanted.is_some() && wanted.as_ref() == parent
+            });
+        }
         for screen in &self.screens {
             let others = self.screens.iter().map(|other| &other.output);
             let others = others.filter(|other| **other != screen.output);
-            for (window, (width, height)) in screen.monitor.windows() {
+            for (window, Request { size, .. }) in screen.monitor.windows() {
                 for other in others.clone() {
                     window.output_leave(other);
                 }
@@ -474,7 +493,7 @@ impl State {
                 window.set_activated(
                     focused.any(|(other, layer)| other.as_ref() == Some(window) && layer.is_none()),
                 );
-                configure(window, width, height);
+                configure(window, Some(size));
             }
         }
         for (index, window) in focused.into_iter().enumerate() {
@@ -534,7 +553,10 @@ impl State {
         for person in 0..self.people.len() {
             let seat = self.people[person].seat.clone();
             let serial = SERIAL_COUNTER.next_serial();
-            if let Some(keyboard) = seat.get_keyboard() {
+            // The input method ends its own grab when the text field loses the focus.
+            if let Some(keyboard) = seat.get_keyboard()
+                && !seat.input_method().keyboard_grabbed()
+            {
                 keyboard.unset_grab(self);
             }
             if let Some(pointer) = seat.get_pointer() {
@@ -548,6 +570,9 @@ impl State {
                 };
                 let root = toplevel.wl_surface();
                 for (popup, _) in PopupManager::popups_for_surface(root) {
+                    if matches!(popup, PopupKind::InputMethod(_)) {
+                        continue;
+                    }
                     if let Err(error) = PopupManager::dismiss_popup(root, &popup) {
                         tracing::debug!("cannot close a menu: {error}");
                     }
@@ -708,14 +733,15 @@ fn send_scale(output: &Output, surface: &WlSurface, data: &SurfaceData) {
     });
 }
 
-/// Sends the size to a window if it is different from the last one.
-fn configure(window: &Window, width: f64, height: f64) {
+/// Sends the size to a window if it is different from the last one. Without a size, the app decides.
+fn configure(window: &Window, size: Option<(f64, f64)>) {
     let Some(toplevel) = window.toplevel() else {
         return;
     };
     toplevel.with_pending_state(|state| {
-        state.size = Some((width.round() as i32, height.round() as i32).into());
-        // A tiled window has no shadow and no round corners.
+        state.size =
+            size.map(|(width, height)| (width.round() as i32, height.round() as i32).into());
+        // A tiled window has no shadow and no round corners. The floating windows look the same.
         for side in [
             WindowState::TiledLeft,
             WindowState::TiledRight,

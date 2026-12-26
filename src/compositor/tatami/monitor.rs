@@ -6,8 +6,9 @@
 
 use std::time::Duration;
 
+use super::floating::{self, Float, Item};
 use super::motion::{Motion, RubberBand, Swipe};
-use super::workspace::{GAP, Side, Tile, Workspace};
+use super::workspace::{GAP, MIN_WIDTH, Side, Tile, Workspace};
 
 /// The fingers must move this far before the direction is clear.
 const THRESHOLD: f64 = 16.0;
@@ -62,6 +63,14 @@ pub struct Placement<W> {
     pub focused: bool,
     /// Whether the user drags the window.
     pub dragged: bool,
+    pub floating: bool,
+}
+
+/// What the layout wants from an app.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Request {
+    pub size: (f64, f64),
+    pub floating: bool,
 }
 
 #[derive(Debug)]
@@ -84,23 +93,26 @@ enum Gesture {
     Overview { swipe: Swipe, start: f64 },
     /// Changes the width of the focused tile.
     Width { start: f64 },
+    /// Changes the size of the focused floating window.
+    Size { start: (f64, f64) },
 }
 
-/// A tile that is not in a workspace, because the user drags it.
+/// A window that is not in a workspace, because the user drags it.
 #[derive(Debug)]
 pub struct Drag<W> {
-    tile: Tile<W>,
-    /// The place on the tile that the pointer holds, as parts of its size.
+    item: Item<W>,
+    /// The place on the window that the pointer holds, as parts of its size.
     grab: (f64, f64),
     pointer: (f64, f64),
-    /// The ID of the workspace where the tile was, and its index there.
+    /// The ID of the workspace where the window was, and the index of a tile there.
     home: (u64, usize),
 }
 
-/// The place where a dragged tile goes.
+/// The place where a dragged window goes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Target {
-    /// The index of the workspace, and the index of the tile in it.
+    /// The index of the workspace, and the index of the tile in it. The second number has no meaning
+    /// for a floating window.
     Row(usize, usize),
     /// A new workspace with this index.
     New(usize),
@@ -171,8 +183,27 @@ impl<W: Clone + PartialEq> Monitor<W> {
     pub fn resize(&mut self, width: f64, height: f64, now: Duration) {
         self.gesture_end(now);
         (self.width, self.height) = (width, height);
-        for workspace in &mut self.workspaces {
-            workspace.fit(width, now);
+        for row in &mut self.workspaces {
+            row.fit(width, now);
+        }
+        self.keep_floats();
+    }
+
+    /// Moves the floating windows back to the screen after its size changed.
+    fn keep_floats(&mut self) {
+        let area = self.free_area();
+        for float in self.workspaces.iter_mut().flat_map(|row| &mut row.floats) {
+            float.rect = floating::reachable(&area, float.rect);
+        }
+    }
+
+    /// The part of a workspace that the bars do not use.
+    fn free_area(&self) -> Rect {
+        Rect {
+            x: 0.0,
+            y: self.bars.0,
+            width: self.width,
+            height: (self.height - self.bars.0 - self.bars.1).max(1.0),
         }
     }
 
@@ -188,6 +219,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
                 self.workspaces.insert(self.workspaces.len() - 1, row);
             }
         }
+        self.keep_floats();
         self.tidy(now);
     }
 
@@ -197,21 +229,46 @@ impl<W: Clone + PartialEq> Monitor<W> {
 
     /// The window that gets the keyboard, if the overview is not open.
     pub fn focused(&self) -> Option<&W> {
-        let row = self.active();
-        let dragged = self.drag.as_ref().map(|drag| &drag.tile);
-        dragged
-            .or_else(|| row.tiles.get(row.focus))
-            .map(|tile| &tile.window)
+        let dragged = self.drag.as_ref().map(|drag| drag.item.window());
+        dragged.or_else(|| self.active().focused())
     }
 
-    /// All windows and their sizes.
-    pub fn windows(&self) -> impl Iterator<Item = (&W, (f64, f64))> {
-        let tiles = self.workspaces.iter().flat_map(|row| &row.tiles);
-        let dragged = self.drag.as_ref().map(|drag| &drag.tile);
-        tiles.chain(dragged).map(|tile| {
-            let size = (tile.pixels(self.width), self.tile_height());
-            (&tile.window, size)
-        })
+    /// All windows, and what they must do.
+    pub fn windows(&self) -> impl Iterator<Item = (&W, Request)> {
+        let tile = |tile: &Tile<W>| Request {
+            size: (tile.pixels(self.width), self.tile_height()),
+            floating: false,
+        };
+        let float = |float: &Float<W>| Request {
+            size: float.ask.unwrap_or((float.rect.width, float.rect.height)),
+            floating: true,
+        };
+        let rows = self.workspaces.iter().flat_map(move |row| {
+            let tiles = row.tiles.iter().map(move |one| (&one.window, tile(one)));
+            let floats = row.floats.iter().map(move |one| (&one.window, float(one)));
+            tiles.chain(floats)
+        });
+        let dragged = self.drag.as_ref().map(move |drag| match &drag.item {
+            Item::Tile(one) => (&one.window, tile(one)),
+            Item::Float(one) => (&one.window, float(one)),
+        });
+        rows.chain(dragged)
+    }
+
+    /// The floating window, also while the user drags it.
+    fn float(&mut self, window: &W) -> Option<&mut Float<W>> {
+        let dragged = self.drag.as_mut().and_then(|drag| match &mut drag.item {
+            Item::Float(float) => Some(float),
+            Item::Tile(_) => None,
+        });
+        let floats = self.workspaces.iter_mut().flat_map(|row| &mut row.floats);
+        floats.chain(dragged).find(|float| float.window == *window)
+    }
+
+    /// The app drew a window with this size. Returns whether a floating window has a new size.
+    pub fn drew(&mut self, window: &W, size: (f64, f64), is_answer: bool) -> bool {
+        self.float(window)
+            .is_some_and(|float| float.drew(size, is_answer))
     }
 
     fn tile_height(&self) -> f64 {
@@ -225,7 +282,11 @@ impl<W: Clone + PartialEq> Monitor<W> {
 
     /// Changes the space for the bars. Returns whether it is different from before.
     pub fn set_bars(&mut self, top: f64, bottom: f64) -> bool {
-        std::mem::replace(&mut self.bars, (top, bottom)) != (top, bottom)
+        let is_new = std::mem::replace(&mut self.bars, (top, bottom)) != (top, bottom);
+        if is_new {
+            self.keep_floats();
+        }
+        is_new
     }
 
     /// The size of a new window.
@@ -241,15 +302,124 @@ impl<W: Clone + PartialEq> Monitor<W> {
         self.tidy(now);
     }
 
+    /// The size of a floating window, as parts of the free space.
+    pub fn part_of_area(&self, (width, height): (f64, f64)) -> (f64, f64) {
+        let area = self.free_area();
+        ((area.width * width).round(), (area.height * height).round())
+    }
+
+    /// Adds a floating window with this size. A dialog opens in the center of its parent, and the
+    /// other windows open in the center of the screen.
+    pub fn insert_float(&mut self, window: W, size: (f64, f64), parent: Option<&W>, now: Duration) {
+        let area = self.free_area();
+        let mut rows = self.workspaces.iter();
+        let row = parent.and_then(|parent| rows.position(|row| row.has(parent)));
+        let place = row.and_then(|index| self.place_in_row(index, parent?, now));
+        let rect = floating::centered(&place.unwrap_or(area), size);
+        let rect = floating::inside(&area, rect);
+        self.workspaces[row.unwrap_or(self.active)].insert_float(Float::new(window, rect));
+        self.tidy(now);
+    }
+
+    /// The place of a window in its workspace.
+    fn place_in_row(&self, row: usize, window: &W, now: Duration) -> Option<Rect> {
+        let row = &self.workspaces[row];
+        if let Some(index) = row.float(window) {
+            return Some(row.floats[index].rect);
+        }
+        let index = row.position(window)?;
+        Some(Rect {
+            x: row.on_screen(index, self.width, now),
+            y: self.tile_top(),
+            width: row.tiles[index].pixels(self.width),
+            height: self.tile_height(),
+        })
+    }
+
+    pub fn is_floating(&self, window: &W) -> bool {
+        self.workspaces
+            .iter()
+            .any(|row| row.float(window).is_some())
+    }
+
+    /// Makes the focused window floating, or puts it back into the row.
+    pub fn toggle_floating(&mut self, now: Duration) {
+        self.gesture_end(now);
+        let area = self.free_area();
+        let (width, active) = (self.width, self.active);
+        let Some(window) = self.active().focused().cloned() else {
+            return;
+        };
+        let Some(old) = self.place_in_row(active, &window, now) else {
+            return;
+        };
+        let row = &mut self.workspaces[active];
+        match row.take(&window, width, now) {
+            Some(Item::Tile(tile)) => {
+                let moved = Rect {
+                    x: old.x + floating::STEP,
+                    y: old.y + floating::STEP,
+                    ..old
+                };
+                let rect = floating::inside(&area, tile.floated.unwrap_or(moved));
+                let mut float = Float::new(tile.window, rect);
+                float.resize((rect.width, rect.height), (0.0, 0.0));
+                float.come_from((old.x, old.y), now);
+                row.insert_float(float);
+            }
+            Some(Item::Float(float)) => {
+                let mut tile = Tile::new(float.window);
+                tile.width = ((old.width + GAP) / (width - GAP)).clamp(MIN_WIDTH, 1.0);
+                tile.floated = Some(old);
+                let index = (row.focus + 1).min(row.tiles.len());
+                row.insert(index, tile, width, now);
+                let place = row.on_screen(index, width, now);
+                row.tiles[index].offset = Motion::from_to(old.x - place, 0.0, 0.0, now);
+                let lift = old.y - self.tile_top();
+                let tile = &mut self.workspaces[active].tiles[index];
+                tile.lift = Motion::from_to(lift, 0.0, 0.0, now);
+            }
+            None => {}
+        }
+    }
+
+    /// The focus goes from the floating windows to the tiles, or back.
+    pub fn switch_focus(&mut self, now: Duration) {
+        self.gesture_end(now);
+        self.workspaces[self.active].switch_focus();
+    }
+
+    /// Asks a floating window for a new size. The point `anchor` of the window stays.
+    pub fn resize_float(&mut self, window: &W, size: (f64, f64), anchor: (f64, f64)) {
+        if let Some(float) = self.float(window) {
+            float.resize(size, anchor);
+        }
+    }
+
+    /// Keeps each dialog in front of its parent.
+    pub fn raise_dialogs(&mut self, is_dialog_of: impl Fn(&W, &W) -> bool) {
+        for row in &mut self.workspaces {
+            row.raise_dialogs(&is_dialog_of);
+        }
+    }
+
+    /// Moves a floating window to the center of the screen.
+    pub fn center(&mut self, window: &W, now: Duration) {
+        let area = self.free_area();
+        if let Some(float) = self.float(window) {
+            let place = floating::centered(&area, (float.rect.width, float.rect.height));
+            let place = floating::inside(&area, place);
+            float.go_to((place.x, place.y), now);
+        }
+    }
+
     /// Removes a closed window. Returns whether it was on this output.
     pub fn remove(&mut self, window: &W, now: Duration) -> bool {
-        let is_dragged = |drag: &mut Drag<W>| drag.tile.window == *window;
+        let is_dragged = |drag: &mut Drag<W>| drag.item.window() == window;
         if self.drag.take_if(is_dragged).is_some() {
             return true;
         }
-        let width = self.width;
-        let mut rows = self.workspaces.iter_mut();
-        let was_here = rows.any(|row| row.remove(window, width, now).is_some());
+        let was_here = self.take(window, now).is_some();
         self.tidy(now);
         was_here
     }
@@ -291,7 +461,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
     /// Goes to a window on any workspace. Returns whether the window is on this output.
     pub fn show_window(&mut self, window: &W, now: Duration) -> bool {
         let mut rows = self.workspaces.iter();
-        let Some(row) = rows.position(|row| row.position(window).is_some()) else {
+        let Some(row) = rows.position(|row| row.has(window)) else {
             return false;
         };
         self.gesture_end(now);
@@ -301,23 +471,31 @@ impl<W: Clone + PartialEq> Monitor<W> {
     }
 
     /// Takes a window out of its workspace, to give it to a different one.
-    pub fn take(&mut self, window: &W, now: Duration) -> Option<Tile<W>> {
+    pub fn take(&mut self, window: &W, now: Duration) -> Option<Item<W>> {
         let width = self.width;
         let mut rows = self.workspaces.iter_mut();
-        rows.find_map(|row| row.remove(window, width, now))
+        rows.find_map(|row| row.take(window, width, now))
     }
 
     /// Adds a window at the end of a workspace. The active workspace does not change.
-    pub fn give(&mut self, id: u64, tile: Tile<W>, now: Duration) {
+    pub fn give(&mut self, id: u64, item: Item<W>, now: Duration) {
         let width = self.width;
         if let Some(row) = self.workspace(id) {
-            row.insert(row.tiles.len(), tile, width, now);
+            row.give(row.tiles.len(), item, width, now);
         }
+        // The window can come from a larger screen.
+        self.keep_floats();
         self.tidy(now);
     }
 
-    /// Changes the width of a window. Returns whether the window is on this output.
-    pub fn set_width(&mut self, window: &W, part: f64, now: Duration) -> bool {
+    /// Changes the width of a tile, or the size of a floating window. The sizes are parts of the
+    /// screen. Returns whether the window is on this output.
+    pub fn set_size(&mut self, window: &W, (part, height): (f64, f64), now: Duration) -> bool {
+        let size = self.part_of_area((part, height));
+        if let Some(float) = self.float(window) {
+            float.resize(size, (0.5, 0.5));
+            return true;
+        }
         let width = self.width;
         let mut rows = self.workspaces.iter_mut();
         rows.any(|row| row.resize(window, part, width, now))
@@ -395,14 +573,21 @@ impl<W: Clone + PartialEq> Monitor<W> {
 
     pub fn focus_side(&mut self, side: Side, now: Duration) {
         self.gesture_end(now);
-        self.workspaces[self.active].focus_side(side, self.width, now);
+        let row = &mut self.workspaces[self.active];
+        if row.float_focus.is_some() {
+            row.focus_float_side(side);
+        } else {
+            row.focus_side(side, self.width, now);
+        }
     }
 
     /// Gives the focus to a window of the active workspace.
     pub fn focus_window(&mut self, window: &W, now: Duration) {
         let row = &mut self.workspaces[self.active];
-        if let Some(index) = row.position(window)
-            && index != row.focus
+        if let Some(index) = row.float(window) {
+            row.focus_float(index);
+        } else if let Some(index) = row.position(window)
+            && (index != row.focus || row.float_focus.is_some())
         {
             row.focus_tile(index, self.width, now);
         }
@@ -411,21 +596,45 @@ impl<W: Clone + PartialEq> Monitor<W> {
     /// Gives the focus to a visible window, and scrolls nothing.
     pub fn hover(&mut self, window: &W) {
         let row = &mut self.workspaces[self.active];
-        if let Some(index) = row.position(window)
-            && self.gesture.is_none()
-        {
+        if self.gesture.is_some() {
+            return;
+        }
+        if let Some(index) = row.position(window) {
             row.focus = index;
+            row.float_focus = None;
+        } else if row.float(window).is_some() {
+            row.float_focus = Some(window.clone());
         }
     }
 
     pub fn move_side(&mut self, side: Side, now: Duration) {
         self.gesture_end(now);
-        self.workspaces[self.active].move_focused(side, self.width, now);
+        let area = self.free_area();
+        let row = &mut self.workspaces[self.active];
+        if let Some(float) = row.focused_float() {
+            let step = match side {
+                Side::Left => -floating::STEP,
+                Side::Right => floating::STEP,
+            };
+            let rect = Rect {
+                x: float.rect.x + step,
+                ..float.rect
+            };
+            let rect = floating::reachable(&area, rect);
+            float.go_to((rect.x, rect.y), now);
+        } else {
+            row.move_focused(side, self.width, now);
+        }
     }
 
     pub fn resize_by(&mut self, change: f64, now: Duration) {
-        let row = &self.workspaces[self.active];
-        if let Some(tile) = row.tiles.get(row.focus) {
+        let step = change * self.width;
+        let row = &mut self.workspaces[self.active];
+        if let Some(float) = row.focused_float() {
+            // The app can still draw the last size.
+            let (width, height) = float.ask.unwrap_or((float.rect.width, float.rect.height));
+            float.resize((width + step, height), (0.5, 0.5));
+        } else if let Some(tile) = row.tiles.get(row.focus) {
             let width = tile.width + change;
             self.workspaces[self.active].resize_focused(width, self.width, now);
         }
@@ -447,16 +656,15 @@ impl<W: Clone + PartialEq> Monitor<W> {
     /// Moves the focused window to the workspace below or above, and goes along.
     pub fn move_to_workspace(&mut self, down: bool, now: Duration) {
         self.gesture_end(now);
-        let row = self.active();
-        let window = row.tiles.get(row.focus).map(|tile| tile.window.clone());
+        let window = self.active().focused().cloned();
         let (Some(target), Some(window)) = (self.next_workspace(down), window) else {
             return;
         };
         let row = &mut self.workspaces[self.active];
-        if let Some(tile) = row.remove(&window, self.width, now) {
+        if let Some(item) = row.take(&window, self.width, now) {
             let row = &mut self.workspaces[target];
             let index = (row.focus + 1).min(row.tiles.len());
-            row.insert(index, tile, self.width, now);
+            row.give(index, item, self.width, now);
         }
         self.go_to(target, now);
         self.tidy(now);
@@ -522,6 +730,8 @@ impl<W: Clone + PartialEq> Monitor<W> {
             let row = &mut self.workspaces[index];
             if let Some(tile) = row.position(&place.window) {
                 row.focus_tile(tile, self.width, now);
+            } else if let Some(float) = row.float(&place.window) {
+                row.focus_float(float);
             }
         }
         self.gesture_end(now);
@@ -581,7 +791,12 @@ impl<W: Clone + PartialEq> Monitor<W> {
                 let (min, max) = workspace_limits(*from, self.workspaces.len());
                 self.view = Motion::Fingers(UNIT_BAND.clamp(min, max, view));
             }
-            Some(Gesture::Overview { .. } | Gesture::Start { .. } | Gesture::Width { .. })
+            Some(
+                Gesture::Overview { .. }
+                | Gesture::Start { .. }
+                | Gesture::Width { .. }
+                | Gesture::Size { .. },
+            )
             | None => {}
         }
     }
@@ -606,8 +821,11 @@ impl<W: Clone + PartialEq> Monitor<W> {
 
     pub fn pinch_begin(&mut self, now: Duration) {
         self.gesture_end(now);
-        let row = self.active();
-        if let Some(tile) = row.tiles.get(row.focus) {
+        let row = &mut self.workspaces[self.active];
+        if let Some(float) = row.focused_float() {
+            let start = (float.rect.width, float.rect.height);
+            self.gesture = Some(Gesture::Size { start });
+        } else if let Some(tile) = row.tiles.get(row.focus) {
             let start = tile.width;
             self.gesture = Some(Gesture::Width { start });
         }
@@ -620,6 +838,10 @@ impl<W: Clone + PartialEq> Monitor<W> {
             row.resize_focused(start * scale, self.width, now);
             // The fingers hold the edge of the tile, so there is no spring.
             row.settle(Duration::MAX);
+        } else if let Some(Gesture::Size { start }) = self.gesture
+            && let Some(float) = self.workspaces[self.active].focused_float()
+        {
+            float.resize((start.0 * scale, start.1 * scale), (0.5, 0.5));
         }
     }
 
@@ -636,12 +858,15 @@ impl<W: Clone + PartialEq> Monitor<W> {
             swipe.push(0.0, now);
         }
         match gesture {
-            Gesture::Start { .. } | Gesture::Width { .. } => {}
+            Gesture::Start { .. } | Gesture::Width { .. } | Gesture::Size { .. } => {}
             Gesture::View { swipe, start, row } => {
                 let scale = self.width / OUTPUT_DISTANCE;
                 let end = start + swipe.end() * scale;
                 let row = &mut self.workspaces[row];
                 row.release((start, end), swipe.velocity() * scale, self.width, now);
+                if !row.tiles.is_empty() {
+                    row.float_focus = None;
+                }
             }
             Gesture::Workspaces { swipe, start, from } => {
                 let (min, max) = workspace_limits(from, self.workspaces.len());
@@ -661,7 +886,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
     }
 
     /// Takes a window out of its workspace, at this position of the pointer. If the overview is not
-    /// open, the active workspace is active again after the drag.
+    /// open, it opens for a tile, and the active workspace is active again after the drag.
     pub fn drag_begin(&mut self, window: &W, (x, y): (f64, f64), now: Duration) -> bool {
         self.gesture_end(now);
         let mut placements = self.placements(now).into_iter();
@@ -669,18 +894,19 @@ impl<W: Clone + PartialEq> Monitor<W> {
             return false;
         };
         let mut rows = self.workspaces.iter();
-        let Some(row) = rows.position(|row| row.position(window).is_some()) else {
+        let Some(row) = rows.position(|row| row.has(window)) else {
             return false;
         };
         let active = self.active().id;
         let row = &mut self.workspaces[row];
         let index = row.position(window).unwrap_or_default();
-        let Some(tile) = row.remove(window, self.width, now) else {
+        let Some(item) = row.take(window, self.width, now) else {
             return false;
         };
+        let is_tile = matches!(item, Item::Tile(_));
         let part = |position: f64, start: f64, size: f64| ((position - start) / size).clamp(0., 1.);
         self.drag = Some(Drag {
-            tile,
+            item,
             grab: (
                 part(x, place.rect.x, place.rect.width),
                 part(y, place.rect.y, place.rect.height),
@@ -688,7 +914,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
             pointer: (x, y),
             home: (row.id, index),
         });
-        if !self.is_overview {
+        if !self.is_overview && is_tile {
             self.back_to = Some(active);
         }
         true
@@ -716,10 +942,11 @@ impl<W: Clone + PartialEq> Monitor<W> {
 
     fn drag_rect(&self, drag: &Drag<W>, now: Duration) -> Rect {
         let zoom = self.stack(now).zoom;
-        let (width, height) = (
-            drag.tile.pixels(self.width) * zoom,
-            self.tile_height() * zoom,
-        );
+        let (width, height) = match &drag.item {
+            Item::Tile(tile) => (tile.pixels(self.width), self.tile_height()),
+            Item::Float(float) => (float.rect.width, float.rect.height),
+        };
+        let (width, height) = (width * zoom, height * zoom);
         Rect {
             x: drag.pointer.0 - drag.grab.0 * width,
             y: drag.pointer.1 - drag.grab.1 * height,
@@ -728,8 +955,9 @@ impl<W: Clone + PartialEq> Monitor<W> {
         }
     }
 
-    /// The place where the dragged window goes, and the mark that shows it.
-    fn target(&self, drag: &Drag<W>, now: Duration) -> (Target, Rect) {
+    /// The place where the dragged window goes, and the mark that shows it. A floating window stays
+    /// where the user drops it, so it needs no mark in a workspace.
+    fn target(&self, drag: &Drag<W>, now: Duration) -> (Target, Option<Rect>) {
         let stack = self.stack(now);
         let last = self.workspaces.len() - 1;
         let place = (drag.pointer.1 - stack.top) / stack.step + stack.view;
@@ -740,17 +968,23 @@ impl<W: Clone + PartialEq> Monitor<W> {
             width: self.width * stack.zoom,
             height: stack.step - height,
         };
-        if place < 0.0 && !self.workspaces[0].tiles.is_empty() {
-            return (Target::New(0), gap(0));
+        if !self.is_overview && self.back_to.is_none() {
+            return (Target::Row(self.active, 0), None);
+        }
+        if place < 0.0 && !self.workspaces[0].is_empty() {
+            return (Target::New(0), Some(gap(0)));
         }
         let mut index = (place.max(0.0) as usize).min(last);
         if (place - index as f64) * stack.step >= height {
             index += 1;
             if index < last {
-                return (Target::New(index), gap(index));
+                return (Target::New(index), Some(gap(index)));
             }
             index = last;
         }
+        let Item::Tile(dragged) = &drag.item else {
+            return (Target::Row(index, 0), None);
+        };
 
         let row = &self.workspaces[index];
         let x = (drag.pointer.0 - stack.left) / stack.zoom + row.view.value(now);
@@ -759,7 +993,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
             .filter(|(start, width)| start + width / 2.0 < x)
             .count();
         let (start, width) = if row.tiles.is_empty() {
-            (0.0, drag.tile.pixels(self.width))
+            (0.0, dragged.pixels(self.width))
         } else {
             let end = row.tiles.get(tile).map_or_else(
                 || {
@@ -776,7 +1010,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
             width: width * stack.zoom,
             height: self.tile_height() * stack.zoom,
         };
-        (Target::Row(index, tile), mark)
+        (Target::Row(index, tile), Some(mark))
     }
 
     /// Drops the dragged window where the mark is.
@@ -798,7 +1032,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
                 (index, 0)
             }
         };
-        self.land(drag, row, tile, now);
+        self.land(drag, row, Some(tile), now);
     }
 
     /// Puts the dragged window back to the place where it was.
@@ -807,26 +1041,38 @@ impl<W: Clone + PartialEq> Monitor<W> {
         let Some(drag) = self.drag.take() else {
             return;
         };
-        let (id, tile) = drag.home;
-        let row = self.workspaces.iter().position(|row| row.id == id);
-        let row = row.unwrap_or(self.active);
-        let tile = tile.min(self.workspaces[row].tiles.len());
-        self.land(drag, row, tile, now);
+        let mut rows = self.workspaces.iter();
+        let row = rows.position(|row| row.id == drag.home.0);
+        self.land(drag, row.unwrap_or(self.active), None, now);
     }
 
-    /// Adds the dragged tile to a workspace. It moves there from the place where the user sees it.
-    fn land(&mut self, drag: Drag<W>, row: usize, index: usize, now: Duration) {
+    /// Adds the dragged window to a workspace. It moves there from the place where the user sees it.
+    /// Without an index, the window goes back to its old place.
+    fn land(&mut self, drag: Drag<W>, row: usize, index: Option<usize>, now: Duration) {
         let rect = self.drag_rect(&drag, now);
         let stack = self.stack(now);
         let top = self.row_top(&stack, row, now);
         let x = (rect.x - stack.left) / stack.zoom;
         let y = (rect.y - top) / stack.zoom;
         let (width, tile_top) = (self.width, self.tile_top());
+        let area = self.free_area();
         let row = &mut self.workspaces[row];
-        row.insert_here(index, drag.tile, width, now);
-        let place = row.on_screen(index, width, now);
-        row.tiles[index].offset = Motion::from_to(x - place, 0.0, 0.0, now);
-        row.tiles[index].lift = Motion::from_to(y - tile_top, 0.0, 0.0, now);
+        match drag.item {
+            Item::Tile(tile) => {
+                let index = index.unwrap_or(drag.home.1).min(row.tiles.len());
+                row.insert_here(index, tile, width, now);
+                let place = row.on_screen(index, width, now);
+                row.tiles[index].offset = Motion::from_to(x - place, 0.0, 0.0, now);
+                row.tiles[index].lift = Motion::from_to(y - tile_top, 0.0, 0.0, now);
+            }
+            Item::Float(mut float) => {
+                if index.is_some() {
+                    float.rect = floating::reachable(&area, Rect { x, y, ..float.rect });
+                }
+                float.come_from((x, y), now);
+                row.insert_float(float);
+            }
+        }
     }
 
     /// After the drag, the workspace from its start is active again. Returns whether the overview was
@@ -869,6 +1115,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
             self.view = Motion::Fingers(view.clamp(0.0, last as f64));
         }
         if speed_x != 0.0
+            && matches!(drag.item, Item::Tile(_))
             && let Some(row) = self.row_at(y, now)
         {
             let row = &mut self.workspaces[row];
@@ -899,16 +1146,39 @@ impl<W: Clone + PartialEq> Monitor<W> {
     pub fn placements(&self, now: Duration) -> Vec<Placement<W>> {
         let stack = self.stack(now);
         let dragged = self.drag.as_ref().map(|drag| Placement {
-            window: drag.tile.window.clone(),
+            window: drag.item.window().clone(),
             rect: self.drag_rect(drag, now),
             zoom: stack.zoom,
             focused: true,
             dragged: true,
+            floating: matches!(drag.item, Item::Float(_)),
         });
-        let mut front = Vec::from_iter(dragged);
+        let mut floats = Vec::from_iter(dragged);
+        let mut front = Vec::new();
         let mut back = Vec::new();
         for (index, row) in self.workspaces.iter().enumerate() {
             let top = self.row_top(&stack, index, now);
+            // In the overview, only one window has the line.
+            let has_line = self.drag.is_none() && (index == self.active || !self.is_overview);
+            for float in &row.floats {
+                let (x, y) = float.position(now);
+                let rect = Rect {
+                    x: stack.left + x * stack.zoom,
+                    y: top + y * stack.zoom,
+                    width: float.rect.width * stack.zoom,
+                    height: float.rect.height * stack.zoom,
+                };
+                if self.is_visible(&rect) {
+                    floats.push(Placement {
+                        window: float.window.clone(),
+                        rect,
+                        zoom: stack.zoom,
+                        focused: has_line && row.float_focus.as_ref() == Some(&float.window),
+                        dragged: false,
+                        floating: true,
+                    });
+                }
+            }
             for (tile_index, tile) in row.tiles.iter().enumerate() {
                 let is_focused = tile_index == row.focus;
                 let x = row.on_screen(tile_index, self.width, now);
@@ -925,17 +1195,16 @@ impl<W: Clone + PartialEq> Monitor<W> {
                         window: tile.window.clone(),
                         rect,
                         zoom: stack.zoom,
-                        // In the overview, only one window has the line.
-                        focused: is_focused
-                            && self.drag.is_none()
-                            && (index == self.active || !self.is_overview),
+                        focused: is_focused && has_line && row.float_focus.is_none(),
                         dragged: false,
+                        floating: false,
                     });
                 }
             }
         }
-        front.append(&mut back);
-        front
+        floats.append(&mut front);
+        floats.append(&mut back);
+        floats
     }
 
     fn is_visible(&self, rect: &Rect) -> bool {
@@ -973,13 +1242,14 @@ impl<W: Clone + PartialEq> Monitor<W> {
     /// The place where the dragged window goes.
     pub fn mark(&self, now: Duration) -> Option<Rect> {
         let drag = self.drag.as_ref()?;
-        Some(self.target(drag, now).1)
+        self.target(drag, now).1
     }
 
-    /// Whether the full width of a window is visible.
+    /// Whether the full width of a window is visible. This is not important for a floating window,
+    /// because the view does not move to it.
     pub fn is_fully_visible(&self, placement: &Placement<W>) -> bool {
         let rect = placement.rect;
-        rect.x >= -0.5 && rect.x + rect.width <= self.width + 0.5
+        placement.floating || rect.x >= -0.5 && rect.x + rect.width <= self.width + 0.5
     }
 }
 
@@ -1410,5 +1680,106 @@ mod tests {
         assert!(monitor.set_name(ids[2], None, ms(16000)));
         monitor.settle(ms(17000));
         assert_eq!(windows(&monitor), [vec![1], vec![2, 0], vec![]]);
+    }
+
+    /// Two tiles, and a floating window with the number 9 in the center.
+    fn with_float() -> Monitor<usize> {
+        let mut monitor = monitor(&[2, 1]);
+        monitor.insert_float(9, (400.0, 200.0), None, ms(5000));
+        monitor
+    }
+
+    #[test]
+    fn a_floating_window_is_in_front() {
+        let mut monitor = with_float();
+        assert_eq!(monitor.focused(), Some(&9));
+        assert_eq!(monitor.placements(ms(6000))[0].window, 9);
+        let rect = rect_of(&monitor, 9, 6000);
+        assert_eq!((rect.x, rect.y), (300.0, 200.0));
+        monitor.switch_focus(ms(6000));
+        assert_eq!(monitor.focused(), Some(&1));
+        // It stays in front without the focus.
+        assert_eq!(monitor.placements(ms(6000))[0].window, 9);
+        monitor.switch_focus(ms(6000));
+        monitor.move_side(Side::Right, ms(6000));
+        assert_eq!(rect_of(&monitor, 9, 9000).x, 350.0);
+        // A dialog opens in the center of its parent, and gives the focus back to it.
+        monitor.insert_float(10, (100.0, 100.0), Some(&9), ms(9000));
+        let rect = rect_of(&monitor, 10, 9000);
+        assert_eq!((rect.x, rect.y), (500.0, 250.0));
+        monitor.remove(&10, ms(9000));
+        assert_eq!(monitor.focused(), Some(&9));
+        monitor.remove(&9, ms(9000));
+        assert_eq!(monitor.focused(), Some(&1));
+    }
+
+    #[test]
+    fn a_dialog_stays_in_front_of_its_parent() {
+        let mut monitor = with_float();
+        for window in [10, 11, 12] {
+            monitor.insert_float(window, (100.0, 100.0), None, ms(5000));
+        }
+        let order = |monitor: &Monitor<usize>| {
+            let floats = &monitor.workspaces[0].floats;
+            floats.iter().map(|float| float.window).collect::<Vec<_>>()
+        };
+        // 11 is a dialog of 10, and 10 is a dialog of 9.
+        monitor.focus_window(&9, ms(5000));
+        assert_eq!(order(&monitor), [9, 12, 11, 10]);
+        monitor.raise_dialogs(|dialog, parent| dialog - 1 == *parent && *dialog < 12);
+        assert_eq!(order(&monitor), [11, 10, 9, 12]);
+        assert_eq!(monitor.focused(), Some(&9));
+        // A circle of parents does not stop the compositor.
+        monitor.raise_dialogs(|_, _| true);
+    }
+
+    #[test]
+    fn a_window_floats_and_goes_back() {
+        let mut monitor = monitor(&[2]);
+        monitor.toggle_floating(ms(6000));
+        assert_eq!(windows(&monitor)[0], [0]);
+        assert_eq!(monitor.focused(), Some(&1));
+        // The size is the same, so the window can go to the right only until the edge.
+        let rect = rect_of(&monitor, 1, 9000);
+        assert_eq!((rect.x, rect.width), (515.0, 485.0));
+        monitor.toggle_floating(ms(9000));
+        assert_eq!(windows(&monitor)[0], [0, 1]);
+        assert!((monitor.workspaces[0].tiles[1].width - 0.5).abs() < 0.001);
+        // The last window of a workspace can float too, and the workspace stays.
+        monitor.move_to_workspace(true, ms(9000));
+        monitor.toggle_floating(ms(9000));
+        monitor.settle(ms(12000));
+        assert_eq!((monitor.active, monitor.workspaces.len()), (1, 3));
+        assert_eq!(monitor.focused(), Some(&1));
+    }
+
+    #[test]
+    fn a_drag_moves_a_floating_window() {
+        let mut monitor = with_float();
+        assert!(monitor.drag_begin(&9, (400.0, 250.0), ms(6000)));
+        monitor.drag_to(200.0, 300.0);
+        // There is no place in the row for it.
+        assert_eq!(monitor.mark(ms(6000)), None);
+        monitor.drop_here(ms(6100));
+        assert!(!monitor.drag_end(ms(6100)));
+        let rect = rect_of(&monitor, 9, 9000);
+        assert_eq!((rect.x, rect.y), (100.0, 250.0));
+
+        // In the overview, it can go to a different workspace.
+        monitor.show_overview(true, ms(9000));
+        monitor.settle(ms(12000));
+        let rect = rect_of(&monitor, 9, 12000);
+        monitor.drag_begin(&9, (rect.x + 5.0, rect.y + 5.0), ms(12000));
+        monitor.drag_to(rect.x + 5.0, rect.y + 235.0);
+        monitor.drop_here(ms(12000));
+        monitor.drag_end(ms(12000));
+        assert_eq!(monitor.workspaces[1].floats.len(), 1);
+        // And it goes back after Esc.
+        let rect = rect_of(&monitor, 9, 15000);
+        let old = monitor.workspaces[1].floats[0].rect;
+        monitor.drag_begin(&9, (rect.x, rect.y), ms(15000));
+        monitor.drag_to(0.0, 0.0);
+        monitor.cancel_drag(ms(15000));
+        assert_eq!(monitor.workspaces[1].floats[0].rect, old);
     }
 }

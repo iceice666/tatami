@@ -213,6 +213,8 @@ niri. You do not need to log out of niri:
 | Move the window in its workspace | Drag it in the overview, or drag it with Mod | `Mod+Ctrl+H`, `Mod+Ctrl+L` |
 | Move the window to a different workspace | The same | `Mod+Ctrl+J`, `Mod+Ctrl+K` |
 | Change the width of the window | Mod and a pinch with two fingers | `Mod+-`, `Mod+=` |
+| Make the window floating, or put it back | | `Mod+F` |
+| Switch between the floating windows and the others | | `Mod+Shift+F` |
 | Open the Launchpad | Four fingers that come together | `Mod+Space` |
 
 To drag on the touchpad, tap, and then move the finger immediately. A mark shows where the window
@@ -223,6 +225,11 @@ The overview stays open after a drag. Tap a window or press `Esc` to close it. W
 outside the overview, the view is small only during the drag, and then goes back to the same
 workspace. In the overview, two fingers also scroll.
 
+A floating window has a free position in front of the other windows. Dialogs, lazygit, and
+picture-in-picture windows open floating. The same operations move a floating window and change its
+size. A drag with Mod moves it without the overview, and a drag with Mod and the right button changes
+its size.
+
 The other keys of Tatami are the same as in niri, and `Mod+Q` closes the window. When you remove a
 display, its windows go to a different display. If the core or the shell stops, the compositor starts
 it again, and the windows stay.
@@ -230,8 +237,18 @@ it again, and the windows stay.
 You can also start one program without the shell: `tatami compositor -- ghostty`. `Mod+T` starts it
 again.
 
-These things do not work in this compositor yet: input methods, floating windows, the lock screen,
-screen capture and the mirror, changes of the resolution, and X11 apps.
+To use an input method, connect the Fcitx 5 that already runs in niri. Do not start a second one,
+because both would use the same dictionary files. Run this command in a terminal in Tatami:
+
+```sh
+DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus busctl --user call org.fcitx.Fcitx5 \
+  /controller org.fcitx.Fcitx.Controller1 OpenWaylandConnection s "$WAYLAND_DISPLAY"
+```
+
+Fcitx 5 continues to run in niri, also after Tatami stops.
+
+These things do not work in this compositor yet: full screen, the lock screen, screen capture and the
+mirror, changes of the resolution, and X11 apps.
 
 The compositor also works in a window of niri. niri uses the swipes with three fingers itself, and
 does not send them to a window. In the window, Mod is Alt, and two fingers do the operations: together

@@ -254,7 +254,7 @@ impl WlrLayerShellHandler for State {
     }
 
     fn new_popup(&mut self, _: Handle, popup: PopupSurface) {
-        self.place_popup(&popup);
+        self.place_popup(&popup.into());
     }
 }
 

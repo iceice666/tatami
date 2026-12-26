@@ -1,8 +1,11 @@
-//! The windows of one workspace: a row of tiles with the full height, and a view that scrolls.
+//! The windows of one workspace: a row of tiles with the full height, a view that scrolls, and the
+//! floating windows in front of them.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use super::floating::{self, Float, Item};
+use super::monitor::Rect;
 use super::motion::Motion;
 
 /// The space between the tiles, and around them.
@@ -20,6 +23,8 @@ pub struct Tile<W> {
     pub offset: Motion,
     /// The same for the height, after the user drops the tile.
     pub lift: Motion,
+    /// The last place of the window when it was floating.
+    pub floated: Option<Rect>,
 }
 
 impl<W> Tile<W> {
@@ -29,6 +34,7 @@ impl<W> Tile<W> {
             width: DEFAULT_WIDTH,
             offset: Motion::Rest(0.0),
             lift: Motion::Rest(0.0),
+            floated: None,
         }
     }
 
@@ -61,6 +67,10 @@ pub struct Workspace<W> {
     pub focus: usize,
     /// The position of the left edge of the output. The first tile is at 0.
     pub view: Motion,
+    /// The first one is in front of the others.
+    pub floats: Vec<Float<W>>,
+    /// The floating window with the focus. If there is none, the focused tile has it.
+    pub float_focus: Option<W>,
     /// The distance from the place of the workspace in the overview, as a number of workspaces.
     pub shift: Motion,
 }
@@ -74,13 +84,108 @@ impl<W: Clone + PartialEq> Workspace<W> {
             tiles: Vec::new(),
             focus: 0,
             view: Motion::Rest(-GAP),
+            floats: Vec::new(),
+            float_focus: None,
             shift: Motion::Rest(0.0),
         }
     }
 
     /// Whether the workspace can go away.
     pub fn is_spare(&self) -> bool {
-        self.tiles.is_empty() && self.name.is_none()
+        self.is_empty() && self.name.is_none()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty() && self.floats.is_empty()
+    }
+
+    pub fn focused(&self) -> Option<&W> {
+        let tile = || self.tiles.get(self.focus).map(|tile| &tile.window);
+        self.float_focus.as_ref().or_else(tile)
+    }
+
+    pub fn has(&self, window: &W) -> bool {
+        self.position(window).is_some() || self.float(window).is_some()
+    }
+
+    /// The index of a floating window.
+    pub fn float(&self, window: &W) -> Option<usize> {
+        self.floats.iter().position(|float| float.window == *window)
+    }
+
+    /// The floating window with the focus.
+    pub fn focused_float(&mut self) -> Option<&mut Float<W>> {
+        let index = self.float(self.float_focus.as_ref()?)?;
+        self.floats.get_mut(index)
+    }
+
+    /// Adds a floating window in front of the others, and gives it the focus.
+    pub fn insert_float(&mut self, float: Float<W>) {
+        self.float_focus = Some(float.window.clone());
+        self.floats.insert(0, float);
+    }
+
+    /// Gives the focus to a floating window, and moves it to the front.
+    pub fn focus_float(&mut self, index: usize) {
+        let float = self.floats.remove(index);
+        self.insert_float(float);
+    }
+
+    /// Keeps each dialog in front of its parent.
+    pub fn raise_dialogs(&mut self, is_dialog_of: impl Fn(&W, &W) -> bool) {
+        // Each step corrects one dialog. The limit is for apps with a circle of parents.
+        for _ in 0..self.floats.len() {
+            let covered = self.floats.iter().enumerate().find_map(|(index, parent)| {
+                let mut behind = self.floats[index + 1..].iter();
+                let dialog = behind.position(|float| is_dialog_of(&float.window, &parent.window));
+                dialog.map(|dialog| (index, index + 1 + dialog))
+            });
+            let Some((parent, dialog)) = covered else {
+                return;
+            };
+            let float = self.floats.remove(dialog);
+            self.floats.insert(parent, float);
+        }
+    }
+
+    /// Goes to the next floating window, if a floating window has the focus.
+    pub fn focus_float_side(&mut self, side: Side) {
+        let focused = self.float_focus.as_ref();
+        let next = focused.and_then(|window| floating::next(&self.floats, window, side));
+        if let Some(index) = next {
+            self.focus_float(index);
+        }
+    }
+
+    /// The focus goes from the floating windows to the tiles, or back.
+    pub fn switch_focus(&mut self) {
+        if self.float_focus.is_some() && !self.tiles.is_empty() {
+            self.float_focus = None;
+        } else if !self.floats.is_empty() {
+            self.focus_float(0);
+        }
+    }
+
+    /// Removes a window. If it had the focus, the next floating window gets it.
+    pub fn take(&mut self, window: &W, output_width: f64, now: Duration) -> Option<Item<W>> {
+        let item = if let Some(index) = self.float(window) {
+            Item::Float(self.floats.remove(index))
+        } else {
+            Item::Tile(self.remove(window, output_width, now)?)
+        };
+        if self.tiles.is_empty() || self.float_focus.as_ref() == Some(window) {
+            let front = self.floats.first();
+            self.float_focus = front.map(|float| float.window.clone());
+        }
+        Some(item)
+    }
+
+    /// Adds a window, and gives it the focus. A tile goes to the place `index`.
+    pub fn give(&mut self, index: usize, item: Item<W>, output_width: f64, now: Duration) {
+        match item {
+            Item::Tile(tile) => self.insert(index, tile, output_width, now),
+            Item::Float(float) => self.insert_float(float),
+        }
     }
 
     pub fn position(&self, window: &W) -> Option<usize> {
@@ -246,6 +351,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
             });
             row.tiles.insert(index, tile);
             row.focus = index;
+            row.float_focus = None;
             row.show_focus(last, output_width);
         });
     }
@@ -255,6 +361,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
         self.rearrange(output_width, now, |row| {
             row.tiles.insert(index, tile);
             row.focus = index;
+            row.float_focus = None;
             row.show_focus(None, output_width);
         });
     }
@@ -326,6 +433,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
 
     /// Gives the focus to a tile, and scrolls to it.
     pub fn focus_tile(&mut self, index: usize, output_width: f64, now: Duration) {
+        self.float_focus = None;
         let last = std::mem::replace(&mut self.focus, index);
         if !matches!(self.view, Motion::Fingers(_)) {
             let view = self.view_for_focus(Some(last), output_width);
@@ -338,6 +446,9 @@ impl<W: Clone + PartialEq> Workspace<W> {
         let mut moves = self.view.settle(now) | self.shift.settle(now);
         for tile in &mut self.tiles {
             moves |= tile.offset.settle(now) | tile.lift.settle(now);
+        }
+        for float in &mut self.floats {
+            moves |= float.offset.settle(now) | float.lift.settle(now);
         }
         moves
     }

@@ -41,6 +41,7 @@ const FINGER_SCALE: f64 = 1.0 / SCROLL_FACTOR;
 const PINCH_DISTANCE: f64 = 400.0;
 /// The code of the left button in Linux.
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 /// The pointer must move this far before the window follows it.
 const DRAG_THRESHOLD: f64 = 8.0;
 /// The distance between four fingers that opens the Launchpad, as a part of the distance at the
@@ -65,6 +66,10 @@ enum Key {
     Wider,
     Narrower,
     Close,
+    /// Makes the window floating, or puts it back into the row.
+    Float,
+    /// The focus goes from the floating windows to the row, or back.
+    SwitchFocus,
     Start,
     /// The core does this action.
     Core(Action),
@@ -88,8 +93,11 @@ fn key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Ke
         return None;
     }
     if modifiers.shift {
-        let is_quit = symbol == Keysym::e && !modifiers.ctrl;
-        return is_quit.then_some(Key::Quit);
+        return match symbol {
+            Keysym::e if !modifiers.ctrl => Some(Key::Quit),
+            Keysym::f if !modifiers.ctrl => Some(Key::SwitchFocus),
+            _ => None,
+        };
     }
     let action = match (symbol, modifiers.ctrl) {
         (Keysym::h, false) => Key::Focus(Side::Left),
@@ -104,6 +112,7 @@ fn key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Ke
         (Keysym::minus, false) => Key::Narrower,
         (Keysym::o, false) => Key::Overview,
         (Keysym::q, false) => Key::Close,
+        (Keysym::f, false) => Key::Float,
         (Keysym::t, false) => Key::Start,
         _ => return None,
     };
@@ -189,14 +198,25 @@ pub enum Gesture {
     App,
 }
 
-/// A press of the left button that the compositor uses, and not the app.
+/// A press of a button that the compositor uses, and not the app.
 #[derive(Debug, Clone)]
 pub struct Press {
+    button: u32,
     /// The window under the pointer.
     window: Option<Window>,
     position: Point<f64, Logical>,
     /// The output where the drag started.
     home: Option<Output>,
+    resize: Option<Resize>,
+}
+
+/// The user changes the size of a floating window.
+#[derive(Debug, Clone, Copy)]
+struct Resize {
+    /// -1 is the left or upper edge, and 1 is the right or lower edge.
+    edges: (i8, i8),
+    /// The size at the start.
+    size: (f64, f64),
 }
 
 impl State {
@@ -370,6 +390,8 @@ impl State {
             Key::Core(_) => unreachable!("the core got this action"),
             Key::Start => self.start_command(),
             Key::Quit => self.signal.stop(),
+            Key::Float => monitor.toggle_floating(now),
+            Key::SwitchFocus => monitor.switch_focus(now),
             Key::Overview => {
                 self.stop_drag(false);
                 self.show_overview(!self.is_overview());
@@ -403,7 +425,12 @@ impl State {
         let screen = &self.screens[self.screen_at(position)?];
         let position = position - screen.position;
         let mut placements = screen.monitor.placements(self.now()).into_iter();
-        placements.find(|place| place.rect.contains(position.x, position.y))
+        placements.find(|place| {
+            // The user can also drag a floating window at the shadow around it.
+            let kind = WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE;
+            place.rect.contains(position.x, position.y)
+                || (place.floating && surface_in(place, position, kind).is_some())
+        })
     }
 
     /// The surface at this position, and the position of its corner. A menu can be outside its
@@ -424,15 +451,12 @@ impl State {
         let placements = screen.monitor.placements(self.now());
         let find = |kind: WindowSurfaceType, inside: bool| {
             placements.iter().find_map(|place| {
-                if inside && !place.rect.contains(position.x, position.y) {
+                let is_outside = !place.rect.contains(position.x, position.y);
+                if inside && is_outside && !place.floating {
                     return None;
                 }
-                let corner = Point::from((place.rect.x, place.rect.y));
-                // The overview can still be on its way back to the full size.
-                let position = corner + (position - corner).downscale(place.zoom);
-                let corner = corner - place.window.geometry().loc.to_f64();
-                let (surface, offset) = place.window.surface_under(position - corner, kind)?;
-                Some((surface, screen.position + corner + offset.to_f64()))
+                let (surface, corner) = surface_in(place, position, kind)?;
+                Some((surface, screen.position + corner))
             })
         };
         let popup = WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE;
@@ -459,11 +483,28 @@ impl State {
             window: Some(window),
             position: start,
             home,
+            resize,
+            ..
         }) = self.people[person].press.clone()
         else {
             return;
         };
         let now = self.now();
+        if let Some(Resize { edges, size }) = resize {
+            let movement = position - start;
+            let size = (
+                size.0 + f64::from(edges.0) * movement.x,
+                size.1 + f64::from(edges.1) * movement.y,
+            );
+            // The other edges stay.
+            let anchor = |edge| if edge < 0 { 1.0 } else { 0.0 };
+            for screen in &mut self.screens {
+                let anchor = (anchor(edges.0), anchor(edges.1));
+                screen.monitor.resize_float(&window, size, anchor);
+            }
+            self.update_windows();
+            return;
+        }
         let screen = self.people[person].screen;
         let corner = self.screens[screen].position;
         if home.is_none() {
@@ -473,6 +514,7 @@ impl State {
             }
             let start = start - corner;
             let monitor = &mut self.screens[screen].monitor;
+            let is_floating = monitor.is_floating(&window);
             if !monitor.drag_begin(&window, (start.x, start.y), now) {
                 self.people[person].press = None;
                 return;
@@ -482,7 +524,7 @@ impl State {
             }
             self.cursor
                 .set(CursorImageStatus::Named(CursorIcon::Grabbing));
-            if !self.is_overview() {
+            if !self.is_overview() && !is_floating {
                 self.show_overview(true);
             }
             self.update_windows();
@@ -530,9 +572,54 @@ impl State {
         true
     }
 
-    /// The user released the left button after `press`.
+    /// The compositor uses a press that the app got first. `edges` is for a new size.
+    pub fn take_press(&mut self, person: usize, window: Window, edges: Option<(i8, i8)>) {
+        let monitor = &self.screens[self.people[person].screen].monitor;
+        if !monitor.is_floating(&window) || monitor.is_overview() {
+            return;
+        }
+        let pointer = self.people[person].seat.get_pointer();
+        let pointer = pointer.expect("each seat has a pointer");
+        let button = pointer.grab_start_data().map(|start| start.button);
+        let time = self.now().as_millis() as u32;
+        pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+        let position = pointer.current_location();
+        self.press(
+            person,
+            button.unwrap_or(BTN_LEFT),
+            Some(window),
+            position,
+            edges,
+        );
+        // The app does not get the release of the button.
+        self.update_pointer(person);
+    }
+
+    fn press(
+        &mut self,
+        person: usize,
+        button: u32,
+        window: Option<Window>,
+        position: Point<f64, Logical>,
+        edges: Option<(i8, i8)>,
+    ) {
+        let resize = window.as_ref().zip(edges).map(|(window, edges)| {
+            let size = window.geometry().size.to_f64();
+            let size = (size.w, size.h);
+            Resize { edges, size }
+        });
+        self.people[person].press = Some(Press {
+            button,
+            window,
+            position,
+            home: None,
+            resize,
+        });
+    }
+
+    /// The user released the button after `press`.
     fn release(&mut self, person: usize, press: &Press) {
-        if self.stop_drag(true) {
+        if self.stop_drag(true) || press.resize.is_some() {
             return;
         }
         let now = self.now();
@@ -608,10 +695,10 @@ impl State {
         let seat = &self.people[person].seat;
         let pointer = seat.get_pointer().expect("each seat has a pointer");
         let keyboard = seat.get_keyboard().expect("each seat has a keyboard");
-        let is_left = event.button_code() == BTN_LEFT;
-        if is_left
-            && event.state() == ButtonState::Released
-            && let Some(press) = self.people[person].press.take()
+        let button = event.button_code();
+        let is_same = |press: &mut Press| press.button == button;
+        if event.state() == ButtonState::Released
+            && let Some(press) = self.people[person].press.take_if(is_same)
         {
             self.release(person, &press);
             return;
@@ -631,13 +718,35 @@ impl State {
         if is_new {
             let has_mod = has_mod(&keyboard.modifier_state(), self.backend.is_nested());
             let position = pointer.current_location();
-            let window = self.window_at(position).map(|place| place.window);
-            if is_left && (is_overview || (has_mod && window.is_some())) {
-                self.people[person].press = Some(Press {
-                    window,
+            let place = self.window_at(position);
+            if button == BTN_RIGHT
+                && has_mod
+                && !is_overview
+                && let Some(place) = place.as_ref().filter(|place| place.floating)
+            {
+                let now = self.now();
+                let rect = place.rect;
+                let corner = self.screens[screen].position;
+                let edge = |distance: f64| if distance < 0.0 { -1 } else { 1 };
+                let edges = (
+                    edge(position.x - corner.x - rect.x - rect.width / 2.0),
+                    edge(position.y - corner.y - rect.y - rect.height / 2.0),
+                );
+                let monitor = &mut self.screens[screen].monitor;
+                monitor.focus_window(&place.window, now);
+                self.press(
+                    person,
+                    button,
+                    Some(place.window.clone()),
                     position,
-                    home: None,
-                });
+                    Some(edges),
+                );
+                self.update_windows();
+                return;
+            }
+            let window = place.map(|place| place.window);
+            if button == BTN_LEFT && (is_overview || (has_mod && window.is_some())) {
+                self.press(person, button, window, position, None);
                 return;
             }
         }
@@ -656,7 +765,7 @@ impl State {
             self.update_windows();
         }
         let button = ButtonEvent {
-            button: event.button_code(),
+            button,
             state: event.state(),
             serial: SERIAL_COUNTER.next_serial(),
             time: event.time_msec(),
@@ -945,6 +1054,21 @@ impl State {
             self.update_windows();
         }
     }
+}
+
+/// The surface of a window at this position, and the position of its corner. Both positions are
+/// relative to the screen.
+fn surface_in(
+    place: &Placement<Window>,
+    position: Point<f64, Logical>,
+    kind: WindowSurfaceType,
+) -> Option<(WlSurface, Point<f64, Logical>)> {
+    let corner = Point::from((place.rect.x, place.rect.y));
+    // The overview can still be on its way back to the full size.
+    let position = corner + (position - corner).downscale(place.zoom);
+    let corner = corner - place.window.geometry().loc.to_f64();
+    let (surface, offset) = place.window.surface_under(position - corner, kind)?;
+    Some((surface, corner + offset.to_f64()))
 }
 
 #[cfg(test)]

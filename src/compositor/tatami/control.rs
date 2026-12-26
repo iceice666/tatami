@@ -157,6 +157,27 @@ impl State {
             let active = screen.monitor.active_id();
             for (place, row) in screen.monitor.workspaces().iter().enumerate() {
                 let is_focused = has_user && row.id == active;
+                let mut add = |window: &Window, column: Option<usize>| {
+                    let about = about(window);
+                    let (app_id, title) = names(window);
+                    snapshot.windows.push(compositor::Window {
+                        id: about.id,
+                        app_id,
+                        title: title.unwrap_or_default(),
+                        workspace: Some(row.id),
+                        focused: is_focused && row.focused() == Some(window),
+                        floating: column.is_none(),
+                        urgent: false,
+                        column: column.map(|column| (column + 1, 1)),
+                        focused_at: about.focused_at.get(),
+                    });
+                };
+                for (column, tile) in row.tiles.iter().enumerate() {
+                    add(&tile.window, Some(column));
+                }
+                for float in &row.floats {
+                    add(&float.window, None);
+                }
                 snapshot.workspaces.push(compositor::Workspace {
                     id: row.id,
                     index: u8::try_from(place + 1).unwrap_or(u8::MAX),
@@ -165,21 +186,6 @@ impl State {
                     active: row.id == active,
                     focused: is_focused,
                 });
-                for (column, tile) in row.tiles.iter().enumerate() {
-                    let about = about(&tile.window);
-                    let (app_id, title) = names(&tile.window);
-                    snapshot.windows.push(compositor::Window {
-                        id: about.id,
-                        app_id,
-                        title: title.unwrap_or_default(),
-                        workspace: Some(row.id),
-                        focused: is_focused && column == row.focus,
-                        floating: false,
-                        urgent: false,
-                        column: Some((column + 1, 1)),
-                        focused_at: about.focused_at.get(),
-                    });
-                }
             }
         }
         snapshot.workspaces.sort_by_key(|workspace| workspace.id);
@@ -250,11 +256,11 @@ impl State {
                 let window = self.find_window(window)?;
                 let target = self.find_workspace(workspace)?;
                 let monitors = self.screens.iter_mut().map(|screen| &mut screen.monitor);
-                let tile = monitors
+                let item = monitors
                     .into_iter()
                     .find_map(|monitor| monitor.take(&window, now));
-                let tile = tile.context("The user holds the window now")?;
-                self.screens[target].monitor.give(workspace, tile, now);
+                let item = item.context("The user holds the window now")?;
+                self.screens[target].monitor.give(workspace, item, now);
             }
             Command::FocusWindow(id) => {
                 let window = self.find_window(id)?;
@@ -268,15 +274,25 @@ impl State {
                     toplevel.send_close();
                 }
             }
-            // The height of a window is always the full height.
-            Command::ResizeWindow { window, width, .. } => {
+            // The height of a tile is always the full height.
+            Command::ResizeWindow {
+                window,
+                width,
+                height,
+            } => {
                 let window = self.find_window(window)?;
+                let size = (width / 100.0, height / 100.0);
                 for screen in &mut self.screens {
-                    screen.monitor.set_width(&window, width / 100.0, now);
+                    screen.monitor.set_size(&window, size, now);
                 }
             }
             // Only floating windows have a free position.
-            Command::CenterWindow(_) => {}
+            Command::CenterWindow(id) => {
+                let window = self.find_window(id)?;
+                for screen in &mut self.screens {
+                    screen.monitor.center(&window, now);
+                }
+            }
             Command::Quit => self.signal.stop(),
             Command::Spawn(command) => self.start(&command)?,
             Command::SetScale { output, scale } => {
@@ -298,7 +314,7 @@ impl State {
 }
 
 /// The ID of the app, and the title of the window.
-fn names(window: &Window) -> (Option<String>, Option<String>) {
+pub fn names(window: &Window) -> (Option<String>, Option<String>) {
     let Some(toplevel) = window.toplevel() else {
         return (None, None);
     };

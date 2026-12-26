@@ -6,16 +6,18 @@ use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_
 use smithay::desktop::{
     PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Window, find_popup_root_surface, get_popup_toplevel_coords,
 };
+use smithay::desktop::utils::bbox_from_surface_tree;
 use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
 use smithay::input::keyboard::LedState;
 use smithay::input::pointer::{CursorImageStatus, Focus};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client as WaylandClient, Resource};
-use smithay::utils::{Logical, Point, Rectangle, Serial};
+use smithay::utils::{Logical, Point, Rectangle, Serial, Size};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface, with_states,
@@ -24,6 +26,7 @@ use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportN
 use smithay::wayland::fractional_scale::{FractionalScaleHandler};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::input_method::{self, InputMethodHandler, InputMethodSeat};
 use smithay::wayland::selection::data_device::{
     DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
 };
@@ -39,7 +42,8 @@ use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::tablet_manager::TabletSeatHandler;
 
 use super::layer::root_of;
-use super::{Backend, Client, Screen, State, configure, find, send_scale};
+use super::monitor::Request;
+use super::{Backend, Client, Screen, State, configure, find, rules, send_scale};
 
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -61,11 +65,16 @@ impl CompositorHandler for State {
             let root = root_of(surface);
             if let Some(window) = self.window(&root) {
                 window.on_commit();
+                self.fit_floating(&window);
             }
         }
         self.show_or_hide(surface);
         self.commit_layer(surface);
         self.popups.commit(surface);
+        // The list of the input method can have a different size each time.
+        if let Some(popup @ PopupKind::InputMethod(_)) = self.popups.find_popup(surface) {
+            self.place_popup(&popup);
+        }
         if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface)
             && !popup.is_initial_configure_sent()
             && let Err(error) = popup.send_configure()
@@ -104,22 +113,84 @@ impl State {
             if has_content {
                 self.new_windows.retain(|other| *other != window);
                 window.on_commit();
-                let now = self.now();
-                // A new window opens on the screen of the user.
-                let screen = self.people[0].screen;
-                self.screens[screen].monitor.insert(window, now);
-                self.update_windows();
+                self.open(window);
             } else if let Some(toplevel) = window.toplevel()
                 && !toplevel.is_initial_configure_sent()
             {
-                let (width, height) = self.screens[self.people[0].screen].monitor.new_size();
-                configure(&window, width, height);
+                let monitor = &self.screens[self.people[0].screen].monitor;
+                let floating = rules::opens_floating(&window);
+                let size = if floating {
+                    rules::first_size(&window).map(|size| monitor.part_of_area(size))
+                } else {
+                    Some(monitor.new_size())
+                };
+                let (width, height) = monitor.part_of_area((1.0, 1.0));
+                toplevel.with_pending_state(|state| {
+                    state.bounds = Some((width as i32, height as i32).into());
+                });
+                configure(&window, size);
                 toplevel.send_configure();
             }
         } else if !has_content && let Some(window) = self.window(surface) {
             self.remove(&window);
             self.new_windows.push(window);
         }
+    }
+
+    /// Adds a new window to the workspace of its parent, or to the workspace of the user.
+    fn open(&mut self, window: Window) {
+        let now = self.now();
+        let mut screen = self.people[0].screen;
+        if rules::opens_floating(&window) {
+            let parent = window.toplevel().and_then(ToplevelSurface::parent);
+            let parent = parent.and_then(|parent| self.window(&parent));
+            if let Some(parent) = &parent {
+                let mut screens = self.screens.iter();
+                let has_it =
+                    |screen: &Screen| screen.monitor.windows().any(|(one, _)| one == parent);
+                screen = screens.position(has_it).unwrap_or(screen);
+            }
+            let size = window.geometry().size.to_f64();
+            let monitor = &mut self.screens[screen].monitor;
+            monitor.insert_float(window, (size.w, size.h), parent.as_ref(), now);
+        } else {
+            self.screens[screen].monitor.insert(window, now);
+        }
+        self.update_windows();
+    }
+
+    /// An app can change the size of a floating window.
+    fn fit_floating(&mut self, window: &Window) {
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        let size = window.geometry().size;
+        if size.w <= 0 || size.h <= 0 {
+            return;
+        }
+        // The size that the app knew when it drew this content.
+        let known = toplevel.with_committed_state(|state| state.and_then(|state| state.size));
+        for screen in &mut self.screens {
+            let request = screen.monitor.windows().find(|(one, _)| *one == window);
+            let Some((_, Request { size: wanted, .. })) = request.filter(|(_, one)| one.floating)
+            else {
+                continue;
+            };
+            let wanted = (wanted.0.round() as i32, wanted.1.round() as i32);
+            let is_answer = known.is_none_or(|known| (known.w, known.h) == wanted);
+            let size = (f64::from(size.w), f64::from(size.h));
+            screen.monitor.drew(window, size, is_answer);
+        }
+    }
+
+    /// The seat with this pointer, if the user holds a button that was pressed in the app.
+    fn person_with_press(&self, seat: &WlSeat, serial: Serial) -> Option<usize> {
+        let seat = Seat::<Self>::from_resource(seat)?;
+        if !seat.get_pointer()?.has_grab(serial) {
+            return None;
+        }
+        let mut people = self.people.iter();
+        people.position(|person| person.seat == seat)
     }
 
     fn remove(&mut self, window: &Window) {
@@ -151,19 +222,28 @@ impl State {
     }
 
     /// Moves a menu so that all of it is on the screen.
-    pub fn place_popup(&self, popup: &PopupSurface) {
-        let kind = PopupKind::Xdg(popup.clone());
+    pub fn place_popup(&self, kind: &PopupKind) {
         let now = self.now();
-        let Ok(root) = find_popup_root_surface(&kind) else {
+        let Ok(root) = find_popup_root_surface(kind) else {
             return;
         };
         let place = |screen: &Screen, corner: Point<i32, Logical>| {
             let mut area = Rectangle::from_size(screen.size().to_i32_round());
             area.loc -= corner;
-            area.loc -= get_popup_toplevel_coords(&kind);
-            popup.with_pending_state(|state| {
-                state.geometry = state.positioner.get_unconstrained_geometry(area);
-            });
+            match kind {
+                PopupKind::Xdg(popup) => {
+                    area.loc -= get_popup_toplevel_coords(kind);
+                    popup.with_pending_state(|state| {
+                        state.geometry = state.positioner.get_unconstrained_geometry(area);
+                    });
+                }
+                PopupKind::InputMethod(popup) => {
+                    // The text field is relative to the surface, and not to the window in it.
+                    area.loc += kind.geometry().loc;
+                    let size = bbox_from_surface_tree(popup.wl_surface(), (0, 0)).size;
+                    popup.set_location(next_to_text(area, popup.text_input_rectangle(), size));
+                }
+            }
         };
         if let Some((screen, layer)) = self.layer(&root) {
             place(&self.screens[screen], layer.corner);
@@ -200,8 +280,9 @@ impl XdgShellHandler for State {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _: PositionerState) {
-        self.place_popup(&surface);
-        if let Err(error) = self.popups.track_popup(PopupKind::Xdg(surface)) {
+        let popup = PopupKind::Xdg(surface);
+        self.place_popup(&popup);
+        if let Err(error) = self.popups.track_popup(popup) {
             tracing::warn!("cannot open a menu: {error}");
         }
     }
@@ -216,8 +297,43 @@ impl XdgShellHandler for State {
             state.geometry = positioner.get_geometry();
             state.positioner = positioner;
         });
-        self.place_popup(&surface);
+        self.place_popup(&PopupKind::Xdg(surface.clone()));
         surface.send_repositioned(token);
+    }
+
+    /// The user drags a floating window at its title bar.
+    fn move_request(&mut self, surface: ToplevelSurface, seat: WlSeat, serial: Serial) {
+        if let Some(window) = self.window(surface.wl_surface())
+            && let Some(person) = self.person_with_press(&seat, serial)
+        {
+            self.take_press(person, window, None);
+        }
+    }
+
+    /// The user drags an edge of a floating window.
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: WlSeat,
+        serial: Serial,
+        edges: ResizeEdge,
+    ) {
+        let edges = match edges {
+            ResizeEdge::Top => (0, -1),
+            ResizeEdge::Bottom => (0, 1),
+            ResizeEdge::Left => (-1, 0),
+            ResizeEdge::Right => (1, 0),
+            ResizeEdge::TopLeft => (-1, -1),
+            ResizeEdge::TopRight => (1, -1),
+            ResizeEdge::BottomLeft => (-1, 1),
+            ResizeEdge::BottomRight => (1, 1),
+            _ => return,
+        };
+        if let Some(window) = self.window(surface.wl_surface())
+            && let Some(person) = self.person_with_press(&seat, serial)
+        {
+            self.take_press(person, window, Some(edges));
+        }
     }
 
     /// A menu gets the keyboard, and a click outside closes it.
@@ -235,7 +351,10 @@ impl XdgShellHandler for State {
         // it gets no keys if it does not want the keyboard.
         let layer = self.layer(&root).map(|(_, place)| place.surface);
         let wants_keys = layer.is_none_or(|layer| layer.can_receive_keyboard_focus());
-        if wants_keys && self.focused_surface(&seat).as_ref() != Some(&root) {
+        let wants_focus = wants_keys;
+        // There can be only one grab of the keyboard, and the input method keeps its own.
+        let wants_keys = wants_keys && !seat.input_method().keyboard_grabbed();
+        if wants_focus && self.focused_surface(&seat).as_ref() != Some(&root) {
             if let Err(error) = PopupManager::dismiss_popup(&root, &popup) {
                 tracing::debug!("cannot close a menu: {error}");
             }
@@ -277,6 +396,54 @@ impl XdgDecorationHandler for State {
             toplevel.send_configure();
         }
     }
+}
+
+impl InputMethodHandler for State {
+    fn new_popup(&mut self, surface: input_method::PopupSurface) {
+        self.send_first_scale(surface.wl_surface());
+        let popup = PopupKind::InputMethod(surface);
+        self.place_popup(&popup);
+        if let Err(error) = self.popups.track_popup(popup) {
+            tracing::warn!("cannot show the list of the input method: {error}");
+        }
+    }
+
+    fn dismiss_popup(&mut self, surface: input_method::PopupSurface) {
+        if let Some(parent) = surface.get_parent().map(|parent| parent.surface.clone())
+            && let Err(error) = PopupManager::dismiss_popup(&parent, &surface.into())
+        {
+            tracing::debug!("cannot hide the list of the input method: {error}");
+        }
+        self.backend.request_redraw(None);
+    }
+
+    fn popup_repositioned(&mut self, surface: input_method::PopupSurface) {
+        self.place_popup(&surface.into());
+        self.backend.request_redraw(None);
+    }
+
+    fn parent_geometry(&self, parent: &WlSurface) -> Rectangle<i32, Logical> {
+        let window = self.window(parent);
+        window.map_or_else(Rectangle::default, |window| window.geometry())
+    }
+}
+
+/// The position for the list of the input method: below the text, or above it if there is not enough
+/// space.
+fn next_to_text(
+    area: Rectangle<i32, Logical>,
+    text: Rectangle<i32, Logical>,
+    size: Size<i32, Logical>,
+) -> Point<i32, Logical> {
+    let end = area.loc + area.size.to_point();
+    let x = text.loc.x.min(end.x - size.w).max(area.loc.x);
+    let below = text.loc.y + text.size.h;
+    let y = if below + size.h <= end.y {
+        below
+    } else {
+        text.loc.y - size.h
+    };
+    (x, y).into()
 }
 
 /// GTK apps use this older protocol to find out that they need no title bar.
@@ -394,6 +561,7 @@ smithay::delegate_cursor_shape!(State);
 smithay::delegate_data_device!(State);
 smithay::delegate_dmabuf!(State);
 smithay::delegate_fractional_scale!(State);
+smithay::delegate_input_method_manager!(State);
 smithay::delegate_kde_decoration!(State);
 smithay::delegate_output!(State);
 smithay::delegate_pointer_gestures!(State);
@@ -401,6 +569,8 @@ smithay::delegate_primary_selection!(State);
 smithay::delegate_seat!(State);
 smithay::delegate_shm!(State);
 smithay::delegate_single_pixel_buffer!(State);
+smithay::delegate_text_input_manager!(State);
 smithay::delegate_viewporter!(State);
+smithay::delegate_virtual_keyboard_manager!(State);
 smithay::delegate_xdg_decoration!(State);
 smithay::delegate_xdg_shell!(State);

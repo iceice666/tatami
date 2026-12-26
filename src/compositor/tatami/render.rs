@@ -248,7 +248,8 @@ fn add_layer(
     add_surface(parts, renderer, surface, corner, origin, scale, zoom);
 }
 
-/// A window can be larger than its tile until the app draws the new size.
+/// A window can be larger than its tile until the app draws the new size. A floating window can also
+/// have a shadow around it.
 fn add_window(
     parts: &mut Vec<Part>,
     renderer: &mut GlesRenderer,
@@ -265,6 +266,12 @@ fn add_window(
     let alpha = if place.dragged { DRAG_ALPHA } else { 1.0 };
     let corner = buffer_place(place, scale);
     let surface = toplevel.wl_surface();
+    if place.floating {
+        add_surface(
+            parts, renderer, surface, corner, tile.loc, scale, place.zoom,
+        );
+        return;
+    }
     let kind = Kind::Unspecified;
     let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
         render_elements_from_surface_tree(renderer, surface, corner, scale, alpha, kind);
