@@ -16,6 +16,7 @@ use smithay::wayland::shell::wlr_layer::{
 };
 use smithay::wayland::shell::xdg::PopupSurface;
 
+use super::workspace::DEFAULT_WIDTH;
 use super::{State, send_scale};
 
 /// The layers in front of the windows, from front to back.
@@ -186,7 +187,10 @@ impl State {
         }
         // Many programs draw new content often, and most of it changes only the picture.
         let keyboard = self.layer_with_keyboard(0);
-        let sizes = self.screens.iter().map(|screen| screen.monitor.new_size());
+        let sizes = self
+            .screens
+            .iter()
+            .map(|screen| screen.monitor.new_size(DEFAULT_WIDTH));
         let change = (sizes.collect(), keyboard);
         if is_visible != was_visible || self.last_layers.as_ref() != Some(&change) {
             self.last_layers = Some(change);

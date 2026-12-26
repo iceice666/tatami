@@ -33,6 +33,7 @@ use super::control::{names, window_id};
 use super::screenshot::{self, Tools};
 use super::{Client, Screen, State, idle};
 use crate::compositor::{self, is_laptop};
+use crate::ipc;
 
 pub const DESKTOP: &str = "tatami";
 /// The Home Manager module has this target.
@@ -80,6 +81,8 @@ pub enum Notice {
 pub struct Address {
     /// The name of the Wayland socket.
     pub socket: String,
+    /// The path of the socket of the core.
+    pub core: String,
     /// The X11 display, if X11 apps can run.
     pub x11: Option<String>,
 }
@@ -848,6 +851,8 @@ async fn share_environment(bus: &Connection, address: &Address) -> Environment {
     let new: Environment = vec![
         ("WAYLAND_DISPLAY", Some(address.socket.clone())),
         ("DISPLAY", address.x11.clone()),
+        // `swayidle` and other services run `tatami ctl`.
+        (ipc::SOCKET_ENV, Some(address.core.clone())),
         ("XDG_CURRENT_DESKTOP", Some(DESKTOP.to_owned())),
         ("XDG_SESSION_TYPE", Some("wayland".to_owned())),
     ];

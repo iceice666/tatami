@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Tatami
+Comment=A personal desktop environment
+Exec=@session@
+Type=Application
+DesktopNames=tatami

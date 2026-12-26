@@ -23,6 +23,8 @@ use crate::place::{Checkout, Place, workspace_name};
 /// Repositories in this directory (relative to `$HOME`) are bound automatically.
 const CODE_DIR: &str = "code";
 const TERMINAL_APP_ID: &str = "com.mitchellh.ghostty";
+/// The first workspace. It has no project.
+pub const HOME_WORKSPACE: &str = "home";
 /// Hidden lazygit windows are on this workspace.
 pub const SCRATCH_WORKSPACE: &str = "scratch";
 pub const LAZYGIT_APP_ID_PREFIX: &str = "dev.iceice666.lazygit.";
@@ -37,6 +39,10 @@ pub enum Action {
     Lazygit,
     /// Select a just recipe of the project and run it
     Just,
+    /// Change the name of the workspace
+    Rename,
+    /// Select an old entry of the clipboard, and copy it again
+    Clipboard,
     /// Report that the shell in the focused terminal changed its directory
     Cwd {
         #[arg(value_parser = absolute)]
@@ -140,6 +146,8 @@ pub async fn run(action: Action, context: &Context, compositor: &impl Compositor
         Action::ScreensOff => compositor.run(Command::TurnOffScreens).await,
         Action::Lazygit => lazygit(context, compositor).await,
         Action::Just => just(context, compositor).await,
+        Action::Rename => rename(context, compositor).await,
+        Action::Clipboard => clipboard(compositor).await,
         Action::Cwd { path } => bind(&path, context, compositor).await,
         Action::Launchpad => launch::launchpad(context),
         Action::Launch { id, new_window } => {
@@ -352,8 +360,58 @@ impl Dump {
     }
 }
 
+/// Asks for a new name. The menu has the current name, and an empty text removes it.
+async fn rename(context: &Context, compositor: &impl Compositor) -> Result<()> {
+    let workspace = context.snapshot.focused_workspace();
+    let workspace = workspace.context("No workspace has the focus")?;
+    let name = workspace.name.as_deref().unwrap_or_default();
+    let Some(name) = ask("Workspace name: ", &format!("{name}\n")).await? else {
+        return Ok(());
+    };
+    let workspace = workspace.id;
+    let name = name.trim().to_owned();
+    let command = if name.is_empty() {
+        Command::UnnameWorkspace(workspace)
+    } else {
+        Command::NameWorkspace { workspace, name }
+    };
+    compositor.run(command).await
+}
+
+/// `cliphist` records the clipboard. Each line has the ID of an entry and the start of its text.
+async fn clipboard(compositor: &impl Compositor) -> Result<()> {
+    let cliphist = program("cliphist")?;
+    let entries = output(Process::new(&cliphist).arg("list")).await?;
+    if entries.is_empty() {
+        bail!("The history of the clipboard is empty");
+    }
+    let Some(id) = select("Clipboard: ", &entries).await? else {
+        return Ok(());
+    };
+    // `wl-copy` runs until a different app copies something.
+    let command = [
+        &program("sh")?,
+        "-c",
+        r#""$1" decode "$2" | "$3""#,
+        "sh",
+        &cliphist,
+        &id,
+        &program("wl-copy")?,
+    ];
+    compositor
+        .run(Command::Spawn(command.map(str::to_owned).to_vec()))
+        .await
+}
+
 /// Shows a menu. Returns the first column of the selected line, or `None` if the user cancels.
 async fn select(prompt: &str, menu: &str) -> Result<Option<String>> {
+    let line = ask(prompt, menu).await?.unwrap_or_default();
+    let selected = line.split('\t').next().unwrap_or_default();
+    Ok((!selected.is_empty()).then(|| selected.to_owned()))
+}
+
+/// Shows a menu. Returns the selected line or the text of the user, or `None` if the user cancels.
+async fn ask(prompt: &str, menu: &str) -> Result<Option<String>> {
     let mut child = Process::new(program("fuzzel")?)
         .args(["--dmenu", "--no-sort", "--prompt", prompt])
         .stdin(Stdio::piped())
@@ -366,8 +424,8 @@ async fn select(prompt: &str, menu: &str) -> Result<Option<String>> {
 
     let output = child.wait_with_output().await?;
     let line = String::from_utf8_lossy(&output.stdout);
-    let selected = line.trim_end().split('\t').next().unwrap_or("");
-    Ok((output.status.success() && !selected.is_empty()).then(|| selected.to_owned()))
+    let line = output.status.success().then(|| line.trim_end().to_owned());
+    Ok(line)
 }
 
 /// Gives the focused workspace the name of the repository that contains `path`.

@@ -1,11 +1,12 @@
-//! The windows that open floating, and their first size. The rules are the same as in niri.
+//! Where a new window opens, and its first size. The rules are the same as in niri.
 
 use smithay::desktop::Window;
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::SurfaceCachedState;
 
 use super::control::names;
-use crate::action::{LAZYGIT_APP_ID_PREFIX, LAZYGIT_HEIGHT, LAZYGIT_WIDTH};
+use super::workspace::DEFAULT_WIDTH;
+use crate::action::{HOME_WORKSPACE, LAZYGIT_APP_ID_PREFIX, LAZYGIT_HEIGHT, LAZYGIT_WIDTH};
 
 fn is_lazygit(app_id: &str) -> bool {
     app_id.starts_with(LAZYGIT_APP_ID_PREFIX)
@@ -36,6 +37,21 @@ pub fn opens_floating(window: &Window) -> bool {
         || has_fixed_height
         || is_lazygit(&app_id)
         || is_part_of_browser(&app_id, &title)
+}
+
+/// The name of the workspace where the windows of an app always open.
+pub fn workspace(window: &Window) -> Option<&'static str> {
+    let app_id = names(window).0.unwrap_or_default();
+    let is_at_home = matches!(&*app_id, "helium" | "equibop" | "org.equicord.equibop");
+    is_at_home.then_some(HOME_WORKSPACE)
+}
+
+/// The first width of a window that is not floating, as a part of the screen.
+pub fn width(window: &Window) -> f64 {
+    match names(window).0.as_deref() {
+        Some("org.gnome.Nautilus") => 1.0 / 3.0,
+        _ => DEFAULT_WIDTH,
+    }
 }
 
 /// The first size of a floating window, as parts of the free space. The other apps decide it.

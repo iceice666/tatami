@@ -47,6 +47,8 @@ const PINCH_DISTANCE: f64 = 400.0;
 /// The code of the left button in Linux.
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
+/// The desktop ID of the file manager.
+const FILES: &str = "org.gnome.Nautilus";
 /// The pointer must move this far before the window follows it.
 const DRAG_THRESHOLD: f64 = 8.0;
 /// The distance between four fingers that opens the Launchpad, as a part of the distance at the
@@ -146,6 +148,10 @@ fn key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Ke
         (Keysym::q, false) => Key::Close,
         (Keysym::f, false) => Key::Float,
         (Keysym::t, false) => Key::Start,
+        (Keysym::e, false) => Key::Core(Action::Launch {
+            id: FILES.to_owned(),
+            new_window: true,
+        }),
         _ => return None,
     };
     Some(action)
@@ -156,15 +162,16 @@ fn core_key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Opti
     let name = xkb::keysym_get_name(symbol);
     let action = if name.starts_with("XF86") {
         niri_config::action(&name)
-    } else if modifiers.ctrl || modifiers.shift {
+    } else if modifiers.ctrl {
         None
     } else {
         // In the window, Alt is also Mod.
         let mod_key = has_mod(modifiers, is_nested).then_some("Mod+");
         let alt_key = (modifiers.alt && !modifiers.logo).then_some("Alt+");
+        let shift = if modifiers.shift { "Shift+" } else { "" };
         let modifiers = [mod_key, alt_key].into_iter().flatten();
         let mut actions =
-            modifiers.map(|modifier| niri_config::action(&format!("{modifier}{name}")));
+            modifiers.map(|modifier| niri_config::action(&format!("{modifier}{shift}{name}")));
         actions.find_map(|action| action)
     };
     action.map(Key::Core)
@@ -1201,5 +1208,15 @@ mod tests {
         assert_eq!(shot(&alt), Some(Key::Screenshot(Shot::Window)));
         assert_eq!((shot(&logo), shot(&with_ctrl)), (None, None));
         assert_eq!(screenshot_key(&alt, Keysym::a), None);
+        let with_shift = ModifiersState {
+            shift: true,
+            ..logo
+        };
+        let clipboard = core_key(&with_shift, false, Keysym::v);
+        assert_eq!(clipboard, Some(Key::Core(Action::Clipboard)));
+        assert_eq!(core_key(&logo, false, Keysym::v), None);
+        assert_eq!(core_key(&with_shift, false, Keysym::a), None);
+        let rename = core_key(&alt, false, Keysym::n);
+        assert_eq!(rename, Some(Key::Core(Action::Rename)));
     }
 }

@@ -38,6 +38,8 @@ because all Ghostty windows are in one process.
 | Mod+A | Opens or closes the control center. |
 | Mod+P | Opens or closes the menu for an external display. |
 | Mod+T | Opens a terminal in the project directory. |
+| Alt+N | Changes the name of the workspace. |
+| Mod+Shift+V | Shows the history of the clipboard in fuzzel, and copies the selected entry again. |
 | Alt+G | Shows or hides lazygit. Hidden windows are on the workspace `scratch`. |
 | Alt+J | Shows the `just` recipes in fuzzel, and runs the selected recipe. |
 | The keys for volume, microphone, media, and brightness | Change the setting, and show the new level. They also work when the screen is locked. |
@@ -298,7 +300,10 @@ window does not change.
 X11 apps need `xwayland-satellite`, version 0.7 or later. The compositor starts it for the first X11
 app. If the program is not there, only the Wayland apps work.
 
-Programs for the history of the clipboard work, for example `wl-paste --watch cliphist store`.
+`Mod+Shift+V` needs `cliphist`, `wl-copy`, and a service that runs `wl-paste --watch cliphist store`.
+
+`Mod+E` opens the file manager Nautilus. The windows of Helium and Equibop always open on the workspace
+`home`.
 
 The compositor also works in a window of niri. niri uses the swipes with three fingers itself, and
 does not send them to a window. In the window, Mod is Alt, and two fingers do the operations: together
@@ -326,6 +331,27 @@ include "tatami.kdl"
 `ghostty`, `lazygit`, `just`, `direnv`, `fuzzel`, `wl-mirror`, and `slurp` must be in the `PATH` of
 the systemd user session. Only the mirror in niri needs `wl-mirror`. The compositor also uses
 `grim`, `swappy`, and `xwayland-satellite`. The icons come from the icon theme Papirus.
+
+## Login session
+
+The package has a session for the login screen. In NixOS:
+
+```nix
+services.displayManager.sessionPackages = [ tatami.packages.${system}.tatami ];
+```
+
+The session starts the services of `graphical-session.target`, the same as `niri-session`. The
+messages of the compositor are in the journal: `journalctl -t tatami`. It does not start while
+a different graphical session of the same user runs.
+
+These commands start with the session:
+
+```nix
+programs.tatami.settings.startup = [ [ "helium" ] ];
+```
+
+To lock the session before the computer sleeps, use the event `before-sleep` of `swayidle`, together
+with the option `-w`. The program must return only after the session is locked.
 
 ## Colors
 

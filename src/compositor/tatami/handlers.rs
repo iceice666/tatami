@@ -155,7 +155,7 @@ impl State {
                 } else if rules::opens_floating(&window) {
                     rules::first_size(&window).map(|size| monitor.part_of_area(size))
                 } else {
-                    Some(monitor.new_size())
+                    Some(monitor.new_size(rules::width(&window)))
                 };
                 let (width, height) = monitor.part_of_area((1.0, 1.0));
                 toplevel.with_pending_state(|state| {
@@ -170,7 +170,8 @@ impl State {
         }
     }
 
-    /// Adds a new window to the workspace of its parent, or to the workspace of the user.
+    /// Adds a new window to the workspace of its parent, to the workspace for this app, or to the
+    /// workspace of the user.
     fn open(&mut self, window: Window) {
         let now = self.now();
         let mut screen = self.people[0].screen;
@@ -179,6 +180,14 @@ impl State {
             .filter(|toplevel| wants_fullscreen(toplevel))
             .is_some();
         let opened = window.clone();
+        let workspace = rules::workspace(&window).and_then(|name| {
+            let mut screens = self.screens.iter().enumerate();
+            screens.find_map(|(index, screen)| Some((index, screen.monitor.find_name(name)?)))
+        });
+        if let Some((index, _)) = workspace {
+            screen = index;
+        }
+        let workspace = workspace.map(|(_, id)| id);
         if rules::opens_floating(&window) {
             let parent = window.toplevel().and_then(ToplevelSurface::parent);
             let parent = parent.and_then(|parent| self.window(&parent));
@@ -190,9 +199,11 @@ impl State {
             }
             let size = window.geometry().size.to_f64();
             let monitor = &mut self.screens[screen].monitor;
-            monitor.insert_float(window, (size.w, size.h), parent.as_ref(), now);
+            monitor.insert_float(workspace, window, (size.w, size.h), parent.as_ref(), now);
         } else {
-            self.screens[screen].monitor.insert(window, now);
+            let width = rules::width(&window);
+            let monitor = &mut self.screens[screen].monitor;
+            monitor.insert(workspace, window, width, now);
         }
         if fullscreen {
             self.screens[screen].monitor.enter_fullscreen(&opened, now);

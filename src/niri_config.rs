@@ -33,6 +33,16 @@ const BINDS: &[Bind] = &[
         action: Action::Just,
     },
     Bind {
+        key: "Alt+N",
+        title: "Rename workspace",
+        action: Action::Rename,
+    },
+    Bind {
+        key: "Mod+Shift+V",
+        title: "Open clipboard history",
+        action: Action::Clipboard,
+    },
+    Bind {
         key: "Mod+A",
         title: "Open control center",
         action: Action::ControlCenter,
@@ -150,6 +160,8 @@ fn subcommand(action: &Action) -> &'static str {
         Action::Terminal => "terminal",
         Action::Lazygit => "lazygit",
         Action::Just => "just",
+        Action::Rename => "rename",
+        Action::Clipboard => "clipboard",
         Action::Launchpad => "launchpad",
         Action::ControlCenter => "control-center",
         Action::Projection => "projection",

@@ -92,8 +92,9 @@ use self::monitor::{Monitor, Placement, Rect};
 use self::nested::Nested;
 use self::tty::Tty;
 use self::x11::X11;
-use crate::action::SCRATCH_WORKSPACE;
+use crate::action::{HOME_WORKSPACE, SCRATCH_WORKSPACE};
 use crate::compositor::{is_laptop, remote};
+use crate::config::Config;
 use crate::ipc;
 use crate::theme::Theme;
 
@@ -106,7 +107,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(3);
 /// The time before the core or the shell starts again.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 /// The workspaces that are always there. The core hides the window of lazygit on the last one.
-const WORKSPACES: [&str; 2] = ["home", SCRATCH_WORKSPACE];
+const WORKSPACES: [&str; 2] = [HOME_WORKSPACE, SCRATCH_WORKSPACE];
 
 /// An output, and the workspaces on it.
 struct Screen {
@@ -459,6 +460,7 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
     tracing::info!("the apps can use WAYLAND_DISPLAY={}", state.socket);
     let address = bus::Address {
         socket: state.socket.clone(),
+        core: state.core_socket().display().to_string(),
         x11: state.x11.as_ref().map(|x11| x11.display.clone()),
     };
     let address = (!state.backend.is_nested()).then_some(address);
@@ -524,6 +526,15 @@ impl State {
         }
         if self.has_shell {
             self.start_shell();
+        }
+        // In a window, these programs already run in the outer compositor.
+        if self.has_shell && !self.backend.is_nested() {
+            let home = std::env::home_dir().unwrap_or_default();
+            for command in Config::load(&home).startup {
+                if let Err(error) = self.start(&command) {
+                    tracing::warn!("{error:#}");
+                }
+            }
         }
         self.start_command();
     }

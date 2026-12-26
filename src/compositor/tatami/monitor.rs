@@ -334,16 +334,40 @@ impl<W: Clone + PartialEq> Monitor<W> {
         is_new
     }
 
-    /// The size of a new window.
-    pub fn new_size(&self) -> (f64, f64) {
-        (Tile::new(()).pixels(self.width), self.tile_height())
+    /// The size of a new window. The width is a part of the screen.
+    pub fn new_size(&self, width: f64) -> (f64, f64) {
+        let tile = Tile {
+            width,
+            ..Tile::new(())
+        };
+        (tile.pixels(self.width), self.tile_height())
     }
 
-    /// Adds a window next to the focused one, and gives it the focus.
-    pub fn insert(&mut self, window: W, now: Duration) {
-        let row = &mut self.workspaces[self.active];
+    /// The ID of the workspace with this name.
+    pub fn find_name(&self, name: &str) -> Option<u64> {
+        let mut rows = self.workspaces.iter();
+        let row = rows.find(|row| row.name.as_deref() == Some(name))?;
+        Some(row.id)
+    }
+
+    /// The position of a workspace. The default is the active one.
+    fn row_or_active(&self, id: Option<u64>) -> usize {
+        let mut rows = self.workspaces.iter();
+        rows.position(|row| Some(row.id) == id)
+            .unwrap_or(self.active)
+    }
+
+    /// Adds a window next to the focused one in a workspace, or in the active workspace. The new
+    /// window gets the focus of this workspace.
+    pub fn insert(&mut self, id: Option<u64>, window: W, width: f64, now: Duration) {
+        let row = self.row_or_active(id);
+        let row = &mut self.workspaces[row];
         let index = (row.focus + 1).min(row.tiles.len());
-        row.insert(index, Tile::new(window), self.width, now);
+        let tile = Tile {
+            width,
+            ..Tile::new(window)
+        };
+        row.insert(index, tile, self.width, now);
         self.tidy(now);
     }
 
@@ -359,14 +383,22 @@ impl<W: Clone + PartialEq> Monitor<W> {
 
     /// Adds a floating window with this size. A dialog opens in the center of its parent, and the
     /// other windows open in the center of the screen.
-    pub fn insert_float(&mut self, window: W, size: (f64, f64), parent: Option<&W>, now: Duration) {
+    pub fn insert_float(
+        &mut self,
+        id: Option<u64>,
+        window: W,
+        size: (f64, f64),
+        parent: Option<&W>,
+        now: Duration,
+    ) {
         let area = self.free_area();
         let mut rows = self.workspaces.iter();
         let row = parent.and_then(|parent| rows.position(|row| row.has(parent)));
         let place = row.and_then(|index| self.place_in_row(index, parent?, now));
         let rect = floating::centered(&place.unwrap_or(area), size);
         let rect = floating::inside(&area, rect);
-        self.workspaces[row.unwrap_or(self.active)].insert_float(Float::new(window, rect));
+        let row = row.unwrap_or_else(|| self.row_or_active(id));
+        self.workspaces[row].insert_float(Float::new(window, rect));
         self.tidy(now);
     }
 
@@ -1408,6 +1440,7 @@ fn edge_speed(position: f64, length: f64, edge: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::workspace::DEFAULT_WIDTH;
     use super::*;
 
     const fn ms(time: u64) -> Duration {
@@ -1420,7 +1453,7 @@ mod tests {
         let mut window = 0;
         for count in counts {
             for _ in 0..*count {
-                monitor.insert(window, ms(0));
+                monitor.insert(None, window, DEFAULT_WIDTH, ms(0));
                 window += 1;
             }
             monitor.focus_workspace(true, ms(0));
@@ -1534,7 +1567,7 @@ mod tests {
         let mut monitor = monitor(&[3, 1]);
         swipe(&mut monitor, 200.0, 0.0, 6000);
         let view = monitor.active().view;
-        monitor.insert(9, ms(6100));
+        monitor.insert(None, 9, DEFAULT_WIDTH, ms(6100));
         assert_eq!(monitor.active().view, view);
         monitor.swipe_update(10.0, 0.0, ms(6110));
         rest_and_end(&mut monitor, 6200);
@@ -1563,9 +1596,9 @@ mod tests {
     fn the_windows_of_a_removed_output_go_to_a_different_one() {
         let mut first = monitor(&[1]);
         let mut other = Monitor::new(2000.0, 900.0);
-        other.insert(7, ms(0));
+        other.insert(None, 7, DEFAULT_WIDTH, ms(0));
         other.move_to_workspace(true, ms(0));
-        other.insert(8, ms(0));
+        other.insert(None, 8, DEFAULT_WIDTH, ms(0));
         first.adopt(other, "DP-1", ms(6000));
         assert!(!first.settle(ms(12000)));
         assert_eq!(windows(&first), [vec![0], vec![7, 8], vec![]]);
@@ -1581,7 +1614,7 @@ mod tests {
     fn the_windows_go_back_when_the_output_comes_back() {
         let mut first = monitor(&[1]);
         let mut other = Monitor::new(2000.0, 900.0);
-        other.insert(7, ms(0));
+        other.insert(None, 7, DEFAULT_WIDTH, ms(0));
         first.adopt(other, "DP-1", ms(6000));
         first.focus_workspace(true, ms(6000));
         first.settle(ms(9000));
@@ -1843,7 +1876,7 @@ mod tests {
     /// Two tiles, and a floating window with the number 9 in the center.
     fn with_float() -> Monitor<usize> {
         let mut monitor = monitor(&[2, 1]);
-        monitor.insert_float(9, (400.0, 200.0), None, ms(5000));
+        monitor.insert_float(None, 9, (400.0, 200.0), None, ms(5000));
         monitor
     }
 
@@ -1862,7 +1895,7 @@ mod tests {
         monitor.move_side(Side::Right, ms(6000));
         assert_eq!(rect_of(&monitor, 9, 9000).x, 350.0);
         // A dialog opens in the center of its parent, and gives the focus back to it.
-        monitor.insert_float(10, (100.0, 100.0), Some(&9), ms(9000));
+        monitor.insert_float(None, 10, (100.0, 100.0), Some(&9), ms(9000));
         let rect = rect_of(&monitor, 10, 9000);
         assert_eq!((rect.x, rect.y), (500.0, 250.0));
         monitor.remove(&10, ms(9000));
@@ -1875,7 +1908,7 @@ mod tests {
     fn a_dialog_stays_in_front_of_its_parent() {
         let mut monitor = with_float();
         for window in [10, 11, 12] {
-            monitor.insert_float(window, (100.0, 100.0), None, ms(5000));
+            monitor.insert_float(None, window, (100.0, 100.0), None, ms(5000));
         }
         let order = |monitor: &Monitor<usize>| {
             let floats = &monitor.workspaces[0].floats;
@@ -1996,13 +2029,13 @@ mod tests {
     #[test]
     fn a_full_screen_hides_the_floating_windows_behind_it() {
         let mut monitor = monitor(&[1]);
-        monitor.insert_float(7, (200.0, 100.0), None, ms(6000));
+        monitor.insert_float(None, 7, (200.0, 100.0), None, ms(6000));
         monitor.focus_window(&0, ms(6000));
         monitor.toggle_fullscreen(ms(6000));
         monitor.settle(ms(9000));
         assert_eq!(place_of(&monitor, 7, ms(9000)), None);
         // A new dialog is visible, also when the pointer leaves it.
-        monitor.insert_float(8, (200.0, 100.0), Some(&0), ms(9000));
+        monitor.insert_float(None, 8, (200.0, 100.0), Some(&0), ms(9000));
         assert!(place_of(&monitor, 8, ms(9000)).is_some());
         assert!(monitor.is_filled());
         monitor.hover(&0);
@@ -2015,7 +2048,7 @@ mod tests {
     #[test]
     fn a_floating_window_floats_again_after_the_full_screen() {
         let mut monitor = monitor(&[1]);
-        monitor.insert_float(7, (200.0, 100.0), None, ms(6000));
+        monitor.insert_float(None, 7, (200.0, 100.0), None, ms(6000));
         let before = place_of(&monitor, 7, ms(6000));
         assert!(monitor.enter_fullscreen(&7, ms(6000)));
         monitor.settle(ms(9000));
@@ -2045,11 +2078,29 @@ mod tests {
         assert!(monitor.is_filled());
         assert_eq!(windows(&monitor), [vec![0], vec![1], vec![]]);
         // A window that opens next to it takes the focus.
-        monitor.insert(5, ms(12000));
+        monitor.insert(None, 5, DEFAULT_WIDTH, ms(12000));
         monitor.settle(ms(15000));
         assert!(!monitor.is_filled());
         monitor.remove(&5, ms(15000));
         monitor.settle(ms(18000));
         assert!(monitor.is_filled());
+    }
+
+    #[test]
+    fn a_window_can_open_on_a_different_workspace() {
+        let mut monitor = monitor(&[1, 1]);
+        let ids: Vec<_> = monitor.workspaces().iter().map(|row| row.id).collect();
+        monitor.set_name(ids[1], Some("home".into()), ms(0));
+        let active = monitor.active_id();
+        let home = monitor.find_name("home");
+        assert_eq!(home, Some(ids[1]));
+        assert_eq!(monitor.find_name("work"), None);
+        monitor.insert(home, 8, 0.25, ms(1000));
+        monitor.insert_float(home, 9, (100.0, 100.0), None, ms(1000));
+        assert_eq!(monitor.active_id(), active);
+        let home = &monitor.workspaces()[1];
+        assert!(home.has(&8) && home.has(&9));
+        let width = home.tiles.iter().find(|tile| tile.window == 8);
+        assert_eq!(width.map(|tile| tile.width), Some(0.25));
     }
 }

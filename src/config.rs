@@ -11,6 +11,8 @@ pub struct Config {
     pub dev_tools: Vec<String>,
     /// The command that locks the screen.
     pub lock_command: Vec<String>,
+    /// The commands that the compositor runs at the start of the session.
+    pub startup: Vec<Vec<String>>,
     /// The IDs of the tray icons that the bar always shows. The others are visible only while the
     /// mouse is on the tray.
     pub tray_pinned: Vec<String>,
@@ -23,6 +25,7 @@ impl Default for Config {
         Self {
             dev_tools: vec!["com.mitchellh.ghostty".into(), "med".into()],
             lock_command: Vec::new(),
+            startup: Vec::new(),
             tray_pinned: Vec::new(),
             bar_font: None,
         }
