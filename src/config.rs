@@ -4,12 +4,14 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::lock;
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// The desktop IDs of the apps that open in the project directory of the workspace.
     pub dev_tools: Vec<String>,
-    /// The command that locks the screen.
+    /// The command that locks the screen. The default is `tatami lock`.
     pub lock_command: Vec<String>,
     /// The commands that the compositor runs at the start of the session.
     pub startup: Vec<Vec<String>>,
@@ -33,6 +35,16 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The command that locks the screen, if there is one that can work.
+    pub fn lock(&self) -> Option<Vec<String>> {
+        if !self.lock_command.is_empty() {
+            return Some(self.lock_command.clone());
+        }
+        let program = std::env::current_exe().ok()?;
+        let program = program.into_os_string().into_string().ok()?;
+        lock::is_available().then(|| vec![program, "lock".into()])
+    }
+
     pub fn load(home: &Path) -> Self {
         let path = config_dir(home).join("config.json");
         let Ok(json) = std::fs::read_to_string(&path) else {

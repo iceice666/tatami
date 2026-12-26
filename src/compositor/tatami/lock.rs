@@ -36,7 +36,8 @@ pub enum Lock {
     },
     /// Not all screens hide the windows yet.
     Closing(SessionLocker),
-    Closed(ExtSessionLockV1),
+    /// No program is there yet if the compositor started with hidden windows.
+    Closed(Option<ExtSessionLockV1>),
 }
 
 fn has_content(surface: &LockSurface) -> bool {
@@ -129,7 +130,7 @@ impl State {
             return;
         }
         if let Lock::Closing(locker) = std::mem::take(&mut self.lock) {
-            self.lock = Lock::Closed(locker.ext_session_lock().clone());
+            self.lock = Lock::Closed(Some(locker.ext_session_lock().clone()));
             locker.lock();
             tracing::info!("the session is locked");
         }
@@ -168,10 +169,10 @@ impl SessionLockHandler for State {
     fn lock(&mut self, locker: SessionLocker) {
         match &self.lock {
             Lock::Open => {}
-            Lock::Closed(lock) if !lock.is_alive() => {
-                // The last program crashed. The windows are hidden already.
+            Lock::Closed(lock) if !lock.as_ref().is_some_and(Resource::is_alive) => {
+                // The last program crashed, or this is the first login screen. The windows are hidden already.
                 tracing::info!("a new program shows the lock screen");
-                self.lock = Lock::Closed(locker.ext_session_lock().clone());
+                self.lock = Lock::Closed(Some(locker.ext_session_lock().clone()));
                 locker.lock();
                 return;
             }
@@ -199,6 +200,10 @@ impl SessionLockHandler for State {
     }
 
     fn unlock(&mut self) {
+        // The login screen ends, and the compositor ends after it. Nothing else can appear.
+        if self.login.is_some() {
+            return;
+        }
         tracing::info!("the session is open");
         if let Lock::Waiting {
             deadline: Some(deadline),
@@ -216,9 +221,9 @@ impl SessionLockHandler for State {
 
     fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {
         let lock = match &self.lock {
-            Lock::Open => return,
+            Lock::Open | Lock::Closed(None) => return,
             Lock::Waiting { locker, .. } | Lock::Closing(locker) => locker.ext_session_lock(),
-            Lock::Closed(lock) => lock,
+            Lock::Closed(Some(lock)) => lock,
         };
         if lock.client() != surface.wl_surface().client() {
             return;

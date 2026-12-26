@@ -79,6 +79,7 @@ impl State {
         for person in &self.people {
             self.protocols.idle_notifier.notify_activity(&person.seat);
         }
+        self.watch_login_input();
     }
 
     pub fn turn_off_screens(&mut self) {

@@ -9,6 +9,7 @@
   libGL,
   libinput,
   libxkbcommon,
+  pam,
   pipewire,
   seatd,
   udev,
@@ -55,6 +56,7 @@ rustPlatform.buildRustPackage {
     libdisplay-info_0_3
     libgbm
     libinput
+    pam
     pipewire
     seatd
     udev

@@ -62,7 +62,7 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
     let compositor = Arc::new(compositor);
     let live = watch::Sender::default();
     let state = State::default();
-    let can_lock = !Config::load(&home).lock_command.is_empty();
+    let can_lock = Config::load(&home).lock().is_some();
     state.update(|system| system.can_lock = can_lock);
     let services = Services::start(state, events.clone(), &state_dir(&home));
     let bars = bar::start(live.subscribe(), home.clone());
@@ -102,7 +102,7 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
                     let _ = reply.send(core.save(&layout));
                 }
                 Request::Control(Control::Session(SessionAction::Lock)) => {
-                    let command = Command::Spawn(Config::load(&core.home).lock_command);
+                    let command = Command::Spawn(Config::load(&core.home).lock().unwrap_or_default());
                     core.tell_compositor(command, reply);
                 }
                 Request::Control(Control::Session(SessionAction::LogOut)) => {

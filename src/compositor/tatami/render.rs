@@ -158,6 +158,9 @@ pub fn parts(
 
 /// The color behind everything. In the overview, it is darker than the workspaces.
 pub fn background(scene: &Scene, theme: &Theme) -> Color32F {
+    if scene.is_login {
+        return Color32F::BLACK;
+    }
     if scene.is_locked {
         return LOCKED;
     }

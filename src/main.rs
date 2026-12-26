@@ -8,6 +8,7 @@ mod git;
 mod ipc;
 mod keys;
 mod layout;
+mod lock;
 mod niri_config;
 mod place;
 mod projection;
@@ -16,8 +17,12 @@ mod shell;
 mod system;
 mod theme;
 
+use std::path::PathBuf;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+
+use self::compositor::tatami::Role;
 
 /// A personal desktop environment
 #[derive(Parser)]
@@ -41,6 +46,31 @@ enum Cmd {
         /// The program that starts in the compositor. Without the shell, Mod+T starts it again.
         #[arg(last = true)]
         command: Vec<String>,
+    },
+    /// Lock the session, and ask for the password
+    Lock {
+        /// Return after the session is locked, not after it is open again
+        #[arg(short = 'f', long, conflicts_with = "preview")]
+        daemonize: bool,
+        /// Show the lock screen in a window, and lock nothing
+        #[arg(long)]
+        preview: bool,
+        /// Print a line after the session is locked
+        #[arg(long, hide = true)]
+        report: bool,
+    },
+    /// Ask for the password, and start a session. greetd starts this command.
+    Login {
+        /// A directory with the files of the sessions. The default is `wayland-sessions` in
+        /// `XDG_DATA_DIRS`.
+        #[arg(long)]
+        sessions: Vec<PathBuf>,
+        /// Show the login screen in a window, and start nothing
+        #[arg(long)]
+        preview: bool,
+        /// Draw the screen, because the compositor runs already
+        #[arg(long, hide = true)]
+        screen: bool,
     },
     /// Start an action
     Ctl {
@@ -66,7 +96,26 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Core => core::run(),
         Cmd::Shell => shell::run(),
-        Cmd::Compositor { shell, command } => compositor::tatami::run(command, shell),
+        Cmd::Compositor { shell, command } => {
+            let role = if shell { Role::Desktop } else { Role::Apps };
+            compositor::tatami::run(command, role)
+        }
+        Cmd::Lock { preview: true, .. } => lock::preview(None),
+        Cmd::Lock {
+            daemonize: true, ..
+        } => lock::lock_in_background(),
+        Cmd::Lock { report, .. } => lock::lock(report),
+        Cmd::Login {
+            sessions,
+            preview: true,
+            ..
+        } => lock::preview(Some(&sessions)),
+        Cmd::Login {
+            sessions,
+            screen: true,
+            ..
+        } => lock::login_screen(&sessions),
+        Cmd::Login { sessions, .. } => lock::login(&sessions),
         Cmd::Ctl { action } => ipc::call(&ipc::Request::Action(action)),
         Cmd::NiriConfig { program } => {
             print!("{}", niri_config::generate(&program));

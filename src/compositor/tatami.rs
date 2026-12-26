@@ -12,6 +12,7 @@ mod idle;
 mod input;
 mod layer;
 mod lock;
+mod login;
 mod mirror;
 mod monitor;
 mod motion;
@@ -88,6 +89,7 @@ use self::cursor::Cursor;
 use self::idle::Awake;
 use self::layer::LayerPlace;
 use self::lock::Lock;
+use self::login::Login;
 use self::monitor::{Monitor, Placement, Rect};
 use self::nested::Nested;
 use self::tty::Tty;
@@ -151,6 +153,8 @@ impl Screen {
 struct Scene {
     /// While the session is locked, there are no windows and no bars.
     is_locked: bool,
+    /// Nothing is hidden behind the login screen, so an empty screen is not a problem to show.
+    is_login: bool,
     /// The screen shows the picture of a different one.
     is_mirror: bool,
     lock: Option<WlSurface>,
@@ -246,6 +250,8 @@ struct State {
     command: Vec<String>,
     /// Whether the compositor also starts the core and the shell.
     has_shell: bool,
+    /// The login screen, if this compositor is only for it.
+    login: Option<Login>,
     has_started: bool,
     theme: Theme,
 
@@ -356,7 +362,18 @@ impl ClientData for Client {
 }
 
 /// Runs until the user closes the window, or presses Mod+Shift+E.
-pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
+/// What the compositor is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Only the program of the user.
+    Apps,
+    /// Also the core and the shell.
+    Desktop,
+    /// Only the login screen. There is no way to open the screens.
+    Login,
+}
+
+pub fn run(command: Vec<String>, role: Role) -> Result<()> {
     let mut events: EventLoop<'static, State> = EventLoop::try_new()?;
     let display: Display<State> = Display::new()?;
     let handle = display.handle();
@@ -369,7 +386,7 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
         Backend::Nested(Box::new(nested))
     } else {
         ensure!(
-            has_shell || !command.is_empty(),
+            role == Role::Desktop || !command.is_empty(),
             "give the program to start, for example: tatami compositor -- ghostty"
         );
         let (mut tty, sources) = Tty::open(&loop_handle, &handle)?;
@@ -397,8 +414,11 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
     let (to_bus, notices) = tokio::sync::mpsc::unbounded_channel();
     let casts = Casts::new(&loop_handle, to_bus)?;
     let clipboard = screenshot::listen(&loop_handle)?;
-    let x11 = x11::open(&loop_handle)
-        .inspect_err(|error| tracing::info!("X11 apps cannot run: {error:#}"));
+    let x11 = (role != Role::Login).then(|| {
+        x11::open(&loop_handle)
+            .inspect_err(|error| tracing::info!("X11 apps cannot run: {error:#}"))
+            .ok()
+    });
     let mut state = State {
         clock: Clock::new(),
         signal: events.get_signal(),
@@ -406,7 +426,8 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
         socket,
         events: loop_handle,
         watchers: Watchers::default(),
-        has_shell,
+        has_shell: role == Role::Desktop,
+        login: Login::new(role),
         has_started: false,
         display: handle,
         command,
@@ -426,13 +447,16 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
         visible_layers: Vec::new(),
         last_layers: None,
         repeat: None,
-        lock: Lock::default(),
+        lock: match role {
+            Role::Login => Lock::Closed(None),
+            _ => Lock::Open,
+        },
         awake: Awake::default(),
         mirror: None,
         casts,
         copies: Vec::new(),
         clipboard,
-        x11: x11.ok(),
+        x11: x11.flatten(),
         drag_image: None,
         cursor: Cursor::new(backend.is_nested()),
         backend,
@@ -463,9 +487,11 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
         core: state.core_socket().display().to_string(),
         x11: state.x11.as_ref().map(|x11| x11.display.clone()),
     };
-    let address = (!state.backend.is_nested()).then_some(address);
+    let address = (!state.backend.is_nested() && role != Role::Login).then_some(address);
     let bus = bus::listen(&state.events, notices, state.awake.on_bus.clone(), address)?;
-    if state.backend.is_nested() {
+    if role == Role::Login {
+        state.start_login();
+    } else if state.backend.is_nested() {
         state.start_programs();
     } else {
         // The programs start before this time if the services for them are ready.
@@ -887,6 +913,7 @@ impl State {
             };
             return Scene {
                 is_locked,
+                is_login: self.login.is_some(),
                 is_mirror: !is_locked,
                 lock: lock.map(|lock| lock.wl_surface().clone()),
                 placements: Vec::new(),
@@ -903,6 +930,7 @@ impl State {
         }
         Scene {
             is_locked: false,
+            is_login: false,
             is_mirror: false,
             lock: None,
             placements,
