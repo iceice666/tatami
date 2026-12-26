@@ -203,6 +203,9 @@ struct Person {
     layer: Option<LayerSurface>,
 }
 
+/// The size of a new window on each screen, and the surface with the keyboard.
+type LayerChange = (Vec<(f64, f64)>, Option<LayerSurface>);
+
 struct State {
     display: DisplayHandle,
     clock: Clock<Monotonic>,
@@ -225,8 +228,8 @@ struct State {
     popups: PopupManager,
     /// The layer surfaces that have content.
     visible_layers: Vec<LayerSurface>,
-    /// The size of a new window and the surface with the keyboard, after the last change.
-    last_layers: Option<((f64, f64), Option<LayerSurface>)>,
+    /// The state after the last change of the bars.
+    last_layers: Option<LayerChange>,
     /// The timer that repeats the action of a key.
     repeat: Option<RegistrationToken>,
     lock: Lock,

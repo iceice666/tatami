@@ -186,8 +186,8 @@ impl State {
         }
         // Many programs draw new content often, and most of it changes only the picture.
         let keyboard = self.layer_with_keyboard(0);
-        let sizes = &self.screens[screen].monitor;
-        let change = (sizes.new_size(), keyboard);
+        let sizes = self.screens.iter().map(|screen| screen.monitor.new_size());
+        let change = (sizes.collect(), keyboard);
         if is_visible != was_visible || self.last_layers.as_ref() != Some(&change) {
             self.last_layers = Some(change);
             self.update_windows();
