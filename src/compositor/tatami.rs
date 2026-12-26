@@ -2,6 +2,8 @@
 //!
 //! There can be more than one screen and more than one seat. Each seat controls one screen.
 
+mod bus;
+mod cast;
 mod control;
 mod cursor;
 mod floating;
@@ -10,11 +12,15 @@ mod idle;
 mod input;
 mod layer;
 mod lock;
+mod mirror;
 mod monitor;
 mod motion;
 mod nested;
+mod picture;
 mod render;
 mod rules;
+mod screencopy;
+mod stream;
 mod tty;
 mod workspace;
 
@@ -71,6 +77,7 @@ use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 
+use self::cast::Casts;
 use self::control::{Socket, Watchers};
 use self::cursor::Cursor;
 use self::idle::Awake;
@@ -80,7 +87,7 @@ use self::monitor::{Monitor, Placement, Rect};
 use self::nested::Nested;
 use self::tty::Tty;
 use crate::action::SCRATCH_WORKSPACE;
-use crate::compositor::remote;
+use crate::compositor::{is_laptop, remote};
 use crate::ipc;
 use crate::theme::Theme;
 
@@ -88,6 +95,8 @@ use crate::theme::Theme;
 /// before they continue.
 const HIDDEN_FRAME: Duration = Duration::from_millis(995);
 
+/// The longest time until the first programs start.
+const START_TIMEOUT: Duration = Duration::from_secs(3);
 /// The time before the core or the shell starts again.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 /// The workspaces that are always there. The core hides the window of lazygit on the last one.
@@ -135,6 +144,8 @@ impl Screen {
 struct Scene {
     /// While the session is locked, there are no windows and no bars.
     is_locked: bool,
+    /// The screen shows the picture of a different one.
+    is_mirror: bool,
     lock: Option<WlSurface>,
     placements: Vec<Placement<Window>>,
     /// The bars and the menus in front of the windows, and the surfaces behind them.
@@ -219,6 +230,7 @@ struct State {
     command: Vec<String>,
     /// Whether the compositor also starts the core and the shell.
     has_shell: bool,
+    has_started: bool,
     theme: Theme,
 
     screens: Vec<Screen>,
@@ -234,6 +246,10 @@ struct State {
     repeat: Option<RegistrationToken>,
     lock: Lock,
     awake: Awake,
+    mirror: Option<mirror::Running>,
+    casts: Casts,
+    /// The copies that wait for a change on their screens.
+    copies: Vec<screencopy::Copy>,
     cursor: Cursor,
     backend: Backend,
     dmabuf: (DmabufState, DmabufGlobal),
@@ -336,6 +352,7 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
     protocols
         .shm
         .update_formats(backend.renderer().shm_formats());
+    screencopy::share_screens(&handle);
     let mut seat = protocols.seats.new_wl_seat(&handle, "user");
     let keyboard = seat.add_keyboard(XkbConfig::default(), 600, 25);
     let keyboard = keyboard.context("cannot load the keyboard layout")?;
@@ -348,6 +365,8 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
     seat.add_pointer();
 
     let socket = listen(&events, display)?;
+    let (to_bus, notices) = tokio::sync::mpsc::unbounded_channel();
+    let casts = Casts::new(&loop_handle, to_bus)?;
     let mut state = State {
         clock: Clock::new(),
         signal: events.get_signal(),
@@ -356,6 +375,7 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
         events: loop_handle,
         watchers: Watchers::default(),
         has_shell,
+        has_started: false,
         display: handle,
         command,
         theme: Theme::load(),
@@ -376,6 +396,9 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
         repeat: None,
         lock: Lock::default(),
         awake: Awake::default(),
+        mirror: None,
+        casts,
+        copies: Vec::new(),
         cursor: Cursor::new(backend.is_nested()),
         backend,
         dmabuf,
@@ -399,14 +422,23 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
     timer.map_err(|error| error.error)?;
 
     tracing::info!("the apps can use WAYLAND_DISPLAY={}", state.socket);
-    state.listen_on_bus();
-    if has_shell {
-        state.start_shell();
+    let socket = (!state.backend.is_nested()).then(|| state.socket.clone());
+    let bus = bus::listen(&state.events, notices, state.awake.on_bus.clone(), socket)?;
+    if state.backend.is_nested() {
+        state.start_programs();
+    } else {
+        // The programs start before this time if the services for them are ready.
+        let timer = Timer::from_duration(START_TIMEOUT);
+        let timer = state.events.insert_source(timer, |_, (), state| {
+            state.start_programs();
+            TimeoutAction::Drop
+        });
+        timer.map_err(|error| error.error)?;
     }
-    state.start_command();
     events.run(None, &mut state, |state| {
         state.popups.cleanup();
         state.send_snapshot();
+        state.refresh_casts();
         state.draw_displays();
         state.confirm_lock();
         state.refresh_awake();
@@ -414,6 +446,8 @@ pub fn run(command: Vec<String>, has_shell: bool) -> Result<()> {
             tracing::warn!("cannot send events to the apps: {error}");
         }
     })?;
+    drop(state);
+    bus.wait();
     Ok(())
 }
 
@@ -444,7 +478,17 @@ impl State {
         self.clock.now().into()
     }
 
-    /// Starts the program of the user in this compositor.
+    /// Starts the core, the shell, and the program of the user. This happens only one time.
+    fn start_programs(&mut self) {
+        if std::mem::replace(&mut self.has_started, true) {
+            return;
+        }
+        if self.has_shell {
+            self.start_shell();
+        }
+        self.start_command();
+    }
+
     fn start_command(&self) {
         if !self.command.is_empty()
             && let Err(error) = self.start(&self.command)
@@ -471,6 +515,7 @@ impl State {
             .env(remote::SOCKET_ENV, &self.control.path)
             .env(ipc::SOCKET_ENV, self.core_socket())
             .env("XDG_SESSION_TYPE", "wayland")
+            .env("XDG_CURRENT_DESKTOP", bus::DESKTOP)
             // The app must not use the other compositor.
             .env_remove("DISPLAY")
             .env_remove("NIRI_SOCKET");
@@ -597,7 +642,7 @@ impl State {
 
     /// The user continues on this screen. The pointer goes there too.
     fn go_to_screen(&mut self, index: usize) {
-        if self.people[0].screen == index {
+        if self.people[0].screen == index || self.is_mirror(&self.screens[index]) {
             return;
         }
         self.people[0].screen = index;
@@ -654,14 +699,27 @@ impl State {
                 if self.has_shell && self.screens.is_empty() {
                     monitor.add_named(&WORKSPACES);
                 }
-                self.screens.push(Screen {
+                let screen = Screen {
                     output,
                     position: Point::default(),
                     is_connected: true,
                     monitor,
                     lock: None,
                     shows_lock: false,
-                });
+                };
+                // The screen of the laptop is on the left.
+                let index = if is_laptop(&screen.output.name()) {
+                    0
+                } else {
+                    self.screens.len()
+                };
+                for person in &mut self.people {
+                    if index <= person.screen && !self.screens.is_empty() {
+                        person.screen += 1;
+                    }
+                }
+                self.screens.insert(index, screen);
+                self.bring_back(index);
             }
         }
         self.arrange_screens();
@@ -677,6 +735,14 @@ impl State {
             return;
         };
         self.close_layers(output);
+        self.cancel_copies(output);
+        if self
+            .mirror
+            .as_ref()
+            .is_some_and(|mirror| mirror.uses(output))
+        {
+            self.stop_mirror();
+        }
         if self.screens.len() == 1 {
             self.screens[index].is_connected = false;
             self.screens[index].lock = None;
@@ -685,7 +751,9 @@ impl State {
         self.stop_drag(false);
         let removed = self.screens.remove(index);
         let now = self.now();
-        self.screens[0].monitor.adopt(removed.monitor, now);
+        self.screens[0]
+            .monitor
+            .adopt(removed.monitor, &output.name(), now);
         for person in &mut self.people {
             person.gesture = None;
             person.press = None;
@@ -704,7 +772,11 @@ impl State {
     fn arrange_screens(&mut self) {
         let now = self.now();
         let mut x = 0.0;
-        for screen in &mut self.screens {
+        // The pointer cannot go to a mirror, so it is not between the other screens.
+        let mut order: Vec<_> = (0..self.screens.len()).collect();
+        order.sort_by_key(|index| self.is_mirror(&self.screens[*index]));
+        for index in order {
+            let screen = &mut self.screens[index];
             screen.position = (x, 0.0).into();
             let place = screen.position.to_i32_round();
             screen
@@ -715,6 +787,7 @@ impl State {
             // The apps get whole numbers for the positions.
             x += size.w.ceil();
         }
+        let _ = self.casts.to_bus.send(bus::Notice::DisplaysChanged);
         for index in 0..self.screens.len() {
             self.arrange_layers(index);
         }
@@ -744,13 +817,23 @@ impl State {
         let pointer = pointer.expect("each seat has a pointer").current_location();
         let area = screen.area();
         let pointer = area.contains(pointer).then(|| pointer - area.loc);
-        if matches!(self.lock, Lock::Closing(_) | Lock::Closed(_)) {
+        let is_locked = matches!(self.lock, Lock::Closing(_) | Lock::Closed(_));
+        let mirror = self.mirror.as_ref();
+        let is_mirror = mirror.is_some_and(|mirror| mirror.is_on(&screen.output));
+        if is_locked || is_mirror {
             let lock = screen.lock.as_ref().filter(|lock| lock.alive());
+            // The core can put a black surface in front of the mirror.
+            let front = if is_locked {
+                &[][..]
+            } else {
+                &layer::FRONT[..1]
+            };
             return Scene {
-                is_locked: true,
+                is_locked,
+                is_mirror: !is_locked,
                 lock: lock.map(|lock| lock.wl_surface().clone()),
                 placements: Vec::new(),
-                front: Vec::new(),
+                front: layer::layers_on(&screen.output, front),
                 back: Vec::new(),
                 rows: Vec::new(),
                 zoom: 1.0,
@@ -762,6 +845,7 @@ impl State {
         }
         Scene {
             is_locked: false,
+            is_mirror: false,
             lock: None,
             placements,
             front: layer::layers_on(&screen.output, screen.front_layers()),

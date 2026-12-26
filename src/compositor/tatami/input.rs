@@ -449,11 +449,11 @@ impl State {
     /// The screen at this position.
     pub fn screen_at(&self, position: Point<f64, Logical>) -> Option<usize> {
         let mut screens = self.screens.iter();
-        screens.position(|screen| screen.area().contains(position))
+        screens.position(|screen| screen.area().contains(position) && !self.is_mirror(screen))
     }
 
     /// The window at this position.
-    fn window_at(&self, position: Point<f64, Logical>) -> Option<Placement<Window>> {
+    pub fn window_at(&self, position: Point<f64, Logical>) -> Option<Placement<Window>> {
         if self.is_locked() || self.layer_at(position, &FRONT).is_some() {
             return None;
         }

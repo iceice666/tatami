@@ -75,6 +75,9 @@ pub struct Workspace<W> {
     pub id: u64,
     /// The core finds the project from this name. The names are the same as in niri.
     pub name: Option<String>,
+    /// The removed output that had this workspace. The workspace goes back when the output comes
+    /// back.
+    pub origin: Option<String>,
     pub tiles: Vec<Tile<W>>,
     /// The index of the focused tile. It is 0 if there are no tiles.
     pub focus: usize,
@@ -97,6 +100,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             name: None,
+            origin: None,
             tiles: Vec::new(),
             focus: 0,
             view: Motion::Rest(-GAP),

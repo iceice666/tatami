@@ -8,16 +8,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use smithay::desktop::Window;
-use smithay::output::Scale;
+use smithay::output::{Mode, Output, Scale};
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::channel::{self, Event, Sender};
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 
-use super::State;
+use super::{Backend, State};
 use crate::compositor::remote::{Reply, Request, line};
 use crate::compositor::{self, Command, Resolution, Snapshot};
 
@@ -54,6 +54,10 @@ fn about(window: &Window) -> &About {
         id: NEXT.fetch_add(1, Ordering::Relaxed),
         focused_at: Cell::new(None),
     })
+}
+
+pub fn window_id(window: &Window) -> u64 {
+    about(window).id
 }
 
 pub fn set_focus_time(window: &Window, now: Duration) {
@@ -193,27 +197,13 @@ impl State {
         snapshot
     }
 
-    fn outputs(&self) -> Vec<compositor::Output> {
+    pub fn outputs(&self) -> Vec<compositor::Output> {
         let screens = self.screens.iter().filter(|screen| screen.is_connected);
-        let outputs = screens.map(|screen| {
-            let about = screen.output.physical_properties();
-            let resolution = |mode: smithay::output::Mode| Resolution {
-                width: mode.size.w as u16,
-                height: mode.size.h as u16,
-                refresh: mode.refresh as u32,
-            };
-            compositor::Output {
-                name: screen.output.name(),
-                make: about.make,
-                model: about.model,
-                serial: Some(about.serial_number).filter(|serial| !serial.is_empty()),
-                enabled: true,
-                resolutions: screen.output.modes().into_iter().map(resolution).collect(),
-                resolution: screen.output.current_mode().map(resolution),
-                scale: Some((screen.scale() * 100.0).round() as u32),
-            }
-        });
+        let outputs = screens.map(|screen| describe(&screen.output, true));
         let mut outputs: Vec<_> = outputs.collect();
+        if let Backend::Tty(tty) = &self.backend {
+            outputs.extend(tty.disabled().map(|output| describe(output, false)));
+        }
         outputs.sort_by(|a, b| a.name.cmp(&b.name));
         outputs
     }
@@ -305,12 +295,37 @@ impl State {
                 output.change_current_state(None, None, Some(scale), None);
                 self.arrange_screens();
             }
-            Command::EnableOutput { .. } | Command::SetResolution { .. } => {
-                bail!("The Tatami compositor cannot change this setting of a display yet");
+            Command::EnableOutput { output, on } => self.enable_output(&output, on)?,
+            Command::SetResolution { output, resolution } => {
+                self.set_resolution(&output, resolution)?;
             }
+            Command::Mirror(mirror) => self.show_mirror(mirror)?,
         }
         self.update_windows();
         Ok(())
+    }
+}
+
+fn describe(output: &Output, enabled: bool) -> compositor::Output {
+    let about = output.physical_properties();
+    let scale = output.current_scale().fractional_scale();
+    compositor::Output {
+        name: output.name(),
+        make: about.make,
+        model: about.model,
+        serial: Some(about.serial_number).filter(|serial| !serial.is_empty()),
+        enabled,
+        resolutions: output.modes().into_iter().map(resolution_of).collect(),
+        resolution: output.current_mode().map(resolution_of),
+        scale: Some((scale * 100.0).round() as u32),
+    }
+}
+
+pub fn resolution_of(mode: Mode) -> Resolution {
+    Resolution {
+        width: mode.size.w as u16,
+        height: mode.size.h as u16,
+        refresh: mode.refresh as u32,
     }
 }
 

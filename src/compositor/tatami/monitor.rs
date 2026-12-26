@@ -210,16 +210,48 @@ impl<W: Clone + PartialEq> Monitor<W> {
     }
 
     /// Takes the windows of a removed output. They keep their workspaces.
-    pub fn adopt(&mut self, mut other: Self, now: Duration) {
+    pub fn adopt(&mut self, mut other: Self, output: &str, now: Duration) {
         self.gesture_end(now);
         other.gesture_end(now);
         other.cancel_drag(now);
         for mut row in other.workspaces {
             if !row.is_spare() {
                 row.fit(self.width, now);
+                row.origin.get_or_insert_with(|| output.to_owned());
                 // The last workspace stays empty.
                 self.workspaces.insert(self.workspaces.len() - 1, row);
             }
+        }
+        self.keep_floats();
+        self.tidy(now);
+    }
+
+    /// Removes the workspaces that came from this output.
+    pub fn give_back(&mut self, output: &str, now: Duration) -> Vec<Workspace<W>> {
+        let is_theirs = |row: &mut Workspace<W>| row.origin.as_deref() == Some(output);
+        if !self.workspaces.iter_mut().any(is_theirs) {
+            return Vec::new();
+        }
+        self.gesture_end(now);
+        self.cancel_drag(now);
+        let active = self.active().id;
+        let rows = self.workspaces.extract_if(.., is_theirs).collect();
+        if self.workspaces.is_empty() {
+            self.workspaces.push(Workspace::new());
+        }
+        let place = self.workspaces.iter().position(|row| row.id == active);
+        self.active = place.unwrap_or(self.active.min(self.workspaces.len() - 1));
+        self.view = Motion::Rest(self.active as f64);
+        self.tidy(now);
+        rows
+    }
+
+    /// Takes workspaces that were on this output before.
+    pub fn receive(&mut self, rows: Vec<Workspace<W>>, now: Duration) {
+        for mut row in rows {
+            row.origin = None;
+            row.fit(self.width, now);
+            self.workspaces.insert(self.workspaces.len() - 1, row);
         }
         self.keep_floats();
         self.tidy(now);
@@ -1534,7 +1566,7 @@ mod tests {
         other.insert(7, ms(0));
         other.move_to_workspace(true, ms(0));
         other.insert(8, ms(0));
-        first.adopt(other, ms(6000));
+        first.adopt(other, "DP-1", ms(6000));
         assert!(!first.settle(ms(12000)));
         assert_eq!(windows(&first), [vec![0], vec![7, 8], vec![]]);
         assert_eq!((first.active, first.focused()), (0, Some(&0)));
@@ -1543,6 +1575,27 @@ mod tests {
         let rects = first.placements(ms(18000));
         assert_eq!(rects.len(), 2);
         assert!(rects.iter().all(|place| first.is_fully_visible(place)));
+    }
+
+    #[test]
+    fn the_windows_go_back_when_the_output_comes_back() {
+        let mut first = monitor(&[1]);
+        let mut other = Monitor::new(2000.0, 900.0);
+        other.insert(7, ms(0));
+        first.adopt(other, "DP-1", ms(6000));
+        first.focus_workspace(true, ms(6000));
+        first.settle(ms(9000));
+        assert_eq!(first.focused(), Some(&7));
+        assert!(first.give_back("DP-2", ms(9000)).is_empty());
+        let rows = first.give_back("DP-1", ms(9000));
+        assert_eq!((rows.len(), windows(&first)), (1, vec![vec![0], vec![]]));
+        let mut other = Monitor::new(2000.0, 900.0);
+        other.receive(rows, ms(9000));
+        other.settle(ms(12000));
+        assert_eq!(windows(&other), [vec![7], vec![]]);
+        assert_eq!(other.focused(), Some(&7));
+        let place = other.placements(ms(12000));
+        assert!(other.is_fully_visible(&place[0]));
     }
 
     #[test]

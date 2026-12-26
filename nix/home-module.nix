@@ -54,6 +54,21 @@ in
       tatami-shell = mkService "Tatami shell" "shell";
     };
 
+    # The compositor of Tatami starts and stops this target. niri has a similar unit.
+    systemd.user.targets.tatami-session.Unit = {
+      Description = "Session of the Tatami compositor";
+      BindsTo = [ "graphical-session.target" ];
+      Before = [
+        "graphical-session.target"
+        "xdg-desktop-autostart.target"
+      ];
+      Wants = [
+        "graphical-session-pre.target"
+        "xdg-desktop-autostart.target"
+      ];
+      After = [ "graphical-session-pre.target" ];
+    };
+
     # An app can send a notification before the core runs. D-Bus then starts the core.
     xdg.dataFile."dbus-1/services/org.freedesktop.Notifications.service".text = ''
       [D-BUS Service]

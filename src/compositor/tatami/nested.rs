@@ -127,6 +127,7 @@ impl State {
             nested.request_redraw();
         }
         self.send_frames(0, &scene);
+        self.copy_changes(0);
         Ok(())
     }
 }

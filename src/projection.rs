@@ -1,7 +1,6 @@
 //! What an external display shows, and the tools for a talk.
 //!
-//! One task holds the state. It starts and stops `wl-mirror`, and changes the outputs of the
-//! compositor.
+//! One task holds the state. The compositor changes the outputs, and shows the mirror.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -11,11 +10,10 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, Command as Process};
+use tokio::process::Command as Process;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use crate::compositor::{Command, Compositor, Output, Resolution, Snapshot};
+use crate::compositor::{Command, Compositor, Mirror, Output, Region, Resolution, Snapshot};
 use crate::ipc::{Event, Osd, OsdKind};
 use crate::system::{Control, Services, State};
 
@@ -107,8 +105,8 @@ struct Settings {
 
 struct Call {
     control: ProjectionControl,
-    /// The selected region for `wl-mirror`.
-    region: Option<String>,
+    /// The selected part of the screen.
+    region: Option<Region>,
     reply: oneshot::Sender<Result<()>>,
 }
 
@@ -146,15 +144,15 @@ impl Handle {
 }
 
 /// Returns `None` if the user cancels.
-async fn select_region() -> Result<Option<String>> {
+async fn select_region() -> Result<Option<Region>> {
     let output = Process::new("slurp")
         .stdin(Stdio::null())
         .output()
         .await
         .context("cannot run slurp")?;
-    let region = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if output.status.success() && !region.is_empty() {
-        return Ok(Some(region));
+    if output.status.success() {
+        let region = String::from_utf8_lossy(&output.stdout);
+        return Ok(Some(region.trim().parse()?));
     }
     let error = String::from_utf8_lossy(&output.stderr);
     if error.contains("cancelled") {
@@ -169,13 +167,6 @@ async fn select_region() -> Result<Option<String>> {
 /// The state before the display was connected.
 struct Before {
     sound: Option<String>,
-}
-
-/// A running `wl-mirror`. It stops when `commands` closes. `Child::wait` closes the input that is
-/// inside `Child`, so the input must be separate.
-struct Mirror {
-    process: Child,
-    commands: ChildStdin,
 }
 
 struct Projector<C> {
@@ -201,7 +192,7 @@ pub fn start(
 ) -> Handle {
     let (sender, mut calls) = mpsc::channel::<Call>(16);
     let state = services.state.clone();
-    let mut projector = Projector::new(compositor, services, events, path);
+    let mut projector = Projector::new(compositor.clone(), services, events, path);
     tokio::spawn(async move {
         let mut poll = tokio::time::interval(POLL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -219,7 +210,7 @@ pub fn start(
                     }
                 }
                 _ = poll.tick(), if projector.must_poll() => projector.refresh().await,
-                () = exited(&mut projector.mirror) => projector.mirror_stopped().await,
+                () = compositor.mirror_stopped() => projector.mirror_stopped().await,
                 call = calls.recv() => {
                     let Some(call) = call else { return };
                     let result = projector.run(call.control, call.region).await;
@@ -241,13 +232,6 @@ fn screens_of(snapshot: &Snapshot) -> Vec<String> {
     outputs.sort();
     outputs.dedup();
     outputs
-}
-
-async fn exited(mirror: &mut Option<Mirror>) {
-    match mirror {
-        Some(mirror) => drop(mirror.process.wait().await),
-        None => std::future::pending().await,
-    }
 }
 
 impl<C: Compositor> Projector<C> {
@@ -425,7 +409,7 @@ impl<C: Compositor> Projector<C> {
         }
     }
 
-    async fn run(&mut self, control: ProjectionControl, region: Option<String>) -> Result<()> {
+    async fn run(&mut self, control: ProjectionControl, region: Option<Region>) -> Result<()> {
         // The presentation mode is also useful without a display.
         if let ProjectionControl::Presentation(on) = control {
             return self.set_presentation(on).await;
@@ -439,15 +423,11 @@ impl<C: Compositor> Projector<C> {
                 self.save(|settings| settings.mode = Some(mode));
             }
             ProjectionControl::Region(_) => {
-                match &region {
-                    Some(region) => self.tell_mirror(&format!("--region '{region}'")).await?,
-                    None => self.tell_mirror("--no-region").await?,
-                }
+                self.change_mirror(|mirror| mirror.region = region).await?;
                 self.update(|projection| projection.region = region.is_some());
             }
             ProjectionControl::Freeze(on) => {
-                self.tell_mirror(if on { "--freeze" } else { "--unfreeze" })
-                    .await?;
+                self.change_mirror(|mirror| mirror.frozen = on).await?;
                 self.update(|projection| projection.frozen = on);
             }
             ProjectionControl::Black(on) => {
@@ -571,38 +551,23 @@ impl<C: Compositor> Projector<C> {
     }
 
     async fn start_mirror(&mut self, laptop: &str, external: &str) -> Result<()> {
-        let mut child = Process::new("wl-mirror")
-            .args(["--stream", "--fullscreen-output", external, laptop])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("cannot run wl-mirror")?;
-        let commands = child.stdin.take().context("wl-mirror has no input")?;
-        // It stops immediately if it cannot read the screen.
-        let start = tokio::time::timeout(Duration::from_millis(700), child.wait()).await;
-        let mut stderr = child.stderr.take().context("wl-mirror has no output")?;
-        if start.is_ok() {
-            let mut error = String::new();
-            let _ = stderr.read_to_string(&mut error).await;
-            let error = error.lines().last().unwrap_or("it stopped").to_owned();
-            bail!("wl-mirror: {error}");
-        }
-        // Read the output, so that the program never waits for it.
-        tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-        });
-        self.mirror = Some(Mirror {
-            process: child,
-            commands,
-        });
+        let mirror = Mirror {
+            source: laptop.into(),
+            target: external.into(),
+            region: None,
+            frozen: false,
+        };
+        let command = Command::Mirror(Some(mirror.clone()));
+        self.compositor.run(command).await?;
+        self.mirror = Some(mirror);
         Ok(())
     }
 
     async fn stop_mirror(&mut self) {
-        if let Some(mut mirror) = self.mirror.take() {
-            let _ = mirror.process.kill().await;
+        if self.mirror.take().is_some()
+            && let Err(error) = self.compositor.run(Command::Mirror(None)).await
+        {
+            tracing::warn!("cannot stop the mirror: {error:#}");
         }
         self.update(|projection| {
             projection.region = false;
@@ -610,7 +575,7 @@ impl<C: Compositor> Projector<C> {
         });
     }
 
-    /// The user closed the window of `wl-mirror`, or it had an error.
+    /// The user closed the window of the mirror, or it had an error.
     async fn mirror_stopped(&mut self) {
         self.stop_mirror().await;
         self.update(|projection| {
@@ -622,11 +587,13 @@ impl<C: Compositor> Projector<C> {
             .await;
     }
 
-    async fn tell_mirror(&mut self, options: &str) -> Result<()> {
-        let mirror = self.mirror.as_mut().context(NO_MIRROR)?;
-        let stdin = &mut mirror.commands;
-        stdin.write_all(format!("{options}\n").as_bytes()).await?;
-        Ok(stdin.flush().await?)
+    async fn change_mirror(&mut self, change: impl FnOnce(&mut Mirror)) -> Result<()> {
+        let mut mirror = self.mirror.clone().context(NO_MIRROR)?;
+        change(&mut mirror);
+        let command = Command::Mirror(Some(mirror.clone()));
+        self.compositor.run(command).await?;
+        self.mirror = Some(mirror);
+        Ok(())
     }
 
     async fn set_presentation(&mut self, on: bool) -> Result<()> {
@@ -729,7 +696,7 @@ mod tests {
 
     /// A compositor that only has outputs.
     #[derive(Default)]
-    struct Screens(Mutex<Vec<Output>>);
+    struct Screens(Mutex<Vec<Output>>, Mutex<Option<Mirror>>);
 
     impl Compositor for Screens {
         fn watch(&self) -> Result<mpsc::UnboundedReceiver<Snapshot>> {
@@ -750,6 +717,7 @@ mod tests {
                 Command::SetScale { output, scale } => {
                     find(&mut outputs, &output).unwrap().scale = Some(scale);
                 }
+                Command::Mirror(mirror) => *self.1.lock().unwrap() = mirror,
                 _ => unreachable!(),
             }
             let has_screen = outputs.iter().any(|output| output.enabled);
@@ -897,5 +865,31 @@ mod tests {
         test.projector.run(laptop, None).await.unwrap();
         assert!(!test.projector.state().black);
         assert!(test.projector.must_poll());
+    }
+
+    #[tokio::test]
+    async fn the_mirror_changes_and_stops() {
+        let mut test = test();
+        test.screens.connect("HDMI-A-1", "1");
+        test.projector.refresh().await;
+        let mirror = |test: &Test| test.screens.1.lock().unwrap().clone();
+        let run = ProjectionControl::Mode(Mode::Mirror);
+        test.projector.run(run, None).await.unwrap();
+        let new = mirror(&test).unwrap();
+        assert_eq!((&*new.source, &*new.target), ("eDP-1", "HDMI-A-1"));
+
+        let region = "1,2 30x40".parse().ok();
+        let part = ProjectionControl::Region(true);
+        test.projector.run(part, region).await.unwrap();
+        let freeze = ProjectionControl::Freeze(true);
+        test.projector.run(freeze, None).await.unwrap();
+        let new = mirror(&test).unwrap();
+        assert_eq!((new.region, new.frozen), (region, true));
+        assert!(test.projector.state().region && test.projector.state().frozen);
+
+        let extend = ProjectionControl::Mode(Mode::Extend);
+        test.projector.run(extend, None).await.unwrap();
+        assert_eq!(mirror(&test), None);
+        assert!(!test.projector.state().region && !test.projector.state().frozen);
     }
 }

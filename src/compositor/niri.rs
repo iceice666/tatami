@@ -12,10 +12,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
+use super::wl_mirror::WlMirror;
 use super::{Command, Compositor, Output, Resolution, Snapshot, Window, Workspace};
 
 pub struct Niri {
     socket: PathBuf,
+    mirror: WlMirror,
 }
 
 impl Niri {
@@ -24,6 +26,7 @@ impl Niri {
             .with_context(|| format!("{SOCKET_PATH_ENV} is not set. Is niri running?"))?;
         Ok(Self {
             socket: socket.into(),
+            mirror: WlMirror::default(),
         })
     }
 
@@ -83,6 +86,10 @@ impl Compositor for Niri {
     }
 
     async fn run(&self, command: Command) -> Result<()> {
+        let command = match command {
+            Command::Mirror(mirror) => return self.mirror.show(mirror).await,
+            command => command,
+        };
         for request in requests(command) {
             self.request(request).await?;
         }
@@ -96,6 +103,10 @@ impl Compositor for Niri {
         let mut outputs: Vec<_> = outputs.into_values().map(output).collect();
         outputs.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(outputs)
+    }
+
+    async fn mirror_stopped(&self) {
+        self.mirror.stopped.notified().await;
     }
 }
 
@@ -227,7 +238,10 @@ fn actions(command: Command) -> Vec<Action> {
         Command::TurnOffScreens => vec![Action::PowerOffMonitors {}],
         Command::CenterWindow(id) => vec![Action::CenterWindow { id: Some(id) }],
         Command::Spawn(command) => vec![Action::Spawn { command }],
-        Command::EnableOutput { .. } | Command::SetResolution { .. } | Command::SetScale { .. } => {
+        Command::EnableOutput { .. }
+        | Command::SetResolution { .. }
+        | Command::SetScale { .. }
+        | Command::Mirror(_) => {
             unreachable!("these commands are not actions")
         }
     }

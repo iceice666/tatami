@@ -3,11 +3,13 @@
 pub mod niri;
 pub mod remote;
 pub mod tatami;
+mod wl_mirror;
 
 use std::future::Future;
+use std::str::FromStr;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -87,9 +89,53 @@ pub struct Resolution {
 impl Output {
     /// Whether this is the screen of the laptop.
     pub fn is_laptop(&self) -> bool {
-        ["eDP", "LVDS", "DSI"]
-            .iter()
-            .any(|kind| self.name.starts_with(kind))
+        is_laptop(&self.name)
+    }
+}
+
+/// Whether the screen on this connector belongs to the laptop.
+fn is_laptop(connector: &str) -> bool {
+    let kinds = ["eDP", "LVDS", "DSI"];
+    kinds.iter().any(|kind| connector.starts_with(kind))
+}
+
+/// The output `target` shows the picture of the output `source`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mirror {
+    pub source: String,
+    pub target: String,
+    /// The part of the source that is visible. `None` means everything.
+    pub region: Option<Region>,
+    /// Whether the picture stays the same.
+    pub frozen: bool,
+}
+
+/// A part of the screens, in the same coordinates as the positions of the outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Region {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl FromStr for Region {
+    type Err = anyhow::Error;
+
+    /// Reads the text that `slurp` prints, for example `10,20 300x400`.
+    fn from_str(text: &str) -> Result<Self> {
+        let parse = || {
+            let (corner, size) = text.split_once(' ')?;
+            let (x, y) = corner.split_once(',')?;
+            let (width, height) = size.split_once('x')?;
+            Some(Self {
+                x: x.parse().ok()?,
+                y: y.parse().ok()?,
+                width: width.parse().ok().filter(|width| *width > 0)?,
+                height: height.parse().ok().filter(|height| *height > 0)?,
+            })
+        };
+        parse().with_context(|| format!("not a region: {text}"))
     }
 }
 
@@ -136,6 +182,8 @@ pub enum Command {
         output: String,
         scale: u32,
     },
+    /// Starts, changes, or stops the mirror.
+    Mirror(Option<Mirror>),
 }
 
 pub trait Compositor: Send + Sync + 'static {
@@ -147,4 +195,9 @@ pub trait Compositor: Send + Sync + 'static {
 
     /// The connected screens, also the disabled ones.
     fn outputs(&self) -> impl Future<Output = Result<Vec<Output>>> + Send;
+
+    /// Waits until the mirror stops without a command.
+    fn mirror_stopped(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
 }

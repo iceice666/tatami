@@ -9,9 +9,10 @@ use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
+use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::utils::{CropRenderElement, RescaleRenderElement};
 use smithay::backend::renderer::element::{Id, Kind};
-use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{Color32F, ImportDma};
 use smithay::desktop::{PopupManager, Window};
@@ -38,6 +39,7 @@ smithay::backend::renderer::element::render_elements! {
     SmallWindow = RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
     Line = SolidColorRenderElement,
     Image = MemoryRenderBufferRenderElement<GlesRenderer>,
+    Mirror = TextureRenderElement<GlesTexture>,
 }
 
 /// The IDs of the four lines around a window. The renderer uses them to find changes.
@@ -155,6 +157,9 @@ pub fn background(scene: &Scene, theme: &Theme) -> Color32F {
     if scene.is_locked {
         return LOCKED;
     }
+    if scene.is_mirror {
+        return Color32F::BLACK;
+    }
     let color = color(theme.surface);
     if scene.rows.is_empty() {
         return color;
@@ -191,6 +196,23 @@ fn fills_screen(place: &Placement<Window>) -> bool {
             state.is_some_and(|state| state.states.contains(WindowState::Fullscreen))
         })
     })
+}
+
+/// A window with its menus. Its surface is at 0.
+pub fn add_whole_window(
+    parts: &mut Vec<Part>,
+    renderer: &mut GlesRenderer,
+    window: &Window,
+    scale: f64,
+) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    let surface = toplevel.wl_surface();
+    let corner = Point::default();
+    let content = window.geometry().loc.to_f64().to_physical(scale);
+    add_popups_of(parts, renderer, surface, content.to_i32_round(), scale, 1.0);
+    add_surface(parts, renderer, surface, corner, corner, scale, 1.0);
 }
 
 /// The corner of the content of a window on the screen. A window can be smaller than the full

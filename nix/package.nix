@@ -9,6 +9,7 @@
   libGL,
   libinput,
   libxkbcommon,
+  pipewire,
   seatd,
   udev,
   vulkan-loader,
@@ -47,11 +48,14 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [
     makeWrapper
     pkg-config
+    # The crate `pipewire` reads the C headers.
+    rustPlatform.bindgenHook
   ];
   buildInputs = guiRuntimeLibs ++ [
     libdisplay-info_0_3
     libgbm
     libinput
+    pipewire
     seatd
     udev
   ];

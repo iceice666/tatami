@@ -15,6 +15,7 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::idle_inhibit::IdleInhibitHandler;
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
+use zbus::Connection;
 use zbus::fdo::{self, DBusProxy, RequestNameFlags};
 use zbus::message::Header;
 use zbus::names::{OwnedUniqueName, UniqueName};
@@ -29,7 +30,16 @@ pub struct Awake {
     /// The windows that ask for this. They count only while they are visible.
     surfaces: Vec<WlSurface>,
     /// Whether an app asks for this on D-Bus.
-    on_bus: Arc<AtomicBool>,
+    pub on_bus: OnBus,
+}
+
+#[derive(Clone, Default)]
+pub struct OnBus(Arc<AtomicBool>);
+
+impl OnBus {
+    pub fn clear(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Whether the user did something that turns on the screens. The end of a key press does not,
@@ -81,7 +91,7 @@ impl State {
     /// Finds out whether an app keeps the computer awake.
     pub fn refresh_awake(&mut self) {
         self.awake.surfaces.retain(Resource::is_alive);
-        let is_awake = self.awake.on_bus.load(Ordering::Relaxed)
+        let is_awake = self.awake.on_bus.0.load(Ordering::Relaxed)
             || self.awake.surfaces.iter().any(|one| self.is_visible(one));
         self.protocols.idle_notifier.set_is_inhibited(is_awake);
     }
@@ -102,23 +112,6 @@ impl State {
             find(places.iter().map(|place| &place.window), &root).is_some()
         });
         is_window || self.layer(&root).is_some()
-    }
-
-    /// Lets the apps use D-Bus to keep the computer awake. Browsers and the core do this.
-    pub fn listen_on_bus(&self) {
-        let is_awake = self.awake.on_bus.clone();
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            let result = runtime
-                .map_err(Into::into)
-                .and_then(|runtime| runtime.block_on(serve(&is_awake)));
-            is_awake.store(false, Ordering::Relaxed);
-            if let Err(error) = result {
-                tracing::info!("the apps cannot use {NAME}: {error:#}");
-            }
-        });
     }
 }
 
@@ -144,7 +137,7 @@ impl IdleInhibitHandler for State {
 smithay::delegate_idle_notify!(State);
 smithay::delegate_idle_inhibit!(State);
 
-const NAME: &str = "org.freedesktop.ScreenSaver";
+pub const NAME: &str = "org.freedesktop.ScreenSaver";
 
 /// The requests of the apps: the number of each request, and the D-Bus name of the app.
 #[derive(Default)]
@@ -200,17 +193,17 @@ impl ScreenSaver {
     }
 }
 
-/// Runs until the connection to D-Bus closes.
-async fn serve(is_awake: &Arc<AtomicBool>) -> Result<()> {
+/// Lets the apps use D-Bus to keep the computer awake. Browsers and the core do this. Runs until the
+/// connection to D-Bus closes.
+pub async fn serve(bus: &Connection, is_awake: &OnBus) -> Result<()> {
     let service = ScreenSaver {
         requests: Arc::default(),
-        is_awake: is_awake.clone(),
+        is_awake: is_awake.0.clone(),
     };
-    let bus = zbus::Connection::session().await?;
     for path in ["/org/freedesktop/ScreenSaver", "/ScreenSaver"] {
         bus.object_server().at(path, service.clone()).await?;
     }
-    let proxy = DBusProxy::new(&bus).await?;
+    let proxy = DBusProxy::new(bus).await?;
     let gone = [(2, UniqueName::null_value())];
     let mut changes = proxy.receive_name_owner_changed_with_args(&gone).await?;
     // In a window of niri, niri has this name.

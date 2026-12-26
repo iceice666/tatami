@@ -5,13 +5,13 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::drm::compositor::{FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode};
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmEventTime, DrmNode};
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::input::InputEvent;
@@ -34,8 +34,10 @@ use smithay::utils::{DeviceFd, Physical, Raw, Size};
 use smithay_drm_extras::display_info;
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 
+use super::control::resolution_of;
 use super::render::Part;
-use super::{Backend, State, render};
+use super::{Backend, Scene, State, render};
+use crate::compositor::Resolution;
 
 /// The first format that the screen can use wins.
 const FORMATS: [Fourcc; 4] = [
@@ -55,6 +57,8 @@ pub struct Tty {
     device_events: Option<RegistrationToken>,
     surfaces: Vec<Surface>,
     device: DrmOutputManager<Allocator, Exporter, (), DrmDeviceFd>,
+    /// It creates the buffers for the apps that record the screen.
+    pub gbm: GbmDevice<DrmDeviceFd>,
     scanner: DrmScanner,
     renderer: GlesRenderer,
     keyboards: Vec<Device>,
@@ -64,17 +68,50 @@ pub struct Tty {
     session: LibSeatSession,
     /// Whether the user, or the time without input, turned off the screens.
     is_off: bool,
+    /// The displays that the user turned off.
+    disabled: Vec<Disabled>,
+    /// The first output has the picture for the second one.
+    pub mirror: Option<(Output, Output)>,
+}
+
+/// A connected display that shows nothing.
+struct Disabled {
+    crtc: crtc::Handle,
+    connector: connector::Info,
+    /// It keeps the settings for later.
+    output: Output,
 }
 
 /// A connected display.
 struct Surface {
     crtc: crtc::Handle,
+    connector: connector::Info,
     output: Output,
     global: GlobalId,
     drm: DrmOutput<Allocator, Exporter, (), DrmDeviceFd>,
     /// Something changed after the last frame.
     needs_frame: bool,
     wait: Wait,
+    /// The time when the display showed the last frame.
+    shown: Duration,
+}
+
+impl Surface {
+    /// The time between two frames.
+    fn interval(&self) -> Duration {
+        let refresh = self.output.current_mode().map(|mode| mode.refresh);
+        let refresh = f64::from(refresh.filter(|refresh| *refresh > 0).unwrap_or(60_000));
+        Duration::from_secs_f64(1000.0 / refresh)
+    }
+}
+
+/// The time when the display shows a new frame. `shown` is the time of an old frame.
+fn next_time(shown: Duration, now: Duration, interval: Duration) -> Duration {
+    if shown.is_zero() || now < shown {
+        return now;
+    }
+    let frames = (now - shown).as_nanos() / interval.as_nanos().max(1) + 1;
+    shown + interval.mul_f64(frames as f64)
 }
 
 /// What must happen before the next frame.
@@ -134,7 +171,7 @@ impl Tty {
                 GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
             ),
             GbmFramebufferExporter::new(gbm.clone(), node.into()),
-            Some(gbm),
+            Some(gbm.clone()),
             FORMATS,
             formats,
         );
@@ -154,8 +191,11 @@ impl Tty {
             renderer,
             surfaces: Vec::new(),
             device,
+            gbm,
             scanner: DrmScanner::new(),
             is_off: false,
+            disabled: Vec::new(),
+            mirror: None,
         };
         let sources = Sources {
             session: session_events,
@@ -183,9 +223,17 @@ impl Tty {
 
     /// Draws a screen again as soon as it is ready. `None` means all screens.
     pub fn request_redraw(&mut self, output: Option<&Output>) {
+        let mirror = self.mirror.as_ref();
+        let mirror = mirror.filter(|(source, _)| Some(source) == output);
+        let mirror = mirror.map(|(_, target)| target);
         for surface in &mut self.surfaces {
-            surface.needs_frame |= output.is_none_or(|output| *output == surface.output);
+            let is_wanted = output.is_none() || [output, mirror].contains(&Some(&surface.output));
+            surface.needs_frame |= is_wanted;
         }
+    }
+
+    pub fn disabled(&self) -> impl Iterator<Item = &Output> {
+        self.disabled.iter().map(|disabled| &disabled.output)
     }
 
     fn is_active(&self) -> bool {
@@ -218,13 +266,22 @@ impl Tty {
         }
     }
 
-    /// Turns on a display with its preferred mode.
-    fn connect(&mut self, connector: &connector::Info, crtc: crtc::Handle) -> Result<Output> {
+    /// Turns on a display with its old settings, or with its preferred mode.
+    fn connect(
+        &mut self,
+        connector: &connector::Info,
+        crtc: crtc::Handle,
+        old: Option<&Output>,
+    ) -> Result<Output> {
         let modes = connector.modes();
         let is_preferred =
             |mode: &&DisplayMode| mode.mode_type().contains(ModeTypeFlags::PREFERRED);
-        let mode = modes.iter().find(is_preferred).or(modes.first());
-        let mode = *mode.context("the display has no modes")?;
+        let old_mode = old.and_then(Output::current_mode);
+        let mode = modes
+            .iter()
+            .find(|mode| Some(Mode::from(**mode)) == old_mode);
+        let mode = mode.or_else(|| modes.iter().find(is_preferred));
+        let mode = *mode.or(modes.first()).context("the display has no modes")?;
 
         let name = format!(
             "{}-{}",
@@ -247,7 +304,12 @@ impl Tty {
             },
         );
         let wayland_mode = Mode::from(mode);
-        let scale = Scale::Fractional(guess_scale(size, wayland_mode.size));
+        let scale = old.map(Output::current_scale);
+        let scale =
+            scale.unwrap_or_else(|| Scale::Fractional(guess_scale(size, wayland_mode.size)));
+        for mode in modes {
+            output.add_mode(Mode::from(*mode));
+        }
         output.set_preferred(wayland_mode);
         output.change_current_state(Some(wayland_mode), None, Some(scale), None);
 
@@ -266,16 +328,19 @@ impl Tty {
         drop(device);
         self.surfaces.push(Surface {
             crtc,
+            connector: connector.clone(),
             global: output.create_global::<State>(&self.display),
             output: output.clone(),
             drm,
             needs_frame: true,
             wait: Wait::Nothing,
+            shown: Duration::ZERO,
         });
         Ok(output)
     }
 
     fn disconnect(&mut self, crtc: crtc::Handle) -> Option<Output> {
+        self.disabled.retain(|disabled| disabled.crtc != crtc);
         let is_removed = |surface: &Surface| surface.crtc == crtc;
         let index = self.surfaces.iter().position(is_removed)?;
         let surface = self.surfaces.remove(index);
@@ -291,9 +356,7 @@ impl Tty {
     fn wait_for_timer(&mut self, index: usize) {
         let surface = &mut self.surfaces[index];
         let crtc = surface.crtc;
-        let refresh = surface.output.current_mode().map(|mode| mode.refresh);
-        let refresh = f64::from(refresh.filter(|refresh| *refresh > 0).unwrap_or(60_000));
-        let timer = Timer::from_duration(Duration::from_secs_f64(1000.0 / refresh));
+        let timer = Timer::from_duration(surface.interval());
         let token = self.events.insert_source(timer, move |_, (), state| {
             if let Backend::Tty(tty) = &mut state.backend
                 && let Some(surface) = tty.surface(crtc)
@@ -381,7 +444,7 @@ pub fn listen(events: &LoopHandle<'static, State>, tty: &mut Tty, sources: Sourc
     });
     udev.map_err(|error| error.error)?;
 
-    let device = events.insert_source(sources.device, |event, _, state| match event {
+    let device = events.insert_source(sources.device, |event, about, state| match event {
         DrmEvent::VBlank(crtc) => {
             if let Backend::Tty(tty) = &mut state.backend
                 && let Some(surface) = tty.surface(crtc)
@@ -390,6 +453,11 @@ pub fn listen(events: &LoopHandle<'static, State>, tty: &mut Tty, sources: Sourc
                     tracing::warn!("the display did not show a frame: {error}");
                 }
                 surface.wait = Wait::Nothing;
+                let time = about.as_ref().map(|about| about.time);
+                surface.shown = match time {
+                    Some(DrmEventTime::Monotonic(time)) => time,
+                    _ => Duration::ZERO,
+                };
             }
         }
         DrmEvent::Error(error) => tracing::warn!("error of the GPU: {error}"),
@@ -423,7 +491,7 @@ impl State {
                 DrmScanEvent::Connected {
                     connector,
                     crtc: Some(crtc),
-                } => match tty.connect(&connector, crtc) {
+                } => match tty.connect(&connector, crtc, None) {
                     Ok(output) => {
                         tracing::info!("connected {}", output.name());
                         self.add_screen(output);
@@ -443,6 +511,80 @@ impl State {
                 | DrmScanEvent::Changed { .. } => {}
             }
         }
+        // The user must always have a screen.
+        let Backend::Tty(tty) = &self.backend else {
+            return;
+        };
+        let name = tty.disabled.first().map(|disabled| disabled.output.name());
+        if let Some(name) = name.filter(|_| tty.surfaces.is_empty())
+            && let Err(error) = self.enable_output(&name, true)
+        {
+            tracing::warn!("cannot turn on {name}: {error:#}");
+        }
+    }
+
+    pub fn enable_output(&mut self, name: &str, on: bool) -> Result<()> {
+        let Backend::Tty(tty) = &mut self.backend else {
+            ensure!(on, "The window of the compositor is always on");
+            return Ok(());
+        };
+        let mut surfaces = tty.surfaces.iter();
+        let surface = surfaces.find(|surface| surface.output.name() == name);
+        match surface {
+            Some(surface) if !on => {
+                ensure!(tty.surfaces.len() > 1, "One screen must be on");
+                let (crtc, connector) = (surface.crtc, surface.connector.clone());
+                if let Err(error) = surface.drm.with_compositor(|display| display.clear()) {
+                    tracing::warn!("cannot turn off {name}: {error}");
+                }
+                let output = tty.disconnect(crtc).context("the display is gone")?;
+                tty.disabled.push(Disabled {
+                    crtc,
+                    connector,
+                    output: output.clone(),
+                });
+                self.remove_screen(&output);
+            }
+            None => {
+                let mut disabled = tty.disabled.iter();
+                let index = disabled.position(|disabled| disabled.output.name() == name);
+                let index = index.context("The display is not connected")?;
+                if on {
+                    let old = tty.disabled.remove(index);
+                    match tty.connect(&old.connector, old.crtc, Some(&old.output)) {
+                        Ok(output) => self.add_screen(output),
+                        Err(error) => {
+                            tty.disabled.push(old);
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    pub fn set_resolution(&mut self, name: &str, resolution: Resolution) -> Result<()> {
+        let Backend::Tty(tty) = &mut self.backend else {
+            bail!("The window decides the resolution");
+        };
+        let mut surfaces = tty.surfaces.iter_mut();
+        let surface = surfaces.find(|surface| surface.output.name() == name);
+        let surface = surface.context("The display is not on")?;
+        let mut modes = surface.connector.modes().iter();
+        let mode = modes.find(|mode| resolution_of(Mode::from(**mode)) == resolution);
+        let mode = *mode.context("The display does not have this resolution")?;
+        let result = surface.drm.use_mode::<_, Part>(
+            mode,
+            &mut tty.renderer,
+            &DrmOutputRenderElements::default(),
+        );
+        result.map_err(|error| anyhow!("cannot change the resolution: {error}"))?;
+        let output = surface.output.clone();
+        output.change_current_state(Some(Mode::from(mode)), None, None, None);
+        self.arrange_screens();
+        Ok(())
     }
 
     /// The user went to a different console, or the computer goes to sleep.
@@ -503,18 +645,33 @@ impl State {
             return;
         };
         let scene = self.scene(screen);
+        let source = self.mirror_source(screen).map(|source| self.scene(source));
         let Backend::Tty(tty) = &mut self.backend else {
             return;
         };
-        let parts = render::parts(
-            &mut tty.renderer,
-            &scene,
-            &mut self.cursor,
-            &mut self.shapes,
-            &self.theme,
-        );
+        let mut parts = |renderer: &mut GlesRenderer, scene: &Scene| {
+            let (cursor, shapes) = (&mut self.cursor, &mut self.shapes);
+            render::parts(renderer, scene, cursor, shapes, &self.theme)
+        };
+        let source_parts = source
+            .as_ref()
+            .map(|source| parts(&mut tty.renderer, source));
+        let mut parts = parts(&mut tty.renderer, &scene);
+        if scene.is_mirror
+            && let Some(mirror) = &mut self.mirror
+        {
+            if let Some((source, source_parts)) = source.as_ref().zip(source_parts) {
+                let background = render::background(source, &self.theme);
+                let result = mirror.draw(&mut tty.renderer, &source_parts, background);
+                if let Err(error) = result {
+                    tracing::warn!("cannot draw the mirror: {error:#}");
+                }
+            }
+            parts.extend(mirror.part());
+        }
         let surface = &mut tty.surfaces[index];
-        surface.needs_frame = scene.moves;
+        let time = next_time(surface.shown, self.clock.now().into(), surface.interval());
+        surface.needs_frame = scene.moves || source.is_some_and(|source| source.moves);
         let background = render::background(&scene, &self.theme);
         let result = draw(&mut surface.drm, &mut tty.renderer, &parts, background);
         if result.is_ok() {
@@ -534,6 +691,8 @@ impl State {
             }
         }
         self.send_frames(screen, &scene);
+        self.copy_changes(screen);
+        self.draw_casts(screen, time);
     }
 
     fn tty_input(&mut self, event: InputEvent<LibinputInputBackend>) {
@@ -605,5 +764,14 @@ mod tests {
         assert_eq!(scale((600, 340), (1920, 1080)), 1.0);
         assert_eq!(scale((600, 340), (3840, 2160)), 1.5);
         assert_eq!(scale((0, 0), (3840, 2160)), 1.0);
+    }
+
+    #[test]
+    fn a_frame_is_visible_at_the_next_step_of_the_display() {
+        let ms = Duration::from_millis;
+        let next = |shown, now| next_time(ms(shown), ms(now), ms(10));
+        assert_eq!(next(100, 101), ms(110));
+        assert_eq!(next(100, 135), ms(140));
+        assert_eq!((next(0, 135), next(200, 135)), (ms(135), ms(135)));
     }
 }

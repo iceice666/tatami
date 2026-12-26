@@ -271,8 +271,22 @@ DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus busctl --user call org.f
 
 Fcitx 5 continues to run in niri, also after Tatami stops.
 
-These things do not work in this compositor yet: screen capture and the mirror, changes of the
-resolution, and X11 apps.
+Programs like `grim` and `wf-recorder` can capture the screen. Apps that use the desktop portal, for
+example OBS and browsers, can record a screen or one window. This needs PipeWire,
+`xdg-desktop-portal`, and `xdg-desktop-portal-gnome`, and it works only on a console, not in a window
+of niri. This portal setting selects the correct portal for Tatami:
+
+```nix
+xdg.portal.config.tatami = {
+  default = [ "gtk" ];
+  "org.freedesktop.impl.portal.ScreenCast" = "gnome";
+};
+```
+
+While the session is locked, a recording of a screen shows the lock screen, and a recording of a
+window does not change.
+
+X11 apps do not work in this compositor yet.
 
 The compositor also works in a window of niri. niri uses the swipes with three fingers itself, and
 does not send them to a window. In the window, Mod is Alt, and two fingers do the operations: together
@@ -287,9 +301,10 @@ Add this repository to the flake inputs, and import `homeModules.default`:
 programs.tatami.enable = true;
 ```
 
-The module installs two systemd user services, the D-Bus service file for notifications, the fish
-hook, a global Git ignore rule for `.worktrees/`, and `~/.config/niri/tatami.kdl`. The niri configuration must have these lines. The
-`include` line must come after the `binds` section, because the later keys replace the earlier keys:
+The module installs two systemd user services, a systemd target for the compositor, the D-Bus service
+file for notifications, the fish hook, a global Git ignore rule for `.worktrees/`, and
+`~/.config/niri/tatami.kdl`. The niri configuration must have these lines. The `include` line must
+come after the `binds` section, because the later keys replace the earlier keys:
 
 ```kdl
 workspace "scratch"
@@ -297,7 +312,7 @@ include "tatami.kdl"
 ```
 
 `ghostty`, `lazygit`, `just`, `direnv`, `fuzzel`, `wl-mirror`, and `slurp` must be in the `PATH` of
-the systemd user session. The icons come from the icon theme Papirus.
+the systemd user session. Only the mirror in niri needs `wl-mirror`. The icons come from the icon theme Papirus.
 
 ## Colors
 
