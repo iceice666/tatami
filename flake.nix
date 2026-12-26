@@ -20,6 +20,8 @@
 
       homeModules.default = import ./nix/home-module.nix { inherit self; };
 
+      nixosModules.default = import ./nix/nixos-module.nix { inherit self; };
+
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.tatami ];

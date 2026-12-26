@@ -5,7 +5,7 @@ Tatami is a personal desktop environment in one Rust binary. It runs on
 
 These parts are implemented: the bar with the system tray, the notifications, the core, the message
 that shows the project after each workspace switch, the Launchpad, the control center, and the
-control of an external display.
+control of an external display, the lock screen, and the login screen.
 
 ## Processes
 
@@ -15,6 +15,8 @@ control of an external display.
 | `tatami shell` | Draws. It can restart at any time. |
 | `tatami ctl <action>` | Sends one action to the core. The niri keys use this command. |
 | `tatami compositor` | Runs the compositor of Tatami, on a console or in a window. It is not complete. |
+| `tatami lock` | Locks the session. It also works in niri. |
+| `tatami login` | The login screen for greetd. |
 | `tatami niri-config` | Prints the keys and the window rule for niri. |
 
 The processes communicate on `$XDG_RUNTIME_DIR/tatami.sock`, with one JSON value in each line.
@@ -146,8 +148,8 @@ Tab and the arrow keys select an item. Left and Right change a slider. Enter act
 goes back or closes the panel. A click outside the panel also closes it.
 
 The page "Session" locks, hibernates, restarts, or shuts down the computer, or ends the session. All
-actions except the lock need a second press. The page shows "Lock" only if the settings have a
-command for it:
+actions except the lock need a second press. The setting `lock_command` replaces the lock screen of
+Tatami. Without this setting, the page shows "Lock" only if `/etc/pam.d/limes` exists:
 
 ```json
 { "lock_command": ["swaylock"], "tray_pinned": ["Fcitx"] }
@@ -245,7 +247,7 @@ A window that fills the screen hides the bar and the floating windows behind it.
 later, the Launchpad, and the notifications are still in front of it. An app can also ask for the full
 screen, for example with `F11`.
 
-`Mod+Alt+L` runs `lock_command` from the settings. The program must use the protocol
+`Mod+Alt+L` runs `tatami lock`, or `lock_command` from the settings. The program must use the protocol
 `ext-session-lock-v1`. While the session is locked, only this program gets the input, and only the
 keys for the volume, the brightness, the media players, the screens, and the consoles work. If the
 program crashes, the session stays locked, and the screen is dark red. Press `Mod+Alt+L` to start the
@@ -255,7 +257,7 @@ A different program decides what happens after some time without input. For exam
 the session after 5 minutes, and turns off the screens after 10 minutes:
 
 ```sh
-swayidle -w timeout 300 'your-lock-command' timeout 600 'tatami ctl screens-off'
+swayidle -w timeout 300 'tatami lock -f' timeout 600 'tatami ctl screens-off'
 ```
 
 A video in a visible window, or the presentation mode, stops this.
@@ -334,13 +336,41 @@ include "tatami.kdl"
 the systemd user session. Only the mirror in niri needs `wl-mirror`. The compositor also uses
 `grim`, `swappy`, and `xwayland-satellite`. The icons come from the icon theme Papirus.
 
-## Login session
+## Lock screen
 
-The package has a session for the login screen. In NixOS:
+`tatami lock` locks the session, and ends after the user unlocks it. Start to type, or press Enter to
+use a fingerprint reader. Esc shows the clock again. With `-f`, the command returns as soon as the
+session is locked. `tatami lock --preview` shows the screen in a window, and locks nothing.
+
+The lock screen is a separate process. If the shell or the core stops, the session stays locked.
+
+The lock screen checks the password with PAM, the login system of Linux. It uses the rules in
+`/etc/pam.d/limes`. Without this file, it does not lock, because nobody could unlock the session. The
+NixOS module in the next section creates the file.
+
+## Login screen and session
+
+In NixOS:
 
 ```nix
-services.displayManager.sessionPackages = [ tatami.packages.${system}.tatami ];
+imports = [ tatami.nixosModules.default ];
+programs.tatami = {
+  enable = true;
+  login.enable = true;
+};
 ```
+
+`enable` adds the session of Tatami and the PAM rules for the lock screen. `login.enable` also starts
+`tatami login` with [greetd](https://sr.ht/~kennylevinsen/greetd/), a small service that checks the
+password and starts the session.
+
+The login screen looks the same as the lock screen. It has buttons for the user, for the session, and
+to restart or shut down the computer. F2 changes the user, and F3 changes the session. It remembers
+the last login in `/var/lib/tatami-login`. The screens go off after 10 minutes without input.
+`tatami login --preview` shows it in a window.
+
+If the login screen crashes, it starts again. If it never works, press `Ctrl+Alt+F2` and log in on
+the console.
 
 The session starts the services of `graphical-session.target`, the same as `niri-session`. The
 messages of the compositor are in the journal: `journalctl -t tatami`. It does not start while
@@ -353,7 +383,11 @@ programs.tatami.settings.startup = [ [ "helium" ] ];
 ```
 
 To lock the session before the computer sleeps, use the event `before-sleep` of `swayidle`, together
-with the option `-w`. The program must return only after the session is locked.
+with the option `-w`:
+
+```sh
+swayidle -w before-sleep 'tatami lock -f'
+```
 
 ## Colors
 
