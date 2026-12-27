@@ -29,9 +29,10 @@ pipewire = { version = "0.9.2", features = ["v0_3_33"] }
 pulseaudio = "0.3.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# The same version as niri 26.04, because Tatami uses parts of niri.
-smithay = { git = "https://github.com/Smithay/smithay.git", rev = "ff5fa7df392cecfba049ffed55cdaa4e98a8e7ef", default-features = false, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "backend_winit", "desktop", "renderer_gl", "wayland_frontend"] }
-smithay-drm-extras = { git = "https://github.com/Smithay/smithay.git", rev = "ff5fa7df392cecfba049ffed55cdaa4e98a8e7ef" }
+# The same version as niri 26.04, because Tatami uses parts of niri. The fork adds two functions that
+# show a seat or an output only to some clients.
+smithay = { git = "https://github.com/iceice666/smithay.git", rev = "5aea822ea87d7367dfa313fc3658faec9e50b4f0", default-features = false, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "backend_winit", "desktop", "renderer_gl", "wayland_frontend"] }
+smithay-drm-extras = { git = "https://github.com/iceice666/smithay.git", rev = "5aea822ea87d7367dfa313fc3658faec9e50b4f0" }
 tiny-skia = "0.11"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
