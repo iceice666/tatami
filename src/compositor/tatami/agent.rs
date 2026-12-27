@@ -1257,8 +1257,128 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
+    use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
+    use smithay::reexports::wayland_server::{
+        DataInit, Display, DisplayHandle, GlobalDispatch, New,
+    };
+
     use super::*;
     use crate::compositor::remote::Request;
+
+    struct Server;
+
+    /// A global that only the apps of one agent see, like its output and its seat.
+    impl GlobalDispatch<WlOutput, u64> for Server {
+        fn bind(
+            _: &mut Self,
+            _: &DisplayHandle,
+            _: &WaylandClient,
+            _: New<WlOutput>,
+            _: &u64,
+            _: &mut DataInit<'_, Self>,
+        ) {
+            unreachable!("no app uses the global");
+        }
+
+        fn can_view(client: WaylandClient, agent: &u64) -> bool {
+            agent_of_client(&client) == Some(*agent)
+        }
+    }
+
+    /// The IDs of the display and of the first object that an app makes.
+    const DISPLAY: u32 = 1;
+    const REGISTRY: u32 = 2;
+    /// The requests of the display.
+    const SYNC: u32 = 0;
+    const GET_REGISTRY: u32 = 1;
+
+    /// An app that writes the bytes of the protocol itself. The client library needs the Wayland
+    /// library of the system, and the tests in the Nix build do not have it.
+    struct App {
+        stream: UnixStream,
+        last_id: u32,
+        /// The names of the globals that the app got, and of the globals that it lost.
+        added: Vec<u32>,
+        removed: Vec<u32>,
+    }
+
+    impl App {
+        /// Sends a request to the display. Each of them makes one object. Returns its ID.
+        fn request(&mut self, opcode: u32) -> u32 {
+            self.last_id += 1;
+            let words = [DISPLAY, (12 << 16) | opcode, self.last_id];
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+            self.stream.write_all(&bytes).unwrap();
+            self.last_id
+        }
+
+        /// Reads the events, up to the answer to `SYNC`.
+        fn read_until(&mut self, callback: u32) {
+            let word = |bytes: &[u8]| u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            loop {
+                let mut head = [0; 8];
+                self.stream.read_exact(&mut head).unwrap();
+                let (object, size_and_opcode) = (word(&head), word(&head[4..]));
+                let mut body = vec![0; (size_and_opcode >> 16) as usize - head.len()];
+                self.stream.read_exact(&mut body).unwrap();
+                match (object, size_and_opcode & 0xffff) {
+                    (REGISTRY, 0) => self.added.push(word(&body)),
+                    (REGISTRY, 1) => self.removed.push(word(&body)),
+                    (object, _) if object == callback => return,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Each app gets all events that the server has for it.
+    fn exchange(display: &mut Display<Server>, apps: &mut [App]) {
+        for app in apps {
+            let callback = app.request(SYNC);
+            display.dispatch_clients(&mut Server).unwrap();
+            display.flush_clients().unwrap();
+            app.read_until(callback);
+        }
+    }
+
+    // `xwayland-satellite` 0.8.3 stops if it learns that a global that it never got is gone.
+    #[test]
+    fn only_the_apps_of_an_agent_learn_that_its_global_is_gone() {
+        let mut display = Display::<Server>::new().unwrap();
+        let handle = display.handle();
+        let connect = |agent| {
+            let (server, stream) = UnixStream::pair().unwrap();
+            let client = Client {
+                agent,
+                ..Client::default()
+            };
+            handle
+                .clone()
+                .insert_client(server, Arc::new(client))
+                .unwrap();
+            let mut app = App {
+                stream,
+                last_id: DISPLAY,
+                added: Vec::new(),
+                removed: Vec::new(),
+            };
+            assert_eq!(app.request(GET_REGISTRY), REGISTRY);
+            app
+        };
+        let mut apps = [connect(Some(7)), connect(None)];
+        let global = handle.create_global::<Server, WlOutput, u64>(4, 7);
+        exchange(&mut display, &mut apps);
+        handle.remove_global::<Server>(global);
+        exchange(&mut display, &mut apps);
+
+        let [of_agent, other] = &apps;
+        assert_eq!(of_agent.added.len(), 1);
+        assert_eq!(of_agent.removed, of_agent.added);
+        assert!(other.added.is_empty());
+        assert!(other.removed.is_empty());
+    }
 
     #[test]
     fn the_screen_of_an_agent_is_in_the_center() {

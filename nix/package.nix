@@ -52,6 +52,8 @@ rustPlatform.buildRustPackage {
     outputHashes = {
       "smithay-0.7.0" = "sha256-Zla4e688go2RUFaVIkDS6MxgQWu8wiRevg/nxpnvmTo=";
       "smithay-drm-extras-0.1.0" = "sha256-Zla4e688go2RUFaVIkDS6MxgQWu8wiRevg/nxpnvmTo=";
+      "wayland-backend-0.3.17" = "sha256-ABcODxxjeEc1cl13VtxbMlwLIeM83NrCk2upot8p4Xw=";
+      "wayland-sys-0.31.11" = "sha256-ABcODxxjeEc1cl13VtxbMlwLIeM83NrCk2upot8p4Xw=";
     };
   };
 

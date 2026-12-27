@@ -46,6 +46,12 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 xcursor = "0.3"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
+# The fork sends the removal of a global only to the clients that can see the global. Without this,
+# the end of an AI agent stops `xwayland-satellite` 0.8.3. `wayland-sys` is here to have only one copy.
+[patch.crates-io]
+wayland-backend = { git = "https://github.com/iceice666/wayland-rs.git", rev = "6046301e9aa8e74e22c559eabdb12e21ffd28c3a" }
+wayland-sys = { git = "https://github.com/iceice666/wayland-rs.git", rev = "6046301e9aa8e74e22c559eabdb12e21ffd28c3a" }
+
 [profile.release]
 lto = "thin"
 strip = "debuginfo"
