@@ -100,7 +100,7 @@ use self::monitor::{Monitor, Placement, Rect};
 use self::nested::Nested;
 use self::tty::Tty;
 use self::x11::X11;
-use crate::action::{HOME_WORKSPACE, SCRATCH_WORKSPACE};
+use crate::action::HOME_WORKSPACE;
 use crate::compositor::{is_laptop, remote};
 use crate::config::Config;
 use crate::ipc;
@@ -114,8 +114,6 @@ const HIDDEN_FRAME: Duration = Duration::from_millis(995);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 /// The time before the core or the shell starts again.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
-/// The workspaces that are always there. The core hides the window of lazygit on the last one.
-const WORKSPACES: [&str; 2] = [HOME_WORKSPACE, SCRATCH_WORKSPACE];
 
 /// An output, and the workspaces on it.
 struct Screen {
@@ -832,7 +830,7 @@ impl State {
             None => {
                 let mut monitor = Monitor::new(1.0, 1.0);
                 if self.has_shell && self.screens.is_empty() {
-                    monitor.add_named(&WORKSPACES);
+                    monitor.add_named(&[HOME_WORKSPACE]);
                 }
                 let screen = Screen {
                     output,

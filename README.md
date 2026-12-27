@@ -45,7 +45,7 @@ because all Ghostty windows are in one process.
 | Alt+N | Asks for a new name of the workspace. An empty text removes the name. |
 | Mod+Enter | Goes to a window that needs you. |
 | Mod+Shift+V | Opens or closes the history of the clipboard. |
-| Alt+G | Shows or hides lazygit. Hidden windows are on the workspace `scratch`. |
+| Alt+G | Shows or hides lazygit. Hidden windows are on the workspace `scratch`, which Tatami creates when it is necessary. |
 | Alt+J | Shows the `just` recipes of the project in the launcher, and runs the selected recipe. |
 | The keys for volume, microphone, media, and brightness | Change the setting, and show the new level. They also work when the screen is locked. |
 
@@ -434,11 +434,10 @@ programs.tatami.enable = true;
 
 The module installs two systemd user services, a systemd target for the compositor, the D-Bus service
 file for notifications, the fish hook, a global Git ignore rule for `.worktrees/`, and
-`~/.config/niri/tatami.kdl`. The niri configuration must have these lines. The `include` line must
-come after the `binds` section, because the later keys replace the earlier keys:
+`~/.config/niri/tatami.kdl`. The niri configuration must have this line. It must come after the
+`binds` section, because the later keys replace the earlier keys:
 
 ```kdl
-workspace "scratch"
 include "tatami.kdl"
 ```
 

@@ -96,6 +96,12 @@ impl Snapshot {
             .iter()
             .find(|workspace| workspace.name.as_deref() == Some(name))
     }
+
+    /// Whether the workspace has no windows.
+    pub fn is_empty(&self, workspace: u64) -> bool {
+        let mut windows = self.windows.iter();
+        !windows.any(|window| window.workspace == Some(workspace))
+    }
 }
 
 /// A connected screen.

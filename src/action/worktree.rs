@@ -24,23 +24,7 @@ pub async fn open(path: &Path, context: &Context, compositor: &impl Compositor) 
         return compositor.run(Command::FocusWorkspace(workspace.id)).await;
     }
 
-    let snapshot = &context.snapshot;
-    let output = context.output();
-    let workspace = snapshot
-        .workspaces
-        .iter()
-        .filter(|workspace| {
-            workspace.name.is_none()
-                && workspace.output == output
-                && !snapshot
-                    .windows
-                    .iter()
-                    .any(|window| window.workspace == Some(workspace.id))
-        })
-        // Prefer the current workspace, and then the one at the end, which niri always keeps.
-        .max_by_key(|workspace| (workspace.focused, workspace.index))
-        .context("There is no empty workspace")?
-        .id;
+    let workspace = context.free_workspace()?;
 
     // Set the name first, so that the message after the switch shows the project.
     compositor

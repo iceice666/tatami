@@ -25,7 +25,7 @@ const CODE_DIR: &str = "code";
 const TERMINAL_APP_ID: &str = "com.mitchellh.ghostty";
 /// The first workspace. It has no project.
 pub const HOME_WORKSPACE: &str = "home";
-/// Hidden lazygit windows are on this workspace.
+/// Hidden lazygit windows are on this workspace. The core creates it when it hides the first one.
 pub const SCRATCH_WORKSPACE: &str = "scratch";
 pub const LAZYGIT_APP_ID_PREFIX: &str = "dev.iceice666.lazygit.";
 pub const LAZYGIT_WIDTH: f64 = 90.0;
@@ -150,6 +150,23 @@ impl Context {
         })
     }
 
+    /// An empty workspace without a name, on the output that has the focus.
+    fn free_workspace(&self) -> Result<u64> {
+        let output = self.output();
+        self.snapshot
+            .workspaces
+            .iter()
+            .filter(|workspace| {
+                workspace.name.is_none()
+                    && workspace.output == output
+                    && self.snapshot.is_empty(workspace.id)
+            })
+            // Prefer the current workspace, and then the one at the end, which niri always keeps.
+            .max_by_key(|workspace| (workspace.focused, workspace.index))
+            .map(|workspace| workspace.id)
+            .context("There is no empty workspace")
+    }
+
     fn send(&self, event: Event) -> Result<()> {
         self.events
             .send(event)
@@ -240,15 +257,11 @@ async fn lazygit(context: &Context, compositor: &impl Compositor) -> Result<()> 
     };
 
     if window.workspace == Some(workspace.id) {
-        let scratch = snapshot
-            .workspace_named(SCRATCH_WORKSPACE)
-            .with_context(|| {
-                format!("There is no workspace with the name \"{SCRATCH_WORKSPACE}\"")
-            })?;
+        let scratch = scratch(context, compositor).await?;
         return compositor
             .run(Command::MoveWindow {
                 window: window.id,
-                workspace: scratch.id,
+                workspace: scratch,
             })
             .await;
     }
@@ -271,6 +284,21 @@ async fn lazygit(context: &Context, compositor: &impl Compositor) -> Result<()> 
     // The compositor can center the window only after the window has its new size.
     tokio::time::sleep(Duration::from_millis(100)).await;
     compositor.run(Command::CenterWindow(window.id)).await
+}
+
+/// The workspace for hidden windows. This creates it if it does not exist.
+async fn scratch(context: &Context, compositor: &impl Compositor) -> Result<u64> {
+    if let Some(workspace) = context.snapshot.workspace_named(SCRATCH_WORKSPACE) {
+        return Ok(workspace.id);
+    }
+    let workspace = context.free_workspace()?;
+    compositor
+        .run(Command::NameWorkspace {
+            workspace,
+            name: SCRATCH_WORKSPACE.into(),
+        })
+        .await?;
+    Ok(workspace)
 }
 
 async fn spawn_lazygit(
@@ -754,7 +782,16 @@ mod tests {
             window: 11,
             workspace: 2,
         };
-        assert_eq!(commands(Action::Lazygit, &context).await, [hide]);
+        let hidden = commands(Action::Lazygit, &context).await;
+        assert_eq!(hidden, std::slice::from_ref(&hide));
+
+        // Without `scratch`, an empty workspace gets the name.
+        context.snapshot.workspaces[1].name = None;
+        let name = Command::NameWorkspace {
+            workspace: 2,
+            name: SCRATCH_WORKSPACE.into(),
+        };
+        assert_eq!(commands(Action::Lazygit, &context).await, [name, hide]);
 
         context.snapshot.windows[1].workspace = Some(2);
         let show = commands(Action::Lazygit, &context).await;
