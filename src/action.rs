@@ -105,6 +105,11 @@ pub enum Action {
     ScreensOff,
     /// Read the colors again
     ReloadTheme,
+    /// Show a picture behind the windows
+    Wallpaper {
+        #[arg(value_parser = absolute)]
+        path: PathBuf,
+    },
     /// Let direnv load an `.envrc` file with this content. Only the shell uses this action.
     #[command(skip)]
     AllowEnvrc { path: PathBuf, content: String },
@@ -223,6 +228,7 @@ pub async fn run(action: Action, context: &Context, compositor: &impl Compositor
             }
         }
         Action::ReloadTheme => context.send(Event::Theme),
+        Action::Wallpaper { path } => compositor.run(Command::Wallpaper(path)).await,
         Action::Key { .. } => unreachable!("the core handles this action"),
         Action::AllowEnvrc { path, content } => worktree::allow_envrc(&path, &content).await,
     }

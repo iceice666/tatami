@@ -329,6 +329,7 @@ impl State {
                 }
             }
             Command::TurnOffScreens => self.turn_off_screens(),
+            Command::Wallpaper(path) => self.set_wallpaper(path)?,
             Command::Quit => self.signal.stop(),
             Command::Spawn(command) => self.start(&command)?,
             Command::SetScale { output, scale } => {

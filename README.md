@@ -544,6 +544,21 @@ lock screen, but not longer than 5 seconds.
 These settings also work in niri. Tatami reads them when the session starts. If `swayidle` does the
 same steps, turn it off.
 
+## Wallpaper
+
+The compositor of Tatami shows a picture behind the windows. This command selects the file:
+
+```sh
+tatami ctl wallpaper ~/Pictures/mountain.jpg
+```
+
+The picture fills the screen, and the screen cuts off the parts that do not fit. A new picture
+replaces the old one in two seconds. Tatami shows the same file in the next session. The file can be
+a JPEG, a PNG, or a WebP picture.
+
+A wallpaper program, for example `awww`, is not necessary. If one runs, its picture is in front of
+this one. In niri, the command shows an error, and you need such a program.
+
 ## Colors
 
 Tatami makes all its colors from one color, the tint. The glass, the text, and the accent get the

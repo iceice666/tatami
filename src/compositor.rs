@@ -6,6 +6,7 @@ pub mod tatami;
 mod wl_mirror;
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -217,6 +218,8 @@ pub enum Command {
     CenterWindow(u64),
     /// Turns off all screens until the next input.
     TurnOffScreens,
+    /// Shows this picture behind the windows.
+    Wallpaper(PathBuf),
     /// Starts a program. The compositor is its parent process, so the program continues to run
     /// when the core stops.
     Spawn(Vec<String>),

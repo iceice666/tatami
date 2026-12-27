@@ -28,6 +28,7 @@ mod screencopy;
 mod screenshot;
 mod stream;
 mod tty;
+mod wallpaper;
 mod workspace;
 mod x11;
 
@@ -108,6 +109,7 @@ use self::login::Login;
 use self::monitor::{Monitor, Placement, Rect};
 use self::nested::Nested;
 use self::tty::Tty;
+use self::wallpaper::Wallpaper;
 use self::x11::X11;
 use crate::action::HOME_WORKSPACE;
 use crate::compositor::{is_laptop, remote};
@@ -208,6 +210,8 @@ struct Scene {
     mark: Option<Rect>,
     /// Whether the next frame is different.
     moves: bool,
+    /// The picture behind the windows.
+    wallpaper: Option<wallpaper::View>,
     /// The size of the screen.
     size: Size<i32, Physical>,
     /// The position of the pointer on this screen.
@@ -319,6 +323,7 @@ struct State {
     /// `None` if the X11 apps cannot run.
     x11: Option<X11>,
     drag_image: Option<DragImage>,
+    wallpaper: Wallpaper,
     cursor: Cursor,
     backend: Backend,
     dmabuf: (DmabufState, DmabufGlobal),
@@ -482,6 +487,10 @@ pub fn run(command: Vec<String>, role: Role) -> Result<()> {
             .inspect_err(|error| tracing::info!("X11 apps cannot run: {error:#}"))
             .ok()
     });
+    // A compositor in a window is for tests, and only a full session has a wallpaper of its own.
+    let is_session = role == Role::Desktop && !backend.is_nested();
+    let home = std::env::home_dir().filter(|_| is_session);
+    let wallpaper = Wallpaper::new(&loop_handle, home.as_deref())?;
     let mut state = State {
         clock: Clock::new(),
         signal: events.get_signal(),
@@ -522,6 +531,7 @@ pub fn run(command: Vec<String>, role: Role) -> Result<()> {
         clipboard,
         x11: x11.flatten(),
         drag_image: None,
+        wallpaper,
         cursor: Cursor::new(backend.is_nested()),
         backend,
         dmabuf,
@@ -1014,12 +1024,14 @@ impl State {
                 zoom: 1.0,
                 mark: None,
                 moves: false,
+                wallpaper: None,
                 size: screen.pixels(),
                 pointer,
                 drag_image: None,
                 scale: screen.scale(),
             };
         }
+        let (wallpaper, fades) = self.wallpaper.view(screen.pixels(), now);
         Scene {
             is_locked: false,
             is_login: false,
@@ -1032,7 +1044,8 @@ impl State {
             rows: screen.monitor.rows(now),
             zoom: screen.monitor.zoom(now),
             mark: screen.monitor.mark(now),
-            moves,
+            moves: moves || fades,
+            wallpaper,
             size: screen.pixels(),
             pointer,
             drag_image,

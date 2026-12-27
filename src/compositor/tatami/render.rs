@@ -45,6 +45,7 @@ smithay::backend::renderer::element::render_elements! {
     Image = MemoryRenderBufferRenderElement<GlesRenderer>,
     Mirror = TextureRenderElement<GlesTexture>,
     Glass = Glass,
+    Wallpaper = super::wallpaper::Image,
 }
 
 /// The IDs of the four lines around a window. The renderer uses them to find changes.
@@ -174,12 +175,20 @@ pub fn parts(
         for place in &scene.back {
             add_layer(&mut parts, renderer, place, Point::default(), scale, 1.0);
         }
+        if let Some(wallpaper) = &scene.wallpaper {
+            let all = Rectangle::from_size(scene.size);
+            parts.extend(wallpaper.parts(all).map(Part::from));
+        }
     }
     for (row, rect) in &scene.rows {
         // In the overview, each workspace shows the wallpaper.
         for place in &scene.back {
             let corner = physical(*rect, scale).loc;
             add_layer(&mut parts, renderer, place, corner, scale, scene.zoom);
+        }
+        if let Some(wallpaper) = &scene.wallpaper {
+            let area = physical(*rect, scale);
+            parts.extend(wallpaper.parts(area).map(Part::from));
         }
         let id = shapes.rows.entry(*row).or_insert_with(Id::new).clone();
         add_rect(&mut parts, id, *rect, scale, color(theme.ground));

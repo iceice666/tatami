@@ -89,6 +89,11 @@ impl Compositor for Niri {
         let command = match command {
             Command::Mirror(mirror) => return self.mirror.show(mirror).await,
             Command::Agent { .. } => bail!("There are no agents in niri"),
+            Command::Wallpaper(_) => {
+                bail!(
+                    "Only the compositor of Tatami shows a wallpaper. In niri, use a different program"
+                )
+            }
             command => command,
         };
         for request in requests(command) {
@@ -255,6 +260,7 @@ fn actions(command: Command) -> Vec<Action> {
         | Command::SetScale { .. }
         | Command::SetPosition { .. }
         | Command::Mirror(_)
+        | Command::Wallpaper(_)
         | Command::Agent { .. } => {
             unreachable!("these commands are not actions")
         }
