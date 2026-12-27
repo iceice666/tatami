@@ -1,0 +1,18 @@
+--- a/src/evdev-mt-touchpad-gestures.c
++++ b/src/evdev-mt-touchpad-gestures.c
+@@ -2234,6 +2234,15 @@
+ 			    tp->gesture.state == GESTURE_STATE_POINTER_MOTION) {
+ 				tp_gesture_handle_event(tp, GESTURE_EVENT_RESET, time);
+ 			}
++			/* Four fingers rarely touch at the same time, and a quick
++			 * pinch is over before the end of the timeout */
++		} else if (active_touches == 4 && tp->gesture.finger_count < 4) {
++			tp->gesture.finger_count_pending = active_touches;
++			tp_gesture_handle_event(tp,
++						GESTURE_EVENT_FINGER_SWITCH_TIMEOUT,
++						time);
++			tp->gesture.finger_count = active_touches;
++			tp->gesture.finger_count_pending = 0;
+ 			/* Else debounce finger changes */
+ 		} else if (active_touches != tp->gesture.finger_count_pending) {
+ 			tp->gesture.finger_count_pending = active_touches;

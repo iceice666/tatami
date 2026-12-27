@@ -27,6 +27,13 @@ let
     vulkan-loader
     wayland
   ];
+
+  # libinput waits 100 ms before it uses a new number of fingers. A quick pinch with four fingers is
+  # over before that, so the Launchpad often did not open. This version does not wait for the fourth
+  # finger.
+  patchedLibinput = libinput.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./libinput-four-fingers.patch ];
+  });
 in
 rustPlatform.buildRustPackage {
   pname = "tatami";
@@ -57,7 +64,7 @@ rustPlatform.buildRustPackage {
   buildInputs = guiRuntimeLibs ++ [
     libdisplay-info_0_3
     libgbm
-    libinput
+    patchedLibinput
     pam
     pipewire
     seatd

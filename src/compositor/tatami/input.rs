@@ -52,8 +52,8 @@ const FILES: &str = "org.gnome.Nautilus";
 /// The pointer must move this far before the window follows it.
 const DRAG_THRESHOLD: f64 = 8.0;
 /// The distance between four fingers that opens the Launchpad, as a part of the distance at the
-/// start.
-const LAUNCHPAD_SCALE: f64 = 0.75;
+/// start. In a natural, quick pinch, the smallest value is between 0.5 and 0.8.
+const LAUNCHPAD_SCALE: f64 = 0.88;
 /// The apps get the same times for their keys.
 const REPEAT_DELAY: Duration = Duration::from_millis(600);
 const REPEAT_INTERVAL: Duration = Duration::from_millis(40);
