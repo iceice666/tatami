@@ -28,6 +28,7 @@ use super::blur::{Blurs, Glass};
 use super::cursor::Cursor;
 use super::layer::LayerPlace;
 use super::monitor::{Placement, Rect};
+use super::wallpaper::Image;
 use super::{Scene, State};
 use crate::compositor::AgentState;
 use crate::theme::Theme;
@@ -45,7 +46,7 @@ smithay::backend::renderer::element::render_elements! {
     Image = MemoryRenderBufferRenderElement<GlesRenderer>,
     Mirror = TextureRenderElement<GlesTexture>,
     Glass = Glass,
-    Wallpaper = super::wallpaper::Image,
+    Picture = Image,
 }
 
 /// The IDs of the four lines around a window. The renderer uses them to find changes.
@@ -158,11 +159,26 @@ pub fn parts(
             color(theme.accent) * MARK_ALPHA,
         );
     }
-    for shown in windows.iter().filter(|shown| !shown.place.dragged) {
-        add_window(&mut parts, renderer, shown, scale);
-        if shown.place.focused {
-            let color = color(theme.accent);
-            add_ring(&mut parts, shown, scale, color);
+    // The floating windows are in front of the others.
+    for floating in [true, false] {
+        // A closed window is in front of the windows that take its place.
+        let closing = scene.closing.iter();
+        for view in closing.filter(|view| view.floating == floating) {
+            parts.push(Part::Picture(Image {
+                id: view.id.clone(),
+                texture: view.texture.clone(),
+                area: physical(view.rect, scale),
+                alpha: view.alpha,
+                is_solid: false,
+            }));
+        }
+        let windows = windows.iter().filter(|shown| !shown.place.dragged);
+        for shown in windows.filter(|shown| shown.place.floating == floating) {
+            add_window(&mut parts, renderer, shown, scale);
+            if shown.place.focused {
+                let color = color(theme.accent);
+                add_ring(&mut parts, shown, scale, color);
+            }
         }
     }
     shapes
@@ -299,12 +315,7 @@ impl<'a> Shown<'a> {
         // A window that opens grows from its center.
         let part = OPEN_SIZE + (1.0 - OPEN_SIZE) * place.opening;
         let full = place.rect.larger(place.extra, place.zoom);
-        let rect = Rect {
-            x: full.x + full.width * (1.0 - part) / 2.0,
-            y: full.y + full.height * (1.0 - part) / 2.0,
-            width: full.width * part,
-            height: full.height * part,
-        };
+        let rect = full.part(part);
         let zoom = place.zoom * part;
         let mut stretch = Scale::from(zoom);
         // An app that does not change its size is not stretched after the end of the movement.
@@ -358,6 +369,29 @@ fn fills_screen(place: &Placement<Window>) -> bool {
             state.is_some_and(|state| state.states.contains(WindowState::Fullscreen))
         })
     })
+}
+
+/// A window without its menus, as the user sees it in this place, but with its corner at 0. Returns
+/// the size of the picture.
+pub fn add_only_window(
+    parts: &mut Vec<Part>,
+    renderer: &mut GlesRenderer,
+    place: &Placement<Window>,
+    scale: f64,
+) -> Size<i32, Physical> {
+    let rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        ..place.rect
+    };
+    let place = Placement {
+        rect,
+        opening: 1.0,
+        ..place.clone()
+    };
+    let shown = Shown::new(&place);
+    add_window(parts, renderer, &shown, scale);
+    physical(shown.rect, scale).size
 }
 
 /// A window with its menus. Its surface is at 0.

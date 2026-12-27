@@ -175,6 +175,7 @@ impl View {
             texture: texture.clone(),
             area,
             alpha,
+            is_solid: true,
         };
         let new = part((&self.texture, &self.id), self.alpha);
         let old = self
@@ -248,12 +249,14 @@ impl State {
     }
 }
 
-/// A picture of the wallpaper on the screen.
+/// A picture on the screen: the wallpaper, or a window that closed.
 pub struct Image {
-    id: Id,
-    texture: GlesTexture,
-    area: Rectangle<i32, Physical>,
-    alpha: f32,
+    pub id: Id,
+    pub texture: GlesTexture,
+    pub area: Rectangle<i32, Physical>,
+    pub alpha: f32,
+    /// Whether the texture has no transparent pixels.
+    pub is_solid: bool,
 }
 
 impl Element for Image {
@@ -279,7 +282,7 @@ impl Element for Image {
 
     // The renderer does not draw the things behind a picture that hides them.
     fn opaque_regions(&self, _: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        if self.alpha < 1.0 {
+        if self.alpha < 1.0 || !self.is_solid {
             return OpaqueRegions::default();
         }
         OpaqueRegions::from_slice(&[Rectangle::from_size(self.area.size)])

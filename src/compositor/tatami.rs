@@ -7,6 +7,7 @@ mod attention;
 mod blur;
 mod bus;
 mod cast;
+mod closing;
 mod constraint;
 mod control;
 mod cursor;
@@ -100,6 +101,7 @@ use smithay::wayland::xdg_foreign::XdgForeignState;
 
 use self::agent::{Agent, is_user};
 use self::cast::Casts;
+use self::closing::Closing;
 use self::control::{Socket, Watchers};
 use self::cursor::Cursor;
 use self::idle::Awake;
@@ -137,6 +139,8 @@ struct Screen {
     /// The last screen stays when the user removes its display, so the windows have a place.
     is_connected: bool,
     monitor: Monitor<Window>,
+    /// The windows that closed a moment ago.
+    closing: Vec<Closing>,
     /// The lock screen on this output.
     lock: Option<LockSurface>,
     /// Whether the last picture on the output was the lock screen.
@@ -197,6 +201,7 @@ struct Scene {
     is_mirror: bool,
     lock: Option<WlSurface>,
     placements: Vec<Placement<Window>>,
+    closing: Vec<closing::View>,
     /// The screens of the agents, on their workspaces.
     agents: Vec<agent::View>,
     /// The bars and the menus in front of the windows, and the surfaces behind them.
@@ -874,6 +879,7 @@ impl State {
                     wanted: None,
                     is_connected: true,
                     monitor,
+                    closing: Vec::new(),
                     lock: None,
                     shows_lock: false,
                 };
@@ -1004,6 +1010,7 @@ impl State {
         let mirror = self.mirror.as_ref();
         let is_mirror = mirror.is_some_and(|mirror| mirror.is_on(&screen.output));
         if is_locked || is_mirror {
+            screen.closing.clear();
             let lock = screen.lock.as_ref().filter(|lock| lock.alive());
             // The core can put a black surface in front of the mirror.
             let front = if is_locked {
@@ -1017,6 +1024,7 @@ impl State {
                 is_mirror: !is_locked,
                 lock: lock.map(|lock| lock.wl_surface().clone()),
                 placements: Vec::new(),
+                closing: Vec::new(),
                 agents: Vec::new(),
                 front: layer::layers_on(&screen.output, front),
                 back: Vec::new(),
@@ -1031,6 +1039,8 @@ impl State {
                 scale: screen.scale(),
             };
         }
+        let closing = closing::views(&mut screen.closing, &screen.monitor, now);
+        let moves = moves || !screen.closing.is_empty();
         let (wallpaper, fades) = self.wallpaper.view(screen.pixels(), now);
         Scene {
             is_locked: false,
@@ -1038,6 +1048,7 @@ impl State {
             is_mirror: false,
             lock: None,
             placements,
+            closing,
             agents,
             front: layer::layers_on(&screen.output, screen.front_layers()),
             back: layer::layers_on(&screen.output, &layer::BACK),

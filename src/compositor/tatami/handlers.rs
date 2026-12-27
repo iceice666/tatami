@@ -24,7 +24,7 @@ use smithay::reexports::wayland_server::{Client as WaylandClient, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
+    CompositorClientState, CompositorHandler, CompositorState, BufferAssignment, SurfaceAttributes,
     is_sync_subsurface, with_states,
 };
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
@@ -75,6 +75,12 @@ impl CompositorHandler for State {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        // After the next line, the content is not there anymore.
+        if loses_content(surface)
+            && let Some(window) = self.window(surface)
+        {
+            self.keep_picture(&window);
+        }
         on_commit_buffer_handler::<Self>(surface);
         if !is_sync_subsurface(surface) {
             let root = root_of(surface);
@@ -106,8 +112,20 @@ impl CompositorHandler for State {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        // The app crashed, or did not close its window first.
+        if let Some(window) = self.window(surface) {
+            self.keep_picture(&window);
+        }
         self.remove_lock_surface(surface);
     }
+}
+
+/// Whether the app takes the content of a surface away with this commit.
+fn loses_content(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+        matches!(attributes.current().buffer, Some(BufferAssignment::Removed))
+    })
 }
 
 impl State {
@@ -367,6 +385,7 @@ impl XdgShellHandler for State {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let surface = surface.wl_surface();
         if let Some(window) = self.window(surface) {
+            self.keep_picture(&window);
             self.remove(&window);
         }
         let is_other = |window: &Window| find(std::iter::once(window), surface).is_none();

@@ -51,6 +51,16 @@ impl Rect {
         (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
     }
 
+    /// The same center with a part of the size.
+    pub fn part(self, part: f64) -> Self {
+        Self {
+            x: self.x + self.width * (1.0 - part) / 2.0,
+            y: self.y + self.height * (1.0 - part) / 2.0,
+            width: self.width * part,
+            height: self.height * part,
+        }
+    }
+
     /// The same corner with more pixels of a window that has this zoom.
     pub fn larger(self, extra: (f64, f64), zoom: f64) -> Self {
         Self {
@@ -1534,6 +1544,40 @@ impl<W: Clone + PartialEq> Monitor<W> {
         floats
     }
 
+    /// The ID of the workspace with a visible window, and the place of the window in it. The place does
+    /// not depend on the overview, and not on the other workspaces.
+    pub fn place_in_workspace(&self, window: &W, now: Duration) -> Option<(u64, Placement<W>)> {
+        let mut places = self.placements(now).into_iter();
+        let place = places.find(|place| place.window == *window && !place.dragged)?;
+        let index = self.workspaces.iter().position(|row| row.has(window))?;
+        let stack = self.stack(now);
+        let rect = Rect {
+            x: (place.rect.x - stack.left) / stack.zoom,
+            y: (place.rect.y - self.row_top(&stack, index, now)) / stack.zoom,
+            width: place.rect.width / stack.zoom,
+            height: place.rect.height / stack.zoom,
+        };
+        let place = Placement {
+            rect,
+            zoom: 1.0,
+            ..place
+        };
+        Some((self.workspaces[index].id, place))
+    }
+
+    /// Where the user sees this area of a workspace, if it is visible.
+    pub fn on_output(&self, row: u64, rect: Rect, now: Duration) -> Option<Rect> {
+        let index = self.workspaces.iter().position(|one| one.id == row)?;
+        let stack = self.stack(now);
+        let rect = Rect {
+            x: stack.left + rect.x * stack.zoom,
+            y: self.row_top(&stack, index, now) + rect.y * stack.zoom,
+            width: rect.width * stack.zoom,
+            height: rect.height * stack.zoom,
+        };
+        self.is_visible(&rect).then_some(rect)
+    }
+
     fn is_visible(&self, rect: &Rect) -> bool {
         rect.x < self.width
             && rect.x + rect.width > 0.0
@@ -1763,6 +1807,27 @@ mod tests {
             }
         }
         assert!(!monitor.settle(ms(90_000)));
+    }
+
+    #[test]
+    fn the_picture_of_a_closed_window_stays_in_its_workspace() {
+        let mut monitor = monitor(&[2, 1]);
+        monitor.show_overview(true, ms(6000));
+        // The overview is on its way.
+        let before = seen(&monitor, 1, 6050);
+        let (row, place) = monitor.place_in_workspace(&1, ms(6050)).unwrap();
+        assert_eq!(place.zoom, 1.0);
+        assert!((place.rect.width - 485.0).abs() < 0.01);
+        monitor.remove(&1, ms(6050));
+        let rect = |monitor: &Monitor<usize>, now| monitor.on_output(row, place.rect, ms(now));
+        assert!(is_near(rect(&monitor, 6050).unwrap(), before));
+        monitor.show_overview(false, ms(6050));
+        monitor.settle(ms(9000));
+        assert!(is_near(rect(&monitor, 9000).unwrap(), place.rect));
+        // The user goes to a different workspace.
+        monitor.focus_workspace(true, ms(9000));
+        assert!(rect(&monitor, 9050).unwrap().y < place.rect.y);
+        assert_eq!(rect(&monitor, 12000), None);
     }
 
     #[test]
