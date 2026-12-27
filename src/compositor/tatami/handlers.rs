@@ -783,6 +783,8 @@ impl BufferHandler for State {
 
 impl OutputHandler for State {}
 
+smithay::delegate_presentation!(State);
+
 smithay::delegate_compositor!(State);
 smithay::delegate_cursor_shape!(State);
 smithay::delegate_data_control!(State);

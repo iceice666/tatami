@@ -24,7 +24,7 @@ use base64::prelude::BASE64_STANDARD;
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
 use smithay::desktop::Window;
 use smithay::desktop::space::SpaceElement;
-use smithay::desktop::utils::send_frames_surface_tree;
+use smithay::desktop::utils::{OutputPresentationFeedback, send_frames_surface_tree};
 use smithay::input::Seat;
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, Keycode, Keysym, XkbConfig, xkb};
 use smithay::input::pointer::{AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent};
@@ -33,12 +33,14 @@ use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::channel::Sender;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::rustix::process::{Pid, Signal, kill_process_group};
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
 use smithay::reexports::wayland_server::backend::{ClientId, DisconnectReason, GlobalId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client as WaylandClient, Resource};
 use smithay::utils::{
-    IsAlive, Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Size, Transform,
+    IsAlive, Logical, Monotonic, Physical, Point, Rectangle, SERIAL_COUNTER, Size, Transform,
 };
+use smithay::wayland::presentation::Refresh;
 use smithay::wayland::socket::ListeningSocketSource;
 
 use super::bus::Notice;
@@ -299,6 +301,19 @@ impl Agent {
         if let CursorImageStatus::Surface(surface) = self.cursor() {
             send_frames_surface_tree(&surface, output, now, always, on_screen);
         }
+        self.send_feedback(now);
+    }
+
+    /// The screen of an agent is not a real display. The apps get the time of the frame signal.
+    fn send_feedback(&self, now: Duration) {
+        let mut feedback = OutputPresentationFeedback::new(&self.output);
+        let on_screen = |_: &_, _: &_| Some(self.output.clone());
+        let kind = |_: &_, _: &_| Kind::empty();
+        for place in self.monitor.placements(now) {
+            let window = &place.window;
+            window.take_presentation_feedback(&mut feedback, on_screen, kind);
+        }
+        feedback.presented::<_, Monotonic>(now, Refresh::Fixed(FRAME), 0, Kind::empty());
     }
 
     pub fn send_hidden_frames(&self, now: Duration, interval: Duration) {

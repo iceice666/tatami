@@ -38,9 +38,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use smithay::backend::renderer::ImportMemWl;
+use smithay::backend::renderer::element::RenderElementStates;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::desktop::space::SpaceElement;
-use smithay::desktop::utils::send_frames_surface_tree;
+use smithay::desktop::utils::{
+    OutputPresentationFeedback, send_frames_surface_tree,
+    surface_presentation_feedback_flags_from_states, take_presentation_feedback_surface_tree,
+};
 use smithay::desktop::{LayerSurface, PopupKind, PopupManager, Window};
 use smithay::input::keyboard::{Keycode, ModifiersState, XkbConfig};
 use smithay::input::pointer::CursorImageStatus;
@@ -58,7 +62,7 @@ use smithay::reexports::wayland_server::backend::{ClientData, ClientId, Disconne
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
 use smithay::utils::{
-    Clock, Logical, Monotonic, Physical, Point, Rectangle, SERIAL_COUNTER, Size, Transform,
+    Clock, ClockSource, Logical, Monotonic, Physical, Point, Rectangle, SERIAL_COUNTER, Size, Transform,
 };
 use smithay::wayland::compositor::{
     CompositorClientState, CompositorState, SurfaceData, send_surface_state,
@@ -72,6 +76,7 @@ use smithay::wayland::input_method::{InputMethodManagerState, InputMethodSeat};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
+use smithay::wayland::presentation::PresentationState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::ext_data_control::DataControlState as ExtDataControlState;
@@ -344,6 +349,8 @@ struct Protocols {
     _cursor_shape: CursorShapeManagerState,
     _single_pixel: SinglePixelBufferState,
     _pointer_gestures: PointerGesturesState,
+    /// A video player learns the time when a screen shows a picture.
+    _presentation: PresentationState,
     /// A game holds the pointer, and gets its movement, with these two.
     _pointer_constraints: PointerConstraintsState,
     _relative_pointer: RelativePointerManagerState,
@@ -384,6 +391,7 @@ impl Protocols {
             _cursor_shape: CursorShapeManagerState::new::<State>(display),
             _single_pixel: SinglePixelBufferState::new::<State>(display),
             _pointer_gestures: PointerGesturesState::new::<State>(display),
+            _presentation: PresentationState::new::<State>(display, Monotonic::ID as u32),
             _pointer_constraints: PointerConstraintsState::new::<State>(display),
             _relative_pointer: RelativePointerManagerState::new::<State>(display),
             session_lock: SessionLockManagerState::new::<State, _>(display, is_user),
@@ -1068,6 +1076,38 @@ impl State {
             agent.send_hidden_frames(now, HIDDEN_FRAME);
         }
     }
+}
+
+/// Takes the requests of the visible apps to learn when the output shows their content. The
+/// surfaces are the same as in `State::send_frames`.
+fn take_feedback(
+    output: &Output,
+    scene: &Scene,
+    cursor: &CursorImageStatus,
+    states: &RenderElementStates,
+) -> OutputPresentationFeedback {
+    let mut feedback = OutputPresentationFeedback::new(output);
+    let on_screen = |_: &_, _: &_| Some(output.clone());
+    let flags = |surface: &WlSurface, _: &SurfaceData| {
+        surface_presentation_feedback_flags_from_states(surface, None, states)
+    };
+    let cursor = match cursor {
+        CursorImageStatus::Surface(surface) if scene.pointer.is_some() => Some(surface),
+        _ => None,
+    };
+    let drag_image = scene.drag_image.as_ref().map(|(surface, _)| surface);
+    for surface in scene.lock.iter().chain(drag_image).chain(cursor) {
+        take_presentation_feedback_surface_tree(surface, &mut feedback, on_screen, flags);
+    }
+    for place in &scene.placements {
+        let window = &place.window;
+        window.take_presentation_feedback(&mut feedback, on_screen, flags);
+    }
+    for place in scene.front.iter().chain(&scene.back) {
+        let layer = &place.surface;
+        layer.take_presentation_feedback(&mut feedback, on_screen, flags);
+    }
+    feedback
 }
 
 /// Tells an app how large its content must be on this output.

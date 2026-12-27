@@ -16,7 +16,11 @@ use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::input::{InputEvent, Switch, SwitchState, SwitchToggleEvent};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+use smithay::backend::renderer::element::RenderElementStates;
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::desktop::utils::OutputPresentationFeedback;
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
+use smithay::wayland::presentation::Refresh;
 use smithay::backend::session::libseat::{LibSeatSession, LibSeatSessionNotifier};
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu};
@@ -30,14 +34,14 @@ use smithay::reexports::input::{Device, DeviceCapability, DragLockState, Libinpu
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::backend::GlobalId;
-use smithay::utils::{DeviceFd, Physical, Raw, Size};
+use smithay::utils::{DeviceFd, Monotonic, Physical, Raw, Size};
 use smithay_drm_extras::display_info;
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 
 use super::agent::is_user;
 use super::control::resolution_of;
 use super::render::Part;
-use super::{Backend, Scene, State, render};
+use super::{Backend, Scene, State, render, take_feedback};
 use crate::compositor::{Resolution, is_laptop};
 
 /// The first format that the screen can use wins.
@@ -50,6 +54,8 @@ const FORMATS: [Fourcc; 4] = [
 
 type Allocator = GbmAllocator<DrmDeviceFd>;
 type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
+/// The apps that get the time when the display shows a frame.
+type Feedback = OutputPresentationFeedback;
 
 /// The order is important at the end: the surfaces close first, then the device, and the session is
 /// the last one, because the device needs its permission.
@@ -57,7 +63,7 @@ pub struct Tty {
     /// The events of the device. They also keep the device open.
     device_events: Option<RegistrationToken>,
     surfaces: Vec<Surface>,
-    device: DrmOutputManager<Allocator, Exporter, (), DrmDeviceFd>,
+    device: DrmOutputManager<Allocator, Exporter, Feedback, DrmDeviceFd>,
     /// It creates the buffers for the apps that record the screen.
     pub gbm: GbmDevice<DrmDeviceFd>,
     scanner: DrmScanner,
@@ -92,7 +98,7 @@ struct Surface {
     connector: connector::Info,
     output: Output,
     global: GlobalId,
-    drm: DrmOutput<Allocator, Exporter, (), DrmDeviceFd>,
+    drm: DrmOutput<Allocator, Exporter, Feedback, DrmDeviceFd>,
     /// Something changed after the last frame.
     needs_frame: bool,
     wait: Wait,
@@ -462,15 +468,29 @@ pub fn listen(events: &LoopHandle<'static, State>, tty: &mut Tty, sources: Sourc
             if let Backend::Tty(tty) = &mut state.backend
                 && let Some(surface) = tty.surface(crtc)
             {
-                if let Err(error) = surface.drm.frame_submitted() {
-                    tracing::warn!("the display did not show a frame: {error}");
-                }
-                surface.wait = Wait::Nothing;
                 let time = about.as_ref().map(|about| about.time);
                 surface.shown = match time {
                     Some(DrmEventTime::Monotonic(time)) => time,
                     _ => Duration::ZERO,
                 };
+                match surface.drm.frame_submitted() {
+                    Ok(Some(mut feedback)) => {
+                        let sequence = about.as_ref().map_or(0, |about| about.sequence);
+                        let mut kind = Kind::Vsync | Kind::HwCompletion;
+                        // Some drivers do not tell the time.
+                        let time = if surface.shown.is_zero() {
+                            state.clock.now().into()
+                        } else {
+                            kind |= Kind::HwClock;
+                            surface.shown
+                        };
+                        let refresh = Refresh::Fixed(surface.interval());
+                        feedback.presented::<_, Monotonic>(time, refresh, sequence.into(), kind);
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!("the display did not show a frame: {error}"),
+                }
+                surface.wait = Wait::Nothing;
             }
         }
         DrmEvent::Error(error) => tracing::warn!("error of the GPU: {error}"),
@@ -743,7 +763,15 @@ impl State {
         let time = next_time(surface.shown, self.clock.now().into(), surface.interval());
         surface.needs_frame = scene.moves || source.is_some_and(|source| source.moves);
         let background = render::background(&scene, &self.theme);
-        let result = draw(&mut surface.drm, &mut tty.renderer, &parts, background);
+        let (output, cursor) = (&surface.output, self.cursor.image());
+        let feedback = |states: &RenderElementStates| take_feedback(output, &scene, cursor, states);
+        let result = draw(
+            &mut surface.drm,
+            &mut tty.renderer,
+            &parts,
+            background,
+            feedback,
+        );
         if result.is_ok() {
             self.screens[screen].shows_lock = scene.is_locked;
         }
@@ -803,10 +831,11 @@ impl State {
 
 /// Returns whether there is something new to show.
 fn draw(
-    display: &mut DrmOutput<Allocator, Exporter, (), DrmDeviceFd>,
+    display: &mut DrmOutput<Allocator, Exporter, Feedback, DrmDeviceFd>,
     renderer: &mut GlesRenderer,
     parts: &[Part],
     background: smithay::backend::renderer::Color32F,
+    feedback: impl FnOnce(&RenderElementStates) -> Feedback,
 ) -> Result<bool> {
     let flags = FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
     let frame = display
@@ -821,9 +850,10 @@ fn draw(
     if frame.is_empty {
         return Ok(false);
     }
+    let feedback = feedback(&frame.states);
     drop(frame);
     display
-        .queue_frame(())
+        .queue_frame(feedback)
         .map_err(|error| anyhow!("{error}"))?;
     Ok(true)
 }

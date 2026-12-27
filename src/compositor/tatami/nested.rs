@@ -3,14 +3,16 @@
 use anyhow::{Result, anyhow};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
+use smithay::wayland::presentation::Refresh;
 use smithay::backend::winit::{self, WinitEvent, WinitEventLoop, WinitGraphicsBackend};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::winit::window::Window as HostWindow;
-use smithay::utils::{Physical, Size, Transform};
+use smithay::utils::{Monotonic, Physical, Size, Transform};
 
-use super::{Backend, State, render};
+use super::{Backend, State, render, take_feedback};
 
 pub struct Nested {
     backend: WinitGraphicsBackend<GlesRenderer>,
@@ -117,10 +119,15 @@ impl State {
             .damage
             .render_output(renderer, &mut target, 0, &parts, background)
             .map_err(|error| anyhow!("{error}"))?;
-        let damage = result.damage.cloned();
+        let (damage, states) = (result.damage.cloned(), result.states);
         drop(target);
         if let Some(damage) = damage {
             nested.backend.submit(Some(&damage))?;
+            // The outer compositor does not tell when it shows the frame.
+            let output = &self.screens[0].output;
+            let mut feedback = take_feedback(output, &scene, self.cursor.image(), &states);
+            let now = self.clock.now();
+            feedback.presented::<_, Monotonic>(now, Refresh::Unknown, 0, Kind::empty());
         }
         self.screens[0].shows_lock = scene.is_locked;
         if scene.moves {
