@@ -8,7 +8,7 @@ use super::center::Center;
 use super::clock;
 use super::icons::{Icon, picture};
 use super::panel::{self, Page};
-use crate::bar::{Bar, Group, Item};
+use crate::bar::{Bar, Group, Item, Waiting};
 use crate::compositor::{Agent, AgentAction, AgentState};
 use crate::system::System;
 use crate::system::load::Load;
@@ -128,7 +128,8 @@ pub fn view<'a>(
     let has_window =
         windows.is_some_and(|windows| windows.iter().any(|window| window.title.is_some()));
     let others = others.map(|agent| view_other_agent(agent, has_window, look));
-    let mut right = row![].spacing(SPACING).extend(others);
+    let waiting = bar.waiting.iter().map(|one| view_waiting(one, look));
+    let mut right = row![].spacing(SPACING).extend(others).extend(waiting);
     if let Some(load) = &system.load {
         right = right.push(island(view_load(load, look), [0.0, 8.0], look));
     }
@@ -356,6 +357,26 @@ fn agent_color(agent: &Agent, look: Look) -> Color {
         AgentState::Paused => look.dim(),
         AgentState::Waiting(_) | AgentState::WantsWindow(_) => look.theme.error,
     }
+}
+
+/// A window on a hidden workspace that needs the user. A click goes there.
+fn view_waiting(waiting: &Waiting, look: Look) -> Element<'_, Message> {
+    let color = look.theme.error;
+    let icon = match &waiting.icon {
+        Some(path) => picture(path, ICON, look.theme.text),
+        None => Icon::Window.view(ICON, look.theme.text).into(),
+    };
+    let label = look.bold(short(&waiting.place, MAX_TITLE), TEXT);
+    let content = row![icon, label].spacing(6).align_y(Alignment::Center);
+    let focus = Message::Focus(waiting.window);
+    press_with(
+        content,
+        [0.0, 8.0],
+        focus,
+        color,
+        look.surface(color, 0.3),
+        look,
+    )
 }
 
 fn view_window(item: &Item, look: Look) -> Element<'_, Message> {

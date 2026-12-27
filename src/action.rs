@@ -76,6 +76,8 @@ pub enum Action {
     },
     /// Open or close the control center
     ControlCenter,
+    /// Go to a window that needs you, for example a terminal that rang the bell
+    Attention,
     /// Open or close the menu for an external display
     Projection,
     /// Do the action of a hardware key
@@ -160,6 +162,13 @@ pub async fn run(action: Action, context: &Context, compositor: &impl Compositor
         Action::CloseWorktree { path } => worktree::close(&path, context, compositor).await,
         Action::ControlCenter => context.send(Event::ControlCenter(context.output())),
         Action::Projection => context.send(Event::Projection(context.output())),
+        Action::Attention => {
+            let mut windows = context.snapshot.windows.iter();
+            match windows.find(|window| window.urgent) {
+                Some(window) => compositor.run(Command::FocusWindow(window.id)).await,
+                None => bail!("No window needs you"),
+            }
+        }
         Action::ReloadTheme => context.send(Event::Theme),
         Action::Key { .. } => unreachable!("the core handles this action"),
         Action::AllowEnvrc { path, content } => worktree::allow_envrc(&path, &content).await,

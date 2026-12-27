@@ -1117,20 +1117,25 @@ impl State {
         }
     }
 
-    /// Gives the control back to the agent on this screen. If there is none, goes to the agent that
-    /// needs the user.
+    /// Gives the control back to the agent on this screen. If there is none, goes to the agent or to
+    /// the window that needs the user.
     pub fn continue_agent(&mut self, person: usize) {
         if let Some(index) = self.watched_agent(person) {
             self.set_agent_state(index, AgentState::Running);
             return;
         }
-        let find = |is_wanted: fn(&AgentState) -> bool| {
-            let mut agents = self.agents.iter();
-            agents.find(|agent| is_wanted(&agent.state))
+        let find = |agents: &[Agent], is_wanted: fn(&AgentState) -> bool| {
+            let agent = agents.iter().find(|agent| is_wanted(&agent.state));
+            agent.map(|agent| agent.id)
         };
-        let waiting = find(|state| matches!(state, AgentState::Waiting(_)));
-        let agent = waiting.or_else(|| find(|state| *state == AgentState::Paused));
-        if let Some(id) = agent.map(|agent| agent.id)
+        let waiting = find(&self.agents, |state| {
+            matches!(state, AgentState::Waiting(_))
+        });
+        if waiting.is_none() && self.focus_urgent() {
+            return;
+        }
+        let paused = || find(&self.agents, |state| *state == AgentState::Paused);
+        if let Some(id) = waiting.or_else(paused)
             && let Err(error) = self.control_agent(id, AgentAction::Show)
         {
             tracing::warn!("{error:#}");

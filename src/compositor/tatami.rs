@@ -3,6 +3,7 @@
 //! There can be more than one screen and more than one seat. Each seat controls one screen.
 
 mod agent;
+mod attention;
 mod bus;
 mod cast;
 mod control;
@@ -83,6 +84,7 @@ use smithay::wayland::socket::ListeningSocketSource;
 use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
+use smithay::wayland::xdg_activation::XdgActivationState;
 
 use self::agent::{Agent, is_user};
 use self::cast::Casts;
@@ -303,6 +305,7 @@ struct Protocols {
     /// The programs for the history of the clipboard use one of these two.
     wlr_data_control: WlrDataControlState,
     ext_data_control: ExtDataControlState,
+    activation: XdgActivationState,
     _outputs: OutputManagerState,
     _decoration: XdgDecorationState,
     kde_decoration: KdeDecorationState,
@@ -338,6 +341,7 @@ impl Protocols {
             primary_selection: primary,
             wlr_data_control: wlr,
             ext_data_control: ext,
+            activation: XdgActivationState::new::<State>(display),
             _outputs: OutputManagerState::new_with_xdg_output::<State>(display),
             _decoration: XdgDecorationState::new::<State>(display),
             kde_decoration: KdeDecorationState::new::<State>(display, KdeMode::Server),

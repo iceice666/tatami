@@ -42,6 +42,7 @@ because all Ghostty windows are in one process.
 | Mod+P | Opens or closes the menu for an external display. |
 | Mod+T | Opens a terminal in the project directory. |
 | Alt+N | Changes the name of the workspace. |
+| Mod+Enter | Goes to a window that needs you. |
 | Mod+Shift+V | Shows the history of the clipboard in fuzzel, and copies the selected entry again. |
 | Alt+G | Shows or hides lazygit. Hidden windows are on the workspace `scratch`. |
 | Alt+J | Shows the `just` recipes in fuzzel, and runs the selected recipe. |
@@ -57,6 +58,16 @@ has the load of the computer, the battery, the tray, the clock, and the control 
 the battery opens the power modes, and a click on the clock opens a calendar. The number on the
 control center is the number of new notifications, and a click on it opens them. The setting
 `bar_font` selects the font.
+
+A window that needs you is red in the bar. If it is on a different workspace, the bar shows the name
+of this workspace on the right. Click it or press `Mod+Enter` to go there. A terminal gets this mark
+when a program in it rings the bell, for example an AI agent that waits for an answer. Ghostty does
+this by default. This setting in `~/.claude/settings.json` turns on the bell of Claude Code. The bell
+rings some seconds after a question, and approximately one minute after the end of the work:
+
+```json
+{ "preferredNotifChannel": "terminal_bell" }
+```
 
 The tray shows the apps that use `StatusNotifierItem`. Older apps that use only XEmbed have no icon.
 A click opens the app, and a middle click runs its second action. A right click opens the menu. The

@@ -93,7 +93,7 @@ enum Key {
     CloseOverview,
     Console(i32),
     PauseAgents,
-    /// Gives the control back to the agent, or goes to the agent that needs the user.
+    /// Gives the control back to the agent, or goes to the agent or the window that needs the user.
     ContinueAgent,
 }
 

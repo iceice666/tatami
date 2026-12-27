@@ -20,6 +20,16 @@ pub struct Bar {
     pub workspace: Option<Group>,
     /// All AI agents that use a screen.
     pub agents: Vec<Agent>,
+    /// The windows on hidden workspaces that need the user.
+    pub waiting: Vec<Waiting>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub window: u64,
+    /// The project of its workspace.
+    pub place: String,
+    pub icon: Option<PathBuf>,
 }
 
 /// A workspace and its windows.
@@ -71,6 +81,23 @@ fn bars(snapshot: &Snapshot, home: &Path, icon: impl Fn(&str) -> Option<PathBuf>
         .collect();
     outputs.sort();
     outputs.dedup();
+    let hidden = |workspace: &&Workspace| !workspace.active;
+    let waiting = snapshot.windows.iter().filter(|window| window.urgent);
+    let waiting = waiting.filter_map(|window| {
+        let mut workspaces = snapshot.workspaces.iter().filter(hidden);
+        let workspace = workspaces.find(|workspace| window.workspace == Some(workspace.id))?;
+        let place = Place::from_workspace_name(workspace.name.as_deref(), home);
+        Some(Waiting {
+            window: window.id,
+            place: match place {
+                Place::Checkout(checkout) => format!("{} · {}", checkout.repo, checkout.branch),
+                Place::Named { name, .. } => name,
+                Place::Unbound => format!("Workspace {}", workspace.index),
+            },
+            icon: window.app_id.as_deref().and_then(&icon),
+        })
+    });
+    let waiting: Vec<_> = waiting.collect();
     let bar = |output: &String| {
         let mut workspaces = snapshot.workspaces.iter();
         let active = workspaces
@@ -89,6 +116,7 @@ fn bars(snapshot: &Snapshot, home: &Path, icon: impl Fn(&str) -> Option<PathBuf>
             output: output.clone(),
             workspace,
             agents: snapshot.agents.clone(),
+            waiting: waiting.clone(),
         }
     };
     outputs.into_iter().map(bar).collect()
@@ -143,6 +171,7 @@ mod tests {
             title: format!("window {id}"),
             workspace: Some(workspace),
             focused: id == 2,
+            urgent: id == 4 || id == 1,
             column,
             ..Window::default()
         };
@@ -163,6 +192,11 @@ mod tests {
         };
         let bars = bars(&snapshot, &home, |id| Some(id.into()));
         assert_eq!(bars.len(), 2);
+        // Window 1 is on the visible workspace, so its own part of the bar shows it.
+        for bar in &bars {
+            let waiting = bar.waiting.iter().map(|one| (one.window, &*one.place));
+            assert_eq!(waiting.collect::<Vec<_>>(), [(4, "home")]);
+        }
         assert_eq!(bars[0].output, "HDMI-A-1");
         assert_eq!(bars[0].workspace.as_ref().unwrap().title, "1");
 

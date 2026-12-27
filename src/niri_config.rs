@@ -52,6 +52,12 @@ const BINDS: &[Bind] = &[
         title: "Open projection menu",
         action: Action::Projection,
     },
+    // In the compositor of Tatami, this key also continues an AI agent.
+    Bind {
+        key: "Mod+Return",
+        title: "Go to window that needs you",
+        action: Action::Attention,
+    },
 ];
 
 /// These keys also work when the screen is locked, and they repeat.
@@ -165,6 +171,7 @@ fn subcommand(action: &Action) -> &'static str {
         Action::Launchpad => "launchpad",
         Action::ControlCenter => "control-center",
         Action::Projection => "projection",
+        Action::Attention => "attention",
         _ => unreachable!("no key starts this action"),
     }
 }

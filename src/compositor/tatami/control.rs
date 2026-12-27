@@ -51,6 +51,8 @@ pub struct Watchers {
 struct About {
     id: u64,
     focused_at: Cell<Option<Duration>>,
+    /// The time when the window asked for the attention of the user.
+    urgent_since: Cell<Option<Duration>>,
 }
 
 fn about(window: &Window) -> &About {
@@ -58,6 +60,7 @@ fn about(window: &Window) -> &About {
     window.user_data().get_or_insert(|| About {
         id: NEXT.fetch_add(1, Ordering::Relaxed),
         focused_at: Cell::new(None),
+        urgent_since: Cell::new(None),
     })
 }
 
@@ -67,6 +70,16 @@ pub fn window_id(window: &Window) -> u64 {
 
 pub fn set_focus_time(window: &Window, now: Duration) {
     about(window).focused_at.set(Some(now));
+    about(window).urgent_since.set(None);
+}
+
+pub fn set_urgent(window: &Window, now: Duration) {
+    let since = &about(window).urgent_since;
+    since.set(since.get().or(Some(now)));
+}
+
+pub fn urgent_since(window: &Window) -> Option<Duration> {
+    about(window).urgent_since.get()
 }
 
 /// `name` is the name of the Wayland socket, so each compositor has its own path.
@@ -182,7 +195,7 @@ impl State {
                         workspace: Some(row.id),
                         focused: is_focused && row.focused() == Some(window),
                         floating: column.is_none(),
-                        urgent: false,
+                        urgent: about.urgent_since.get().is_some(),
                         column: column.map(|column| (column + 1, 1)),
                         focused_at: about.focused_at.get(),
                     });

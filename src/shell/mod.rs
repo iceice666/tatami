@@ -1098,6 +1098,7 @@ mod tests {
             output: output.into(),
             workspace: None,
             agents: Vec::new(),
+            waiting: Vec::new(),
         };
         let bars = vec![bar("HDMI-A-1"), bar("eDP-1")];
         let mut projection = Projection::default();
