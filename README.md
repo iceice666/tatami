@@ -43,11 +43,16 @@ because all Ghostty windows are in one process.
 | Mod+P | Opens or closes the menu for an external display. |
 | Mod+T | Opens a terminal in the project directory. |
 | Alt+N | Asks for a new name of the workspace. An empty text removes the name. |
+| Mod+Shift+Q | Closes the workspace and its windows. |
 | Mod+Enter | Goes to a window that needs you. |
 | Mod+Shift+V | Opens or closes the history of the clipboard. |
 | Alt+G | Shows or hides lazygit. Hidden windows are on the workspace `scratch`, which Tatami creates when it is necessary. |
 | Alt+J | Shows the `just` recipes of the project in the launcher, and runs the selected recipe. |
 | The keys for volume, microphone, media, and brightness | Change the setting, and show the new level. They also work when the screen is locked. |
+
+`Mod+Shift+Q` also closes the lazygit window of the project, but the files and the worktree stay. If a
+window asks a question before it closes, Tatami waits 30 seconds for your answer. The workspace `home`
+and the workspace of an AI agent do not close.
 
 lazygit and `just` start with `direnv exec`. If an action is not possible, Tatami shows the reason.
 

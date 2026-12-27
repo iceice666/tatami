@@ -1,21 +1,16 @@
 //! Opens and closes the workspace of a worktree.
 
-use std::collections::HashSet;
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use tokio::process::Command as Process;
 
+use super::workspace::{close_windows, windows_of};
 use super::{Context, envrc, lazygit_app_id, open_terminal, output, program};
 use crate::compositor::{Command, Compositor};
 use crate::git::{self, Repo};
 use crate::ipc::{AskEnvrc, Event};
 use crate::place::workspace_name;
-
-/// After this time, an open window probably asks the user something.
-const CLOSE_DELAY: Duration = Duration::from_secs(1);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Goes to the workspace of a worktree. Creates the workspace if it does not exist.
 pub async fn open(path: &Path, context: &Context, compositor: &impl Compositor) -> Result<()> {
@@ -153,36 +148,11 @@ pub async fn close(path: &Path, context: &Context, compositor: &impl Compositor)
         .workspace_of(&repo.root)
         .map(|workspace| workspace.id);
     let lazygit = lazygit_app_id(&repo.root);
-    let windows: HashSet<_> = context
-        .snapshot
-        .windows
-        .iter()
-        .filter(|window| {
-            workspace.is_some_and(|id| window.workspace == Some(id))
-                || window.app_id.as_deref() == Some(&*lazygit)
-        })
-        .map(|window| window.id)
-        .collect();
-    for window in &windows {
-        compositor.run(Command::CloseWindow(*window)).await?;
-    }
-    if !wait_until_closed(&windows, context, CLOSE_DELAY).await {
-        // For example, a terminal asks before it stops a program. Show the question to the user.
-        let open = context
-            .live
-            .borrow()
-            .windows
-            .iter()
-            .map(|window| window.id)
-            .find(|id| windows.contains(id));
-        if let Some(window) = open {
-            compositor.run(Command::FocusWindow(window)).await?;
-        }
-        ensure!(
-            wait_until_closed(&windows, context, CLOSE_TIMEOUT).await,
-            "{title} still has open windows. The worktree is not removed."
-        );
-    }
+    let windows = windows_of(&context.snapshot, workspace, Some(&lazygit));
+    ensure!(
+        close_windows(&windows, context, compositor).await?,
+        "{title} still has open windows. The worktree is not removed."
+    );
 
     // Git checks again that there are no changes.
     let root = repo.root.to_str().context("the path is not valid UTF-8")?;
@@ -193,17 +163,6 @@ pub async fn close(path: &Path, context: &Context, compositor: &impl Compositor)
         compositor.run(Command::UnnameWorkspace(workspace)).await?;
     }
     Ok(())
-}
-
-async fn wait_until_closed(windows: &HashSet<u64>, context: &Context, limit: Duration) -> bool {
-    let mut live = context.live.clone();
-    let closed = live.wait_for(|snapshot| {
-        !snapshot
-            .windows
-            .iter()
-            .any(|window| windows.contains(&window.id))
-    });
-    tokio::time::timeout(limit, closed).await.is_ok()
 }
 
 /// The branch `feat/a` is in the directory `.worktrees/feat/a`. Git does not remove `feat`.

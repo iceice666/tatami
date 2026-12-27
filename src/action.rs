@@ -1,6 +1,7 @@
 //! The actions that `tatami ctl` can start.
 
 pub mod launch;
+mod workspace;
 mod worktree;
 
 use std::path::{Path, PathBuf};
@@ -44,6 +45,8 @@ pub enum Action {
     RunRecipe { justfile: PathBuf, recipe: String },
     /// Change the name of the workspace
     Rename,
+    /// Close the windows of the workspace, and remove the workspace. The files stay.
+    CloseWorkspace,
     /// Give a workspace this name. An empty name removes the old one. Only the shell uses this
     /// action.
     #[command(skip)]
@@ -183,6 +186,7 @@ pub async fn run(action: Action, context: &Context, compositor: &impl Compositor
         Action::Just => just(context).await,
         Action::RunRecipe { justfile, recipe } => run_recipe(&justfile, recipe, compositor).await,
         Action::Rename => rename(context),
+        Action::CloseWorkspace => workspace::close(context, compositor).await,
         Action::SetName { workspace, name } => {
             let name = name.trim().to_owned();
             let command = match name.is_empty() {
@@ -840,6 +844,58 @@ mod tests {
         assert_eq!(commands(action(" chat "), &context).await, [name]);
         let remove = Command::UnnameWorkspace(1);
         assert_eq!(commands(action(" "), &context).await, [remove]);
+    }
+
+    /// The state after the windows of workspace 1 closed.
+    fn close_windows(context: &mut Context) {
+        let mut after = context.snapshot.clone();
+        after.windows.retain(|window| window.workspace != Some(1));
+        context.live = watch::channel(after).1;
+    }
+
+    #[tokio::test]
+    async fn closes_a_workspace_and_goes_to_the_nearest_one() {
+        let Fixture { mut context, _dir } = fixture(Some("code/golem"));
+        let other = |id, index, name: Option<&str>| Workspace {
+            id,
+            index,
+            name: name.map(Into::into),
+            output: Some("eDP-1".into()),
+            ..Workspace::default()
+        };
+        let workspaces = &mut context.snapshot.workspaces;
+        workspaces.extend([other(3, 3, None), other(4, 4, Some("chat"))]);
+        close_windows(&mut context);
+        // The nearest ones are `scratch` and an empty workspace.
+        assert_eq!(
+            commands(Action::CloseWorkspace, &context).await,
+            [
+                Command::CloseWindow(10),
+                Command::UnnameWorkspace(1),
+                Command::FocusWorkspace(4)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn closes_scratch_but_not_home() {
+        let Fixture { mut context, _dir } = fixture(Some(SCRATCH_WORKSPACE));
+        context.snapshot.workspaces[1].name = Some(HOME_WORKSPACE.into());
+        close_windows(&mut context);
+        assert_eq!(
+            commands(Action::CloseWorkspace, &context).await,
+            [
+                Command::CloseWindow(10),
+                Command::UnnameWorkspace(1),
+                Command::FocusWorkspace(2)
+            ]
+        );
+
+        let Fixture { context, _dir } = fixture(Some(HOME_WORKSPACE));
+        let recorder = Recorder::default();
+        let result = run(Action::CloseWorkspace, &context, &recorder).await;
+        assert!(result.is_err());
+        assert_eq!(*recorder.0.lock().unwrap(), []);
     }
 
     #[test]

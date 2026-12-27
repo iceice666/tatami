@@ -38,6 +38,11 @@ const BINDS: &[Bind] = &[
         action: Action::Rename,
     },
     Bind {
+        key: "Mod+Shift+Q",
+        title: "Close workspace",
+        action: Action::CloseWorkspace,
+    },
+    Bind {
         key: "Mod+Shift+V",
         title: "Open clipboard history",
         action: Action::Clipboard,
@@ -167,6 +172,7 @@ fn subcommand(action: &Action) -> &'static str {
         Action::Lazygit => "lazygit",
         Action::Just => "just",
         Action::Rename => "rename",
+        Action::CloseWorkspace => "close-workspace",
         Action::Clipboard => "clipboard",
         Action::Launchpad => "launchpad",
         Action::Launcher => "launcher",

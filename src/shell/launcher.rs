@@ -614,6 +614,13 @@ fn commands(system: &System) -> impl Iterator<Item = Item> {
             action(Action::Rename),
         ),
         (
+            "close-workspace",
+            Icon::Close,
+            "Close the workspace",
+            "windows quit",
+            action(Action::CloseWorkspace),
+        ),
+        (
             "dark",
             Icon::Sun,
             if is_on(system.dark) {

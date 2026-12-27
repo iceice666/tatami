@@ -1253,6 +1253,10 @@ mod tests {
         };
         let clipboard = core_key(&with_shift, false, Keysym::v);
         assert_eq!(clipboard, Some(Key::Core(Action::Clipboard)));
+        // With Shift, the symbol is the capital letter.
+        assert_eq!(key(&with_shift, false, Keysym::Q), None);
+        let close = core_key(&with_shift, false, Keysym::Q);
+        assert_eq!(close, Some(Key::Core(Action::CloseWorkspace)));
         assert_eq!(core_key(&logo, false, Keysym::v), None);
         assert_eq!(core_key(&with_shift, false, Keysym::a), None);
         let rename = core_key(&alt, false, Keysym::n);
