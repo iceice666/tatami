@@ -3,6 +3,7 @@
 mod arrangement;
 mod authentication;
 mod bar;
+mod blur;
 mod center;
 mod clipboard;
 mod clock;
@@ -111,6 +112,8 @@ struct Shell {
     /// The number of messages until now. An old timer must not close a newer message.
     count: u64,
     theme: Theme,
+    /// Whether the compositor blurs the things behind the glass.
+    has_blur: bool,
     warm_up: Option<OpenOsd>,
     launchpad: Option<Launchpad>,
     launcher: Option<Launcher>,
@@ -176,6 +179,16 @@ enum Message {
 }
 
 impl Shell {
+    /// Reads the colors again. The user can change them at all times.
+    fn load_theme(&mut self) {
+        let theme = Theme::load();
+        self.theme = if self.has_blur {
+            theme
+        } else {
+            theme.without_blur()
+        };
+    }
+
     /// Opens an invisible OSD for a short time. The first surface takes up to 2 seconds, because
     /// it starts the GPU and loads the fonts. Without this step, the user does not see the first
     /// OSD.
@@ -190,9 +203,10 @@ impl Shell {
         };
         let mut shell = Self {
             warm_up: Some(OpenOsd { window, content }),
-            theme: Theme::load(),
+            has_blur: blur::is_available(),
             ..Default::default()
         };
+        shell.load_theme();
         shell.load_config();
         let open = Task::done(Message::NewLayerShell {
             settings: layer(None),
@@ -218,7 +232,7 @@ impl Shell {
             }
             Message::OpenBars => self.open_bars(),
             Message::Core(Event::Theme) => {
-                self.theme = Theme::load();
+                self.load_theme();
                 self.load_config();
                 Task::none()
             }
@@ -399,7 +413,7 @@ impl Shell {
             (Some(question), None) => {
                 let window = Id::unique();
                 self.dialog = Some(Dialog::new(window, question.id));
-                self.theme = Theme::load();
+                self.load_theme();
                 let open = Task::done(Message::NewLayerShell {
                     settings: full_layer(None, "tatami-authentication"),
                     id: window,
@@ -423,7 +437,7 @@ impl Shell {
         if is_open {
             return close;
         }
-        self.theme = Theme::load();
+        self.load_theme();
         let open = Task::done(Message::NewLayerShell {
             settings: full_layer(output, "tatami-launcher"),
             id: launcher.window,
@@ -458,7 +472,7 @@ impl Shell {
 
     fn open_clipboard(&mut self, data: ipc::Clipboard) -> Task<Message> {
         let close = self.close_all();
-        self.theme = Theme::load();
+        self.load_theme();
         let window = Id::unique();
         let mut clipboard = Clipboard::new(window, data.clips);
         let previews = load_previews(window, clipboard.missing_previews());
@@ -489,7 +503,7 @@ impl Shell {
     }
 
     fn open_launchpad(&mut self, data: ipc::Launchpad) -> Task<Message> {
-        self.theme = Theme::load();
+        self.load_theme();
         let window = Id::unique();
         let settings = NewLayerShellSettings {
             size: LayerSize::FILL,
@@ -553,7 +567,7 @@ impl Shell {
         if was_open {
             return close;
         }
-        self.theme = Theme::load();
+        self.load_theme();
         let window = Id::unique();
         let mut panel = Panel::new(window, first);
         panel.load_covers(&self.system);
@@ -909,7 +923,7 @@ impl Shell {
     }
 
     fn show(&mut self, content: Osd) -> Task<Message> {
-        self.theme = Theme::load();
+        self.load_theme();
         self.count += 1;
         let count = self.count;
         let duration = match content.kind {

@@ -506,7 +506,9 @@ Tatami makes all its colors from one color, the tint. The glass, the text, and t
 hue of the tint. The colors for errors, the battery, and the agents do not change with the tint.
 
 The compositor blurs the things behind the glass of the shell. A different layer surface gets the
-same blur if it asks with the protocol `ext-background-effect-v1`. Windows do not get a blur.
+same blur if it asks with the protocol `ext-background-effect-v1`. Windows do not get a blur. If
+the compositor cannot blur, the glass of the shell is more opaque, so that the text stays easy to
+read.
 
 The tint is in `~/.config/tatami/theme.json`. After a change of this file, run
 `tatami ctl reload-theme`. A restart is not necessary. If the file does not exist, the shell uses a

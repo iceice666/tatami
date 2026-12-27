@@ -25,7 +25,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, IsAlive, Physical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::background_effect::{
-    BackgroundEffectSurfaceCachedState, ExtBackgroundEffectHandler,
+    BackgroundEffectSurfaceCachedState, Capability, ExtBackgroundEffectHandler,
 };
 use smithay::wayland::compositor::{RectangleKind, with_states};
 
@@ -178,6 +178,24 @@ type Shown = (
 );
 
 impl Blurs {
+    /// Prepares the programs for the GPU, so that the compositor knows immediately if a blur is
+    /// possible.
+    pub fn new(renderer: &mut GlesRenderer) -> Self {
+        let programs = Programs::new(renderer);
+        let programs = programs.inspect_err(|error| {
+            tracing::warn!("cannot blur, so the glass has no blur: {error:#}");
+        });
+        Self {
+            is_broken: programs.is_err(),
+            programs: programs.ok(),
+            panes: HashMap::new(),
+        }
+    }
+
+    pub fn is_possible(&self) -> bool {
+        !self.is_broken
+    }
+
     /// Adds a blurred picture behind each of these surfaces that asks for it. `panes` has each
     /// surface with the positions of its own parts in `parts`, from front to back.
     pub fn add(
@@ -555,6 +573,15 @@ impl RenderElement<GlesRenderer> for Glass {
     }
 }
 
-impl ExtBackgroundEffectHandler for State {}
+impl ExtBackgroundEffectHandler for State {
+    /// The shell makes its glass more opaque if there is no blur.
+    fn capabilities(&self) -> Capability {
+        if self.shapes.has_blur() {
+            Capability::Blur
+        } else {
+            Capability::empty()
+        }
+    }
+}
 
 smithay::delegate_background_effect!(State);

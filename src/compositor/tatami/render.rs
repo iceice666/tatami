@@ -69,6 +69,20 @@ pub struct Shapes {
     blurs: Blurs,
 }
 
+impl Shapes {
+    pub fn new(renderer: &mut GlesRenderer) -> Self {
+        Self {
+            blurs: Blurs::new(renderer),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the compositor can blur the things behind a surface.
+    pub fn has_blur(&self) -> bool {
+        self.blurs.is_possible()
+    }
+}
+
 /// How much of the dragged window hides the things behind it.
 const DRAG_ALPHA: f32 = 0.75;
 const MARK_ALPHA: f32 = 0.5;

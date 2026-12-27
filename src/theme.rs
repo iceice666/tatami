@@ -13,6 +13,9 @@ const STRENGTH: f32 = 0.45;
 /// easy to read with these values.
 const THIN: f32 = 0.69;
 const THICK: f32 = 0.85;
+/// The same without a blur. The things behind the glass are sharp, so the glass hides more of them.
+const THIN_WITHOUT_BLUR: f32 = 0.8;
+const THICK_WITHOUT_BLUR: f32 = 0.94;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
@@ -134,6 +137,15 @@ impl Theme {
         }
     }
 
+    /// The colors for a compositor that does not blur the things behind the glass.
+    pub fn without_blur(self) -> Self {
+        Self {
+            glass: self.ground.scale_alpha(THIN_WITHOUT_BLUR),
+            glass_thick: self.ground.scale_alpha(THICK_WITHOUT_BLUR),
+            ..self
+        }
+    }
+
     /// The dim text as an opaque color, for the parts that cannot mix colors.
     pub fn gray(self) -> Color {
         let mix = |ground: f32, label: f32| ground + (label - ground) * self.label_dim.a;
@@ -251,6 +263,10 @@ mod tests {
         assert_near(theme.on_accent, "#1c0c11");
         assert_eq!(theme.glass.a, THIN);
         assert_eq!(theme.glass_thick.a, THICK);
+        let opaque = theme.without_blur();
+        assert_eq!(opaque.glass.a, THIN_WITHOUT_BLUR);
+        assert_eq!(opaque.glass_thick.a, THICK_WITHOUT_BLUR);
+        assert_eq!((opaque.ground, opaque.label), (theme.ground, theme.label));
         assert_near(theme.red, "#fd736d");
         assert_near(theme.orange, "#fc9e47");
         assert_near(theme.yellow, "#eed059");

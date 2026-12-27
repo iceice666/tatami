@@ -435,6 +435,7 @@ pub fn run(command: Vec<String>, role: Role) -> Result<()> {
         Backend::Tty(Box::new(tty))
     };
     let dmabuf = render::share_gpu_buffers(backend.renderer(), &handle)?;
+    let shapes = render::Shapes::new(backend.renderer());
     let mut protocols = Protocols::new(&handle, loop_handle.clone());
     protocols
         .shm
@@ -505,7 +506,7 @@ pub fn run(command: Vec<String>, role: Role) -> Result<()> {
         cursor: Cursor::new(backend.is_nested()),
         backend,
         dmabuf,
-        shapes: render::Shapes::default(),
+        shapes,
         protocols,
     };
     if let Backend::Nested(nested) = &state.backend {
