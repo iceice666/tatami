@@ -144,10 +144,20 @@ pub async fn close(path: &Path, context: &Context, compositor: &impl Compositor)
         repo.root != repo.main_root,
         "{title} is the main worktree. Tatami does not remove it."
     );
-    ensure!(
-        !repo.branch.starts_with('@'),
-        "{title} has no branch, so its commits could be lost"
-    );
+    if repo.branch.starts_with('@') {
+        // A branch, or a copy of a remote branch, can have the same commits.
+        let args = [
+            "for-each-ref",
+            "--count=1",
+            "--contains=HEAD",
+            "refs/heads",
+            "refs/remotes",
+        ];
+        ensure!(
+            !git(&repo.root, &args).await?.is_empty(),
+            "{title} has commits that are not in a branch. They could be lost."
+        );
+    }
     let changes = git(&repo.root, &["status", "--porcelain"]).await?;
     ensure!(
         changes.is_empty(),

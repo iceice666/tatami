@@ -136,9 +136,10 @@ Tatami goes to its workspace.
 Tatami allows the `.envrc` file of the new worktree only if the main worktree has the same file and
 direnv already allows that file. If not, a dialog shows the content and asks you.
 
-Tatami does not close a worktree that has uncommitted changes, or that has no branch. If a window asks
-a question before it closes, Tatami waits 30 seconds for your answer. Git also deletes the ignored
-files in the worktree, for example `target/` or `.env`. The branch stays.
+Tatami does not close a worktree that has uncommitted changes, or that has commits without a branch.
+It also does not remove the project itself. If a window asks a question before it closes, Tatami
+waits 30 seconds for your answer. Git also deletes the ignored files in the worktree, for example
+`target/` or `.env`. The branch stays.
 
 ## Clipboard
 
