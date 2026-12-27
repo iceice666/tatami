@@ -6,6 +6,7 @@ mod compositor;
 mod config;
 mod core;
 mod git;
+mod idle;
 mod ipc;
 mod keys;
 mod layout;

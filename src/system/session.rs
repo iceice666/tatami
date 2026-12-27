@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use zbus::Connection;
+use zbus::zvariant::OwnedFd;
 
 use super::{State, dbus};
 
@@ -63,6 +64,40 @@ pub async fn watch_shutdown(report: impl Fn(bool)) -> Result<()> {
         }
         if let Ok(starts) = signal.body().deserialize::<bool>() {
             report(starts);
+        }
+    }
+    bail!("the D-Bus connection closed")
+}
+
+/// Tells logind to wait for Tatami before the computer sleeps. This ends when the result closes.
+async fn delay_sleep(connection: &Connection) -> Result<OwnedFd> {
+    let request = ("sleep", "Tatami", "Lock the session", "delay");
+    dbus::call(connection, MANAGER, "Inhibit", &request).await
+}
+
+/// Runs `prepare` each time before the computer sleeps. logind waits for the end of `prepare`, but
+/// only some seconds.
+pub async fn watch_sleep<F: Future<Output = ()>>(prepare: impl Fn() -> F) -> Result<()> {
+    let connection = Connection::system().await?;
+    let mut signals = dbus::signals(&connection, MANAGER.0).await?;
+    let mut delay = Some(delay_sleep(&connection).await?);
+    while let Some(signal) = signals.next().await {
+        let signal = signal?;
+        let header = signal.header();
+        if header.member().is_none_or(|name| name != "PrepareForSleep") {
+            continue;
+        }
+        match signal.body().deserialize::<bool>() {
+            Ok(true) => {
+                prepare().await;
+                drop(delay.take());
+            }
+            // The computer is awake again.
+            Ok(false) => match delay_sleep(&connection).await {
+                Ok(new) => delay = Some(new),
+                Err(error) => tracing::warn!("cannot delay the next sleep: {error:#}"),
+            },
+            Err(_) => {}
         }
     }
     bail!("the D-Bus connection closed")

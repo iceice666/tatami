@@ -341,14 +341,8 @@ keys for the volume, the brightness, the media players, the screens, and the con
 program crashes, the session stays locked, and the screen is dark red. Press `Mod+Alt+L` to start the
 program again.
 
-A different program decides what happens after some time without input. For example, this command locks
-the session after 5 minutes, and turns off the screens after 10 minutes:
-
-```sh
-swayidle -w timeout 300 'tatami lock -f' timeout 600 'tatami ctl screens-off'
-```
-
-A video in a visible window, or the presentation mode, stops this.
+The section [Time without input](#time-without-input) tells how to lock the session and to turn off
+the screens after some time.
 
 While the lid of the laptop is closed and a different display is on, the display of the laptop is off.
 
@@ -524,12 +518,31 @@ These commands start with the session:
 programs.tatami.settings.startup = [ [ "helium" ] ];
 ```
 
-To lock the session before the computer sleeps, use the event `before-sleep` of `swayidle`, together
-with the option `-w`:
+## Time without input
 
-```sh
-swayidle -w before-sleep 'tatami lock -f'
+The setting `idle` says what Tatami does after some time without input. This example locks the
+session after 5 minutes, turns off the screens after 10 minutes, and runs a command after 20
+minutes:
+
+```json
+{
+  "idle": [
+    { "after": 300, "run": "lock" },
+    { "after": 600, "run": "screens-off" },
+    { "after": 1200, "run": { "command": ["systemctl", "suspend"] } }
+  ],
+  "lock_before_sleep": true
+}
 ```
+
+`after` is a time in seconds. The next input turns on the screens again. A video in a visible window,
+or the presentation mode, stops the time.
+
+With `lock_before_sleep`, the session locks before the computer sleeps. The computer waits for the
+lock screen, but not longer than 5 seconds.
+
+These settings also work in niri. Tatami reads them when the session starts. If `swayidle` does the
+same steps, turn it off.
 
 ## Colors
 

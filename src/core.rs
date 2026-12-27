@@ -17,13 +17,14 @@ use crate::compositor::niri::Niri;
 use crate::compositor::remote::Remote;
 use crate::compositor::{Command, Compositor, Snapshot, Workspace};
 use crate::config::{Config, state_dir};
+use crate::idle::{self, Step};
 use crate::ipc::{self, Event, Osd, OsdKind, Reply, Request};
 use crate::keys::{self, HardwareKey};
 use crate::layout::Layout;
 use crate::place::Place;
 use crate::projection;
 use crate::restore;
-use crate::system::session::SessionAction;
+use crate::system::session::{self, SessionAction};
 use crate::system::{Control, Services, State, System};
 
 /// The shortest time between two changes of the bars.
@@ -71,8 +72,19 @@ async fn serve(
     let compositor = Arc::new(compositor);
     let live = watch::Sender::default();
     let state = State::default();
-    let can_lock = Config::load(&home).lock().is_some();
+    let config = Config::load(&home);
+    let can_lock = config.lock().is_some();
     state.update(|system| system.can_lock = can_lock);
+    let mut idle = idle::watch(&config.idle);
+    if config.lock_before_sleep {
+        let home = home.clone();
+        tokio::spawn(async move {
+            let watch = session::watch_sleep(|| idle::lock_for_sleep(&home));
+            if let Err(error) = watch.await {
+                tracing::warn!("cannot lock the session before the sleep: {error:#}");
+            }
+        });
+    }
     let services = Services::start(state, events.clone(), &state_dir(&home));
     let bars = bar::start(live.subscribe(), home.clone());
     let projection = projection::start(
@@ -104,6 +116,7 @@ async fn serve(
                 Some(snapshot) => core.update(snapshot),
                 None => bail!("the compositor closed the connection"),
             },
+            Some(rule) = idle.recv() => core.run_step(&config.idle[rule].run),
             Some((request, reply)) = requests.recv() => match request {
                 Request::Action(Action::Key { key }) => {
                     let (services, events) = (services.clone(), events.clone());
@@ -297,6 +310,21 @@ impl<C: Compositor> Core<C> {
         tokio::spawn(async move {
             let result = compositor.run(command).await;
             let _ = reply.send(result.map_err(|error| format!("{error:#}")));
+        });
+    }
+
+    /// Does a step after a time without input. Nobody is there to read an error message.
+    fn run_step(&self, step: &Step) {
+        let command = match step {
+            Step::Lock => Command::Spawn(Config::load(&self.home).lock().unwrap_or_default()),
+            Step::ScreensOff => Command::TurnOffScreens,
+            Step::Command(command) => Command::Spawn(command.clone()),
+        };
+        let (compositor, step) = (self.compositor.clone(), step.clone());
+        tokio::spawn(async move {
+            if let Err(error) = compositor.run(command).await {
+                tracing::warn!("{step:?} failed: {error:#}");
+            }
         });
     }
 

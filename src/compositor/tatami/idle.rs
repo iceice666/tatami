@@ -1,5 +1,5 @@
-//! What happens after some time without input. A different program, for example `swayidle`, decides
-//! about the times. An app that shows a video can stop this.
+//! The time without input. The core decides what happens after some time (`crate::idle`), and
+//! other programs can ask for the time too. An app that shows a video can stop this.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

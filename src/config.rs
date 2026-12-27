@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::idle::Rule;
 use crate::lock;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -21,6 +22,10 @@ pub struct Config {
     pub tray_pinned: Vec<String>,
     /// The font of the bar. The default is the sans-serif font of the system.
     pub bar_font: Option<String>,
+    /// What happens after some time without input.
+    pub idle: Vec<Rule>,
+    /// Whether the session locks before the computer sleeps.
+    pub lock_before_sleep: bool,
 }
 
 impl Default for Config {
@@ -31,6 +36,8 @@ impl Default for Config {
             startup: Vec::new(),
             tray_pinned: Vec::new(),
             bar_font: None,
+            idle: Vec::new(),
+            lock_before_sleep: false,
         }
     }
 }
