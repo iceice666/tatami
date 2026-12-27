@@ -19,13 +19,14 @@ use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, GestureHoldBeginEvent,
     GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
     GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent as AppSwipeUpdate,
-    MotionEvent,
+    MotionEvent, RelativeMotionEvent,
 };
 use smithay::output::Output;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 
+use super::constraint::hold_of;
 use super::layer::{BACK, FRONT};
 use super::monitor::{Monitor, Placement};
 use super::render::content_corner;
@@ -283,14 +284,9 @@ impl State {
             InputEvent::PointerMotionAbsolute { event } => {
                 let area = self.screens[self.people[person].screen].area();
                 let position = event.position_transformed(area.size.to_i32_round());
-                self.pointer_motion(person, area.loc + position, event.time_msec());
+                self.pointer_motion(person, area.loc + position, event.time_msec(), None);
             }
-            InputEvent::PointerMotion { event } => {
-                let pointer = self.people[person].seat.get_pointer();
-                let pointer = pointer.expect("each seat has a pointer");
-                let position = pointer.current_location() + event.delta();
-                self.pointer_motion(person, position, event.time_msec());
-            }
+            InputEvent::PointerMotion { event } => self.pointer_delta::<B>(person, &event),
             InputEvent::PointerButton { event } => self.pointer_button::<B>(person, &event),
             InputEvent::PointerAxis { event } => self.pointer_axis::<B>(person, &event),
             InputEvent::GestureSwipeBegin { event } => {
@@ -512,7 +508,7 @@ impl State {
 
     /// The surface at this position, and the position of its corner. A menu can be outside its
     /// window.
-    fn surface_at(
+    pub fn surface_at(
         &self,
         position: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
@@ -549,7 +545,7 @@ impl State {
         let pointer = pointer.expect("each seat has a pointer");
         if !pointer.is_grabbed() {
             let time = self.now().as_millis() as u32;
-            self.pointer_motion(person, pointer.current_location(), time);
+            self.pointer_motion(person, pointer.current_location(), time, None);
         }
     }
 
@@ -714,7 +710,42 @@ impl State {
         }
     }
 
-    fn pointer_motion(&mut self, person: usize, position: Point<f64, Logical>, time: u32) {
+    /// A mouse or a touchpad moved the pointer. If an app holds the pointer, the pointer stays, and
+    /// the app gets only the movement.
+    fn pointer_delta<B: InputBackend>(&mut self, person: usize, event: &B::PointerMotionEvent) {
+        let pointer = self.people[person].seat.get_pointer();
+        let pointer = pointer.expect("each seat has a pointer");
+        let old = pointer.current_location();
+        let position = old + event.delta();
+        let relative = RelativeMotionEvent {
+            delta: event.delta(),
+            delta_unaccel: event.delta_unaccel(),
+            utime: event.time(),
+        };
+        let focus = pointer.current_focus();
+        let under = self.surface_at(old);
+        let under = under.filter(|(surface, _)| focus.as_ref() == Some(surface));
+        if let Some((surface, corner)) = &under
+            && let Some(hold) = hold_of(surface, &pointer, old - *corner)
+        {
+            let next = self.surface_at(position);
+            let is_same = next.is_some_and(|(next, _)| next == *surface);
+            if !is_same || !hold.allows(position - *corner) {
+                pointer.relative_motion(self, under, &relative);
+                pointer.frame(self);
+                return;
+            }
+        }
+        self.pointer_motion(person, position, event.time_msec(), Some(&relative));
+    }
+
+    fn pointer_motion(
+        &mut self,
+        person: usize,
+        position: Point<f64, Logical>,
+        time: u32,
+        relative: Option<&RelativeMotionEvent>,
+    ) {
         let area = self.screens[self.people[person].screen].area();
         let is_free = self.screen_at(position).is_some();
         let position = if is_free {
@@ -761,8 +792,12 @@ impl State {
             serial: SERIAL_COUNTER.next_serial(),
             time,
         };
-        pointer.motion(self, under, &motion);
+        pointer.motion(self, under.clone(), &motion);
+        if let Some(relative) = relative {
+            pointer.relative_motion(self, under, relative);
+        }
         pointer.frame(self);
+        self.hold_pointer(person);
         // The window shows the pointer of the outer compositor.
         if !self.backend.is_nested() || self.drag_image.is_some() {
             self.backend.request_redraw(None);

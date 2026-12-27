@@ -7,6 +7,7 @@ mod attention;
 mod blur;
 mod bus;
 mod cast;
+mod constraint;
 mod control;
 mod cursor;
 mod floating;
@@ -69,7 +70,9 @@ use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::idle_notify::IdleNotifierState;
 use smithay::wayland::input_method::{InputMethodManagerState, InputMethodSeat};
 use smithay::wayland::output::OutputManagerState;
+use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
+use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::ext_data_control::DataControlState as ExtDataControlState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
@@ -341,6 +344,9 @@ struct Protocols {
     _cursor_shape: CursorShapeManagerState,
     _single_pixel: SinglePixelBufferState,
     _pointer_gestures: PointerGesturesState,
+    /// A game holds the pointer, and gets its movement, with these two.
+    _pointer_constraints: PointerConstraintsState,
+    _relative_pointer: RelativePointerManagerState,
     session_lock: SessionLockManagerState,
     idle_notifier: IdleNotifierState<State>,
     _idle_inhibit: IdleInhibitManagerState,
@@ -378,6 +384,8 @@ impl Protocols {
             _cursor_shape: CursorShapeManagerState::new::<State>(display),
             _single_pixel: SinglePixelBufferState::new::<State>(display),
             _pointer_gestures: PointerGesturesState::new::<State>(display),
+            _pointer_constraints: PointerConstraintsState::new::<State>(display),
+            _relative_pointer: RelativePointerManagerState::new::<State>(display),
             session_lock: SessionLockManagerState::new::<State, _>(display, is_user),
             idle_notifier: IdleNotifierState::new(display, events),
             _idle_inhibit: IdleInhibitManagerState::new::<State>(display),

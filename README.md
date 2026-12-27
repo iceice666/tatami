@@ -328,6 +328,9 @@ picture-in-picture windows open floating. The same operations move a floating wi
 size. A drag with Mod moves it without the overview, and a drag with Mod and the right button changes
 its size.
 
+An app can hold the pointer in its window, for example a game that turns the camera with the mouse.
+The hold ends when the pointer goes to a different window, for example after `Mod+H`.
+
 A window that fills the screen hides the bar and the floating windows behind it. Dialogs that open
 later, the Launchpad, and the notifications are still in front of it. An app can also ask for the full
 screen, for example with `F11`.
