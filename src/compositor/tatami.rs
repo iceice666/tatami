@@ -95,6 +95,7 @@ use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::wayland::xdg_activation::XdgActivationState;
+use smithay::wayland::xdg_foreign::XdgForeignState;
 
 use self::agent::{Agent, is_user};
 use self::cast::Casts;
@@ -339,6 +340,8 @@ struct Protocols {
     wlr_data_control: WlrDataControlState,
     ext_data_control: ExtDataControlState,
     activation: XdgActivationState,
+    /// A dialog of a different program gets a window as its parent. The dialogs for files do this.
+    xdg_foreign: XdgForeignState,
     _outputs: OutputManagerState,
     _decoration: XdgDecorationState,
     kde_decoration: KdeDecorationState,
@@ -382,6 +385,7 @@ impl Protocols {
             wlr_data_control: wlr,
             ext_data_control: ext,
             activation: XdgActivationState::new::<State>(display),
+            xdg_foreign: XdgForeignState::new::<State>(display),
             _outputs: OutputManagerState::new_with_xdg_output::<State>(display),
             _decoration: XdgDecorationState::new::<State>(display),
             kde_decoration: KdeDecorationState::new::<State>(display, KdeMode::Server),

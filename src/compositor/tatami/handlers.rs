@@ -30,6 +30,7 @@ use smithay::wayland::compositor::{
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::fractional_scale::{FractionalScaleHandler};
 use smithay::wayland::output::OutputHandler;
+use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
 use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
 use smithay::wayland::selection::ext_data_control::{
     DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
@@ -784,6 +785,14 @@ impl BufferHandler for State {
 impl OutputHandler for State {}
 
 smithay::delegate_presentation!(State);
+
+impl XdgForeignHandler for State {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.protocols.xdg_foreign
+    }
+}
+
+smithay::delegate_xdg_foreign!(State);
 
 smithay::delegate_compositor!(State);
 smithay::delegate_cursor_shape!(State);
