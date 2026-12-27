@@ -118,8 +118,10 @@ const WORKSPACES: [&str; 2] = [HOME_WORKSPACE, SCRATCH_WORKSPACE];
 /// An output, and the workspaces on it.
 struct Screen {
     output: Output,
-    /// The corner of the output. All outputs are next to each other, from left to right.
+    /// The corner of the output.
     position: Point<f64, Logical>,
+    /// The position from the user.
+    wanted: Option<Point<i32, Logical>>,
     /// The last screen stays when the user removes its display, so the windows have a place.
     is_connected: bool,
     monitor: Monitor<Window>,
@@ -151,6 +153,19 @@ impl Screen {
     fn scale(&self) -> f64 {
         self.output.current_scale().fractional_scale()
     }
+}
+
+/// The positions from the user, if all screens have one and the screens do not overlap.
+fn wanted_positions(
+    areas: impl Iterator<Item = Option<Rectangle<f64, Logical>>>,
+) -> Option<Vec<Point<f64, Logical>>> {
+    let areas: Vec<_> = areas.collect::<Option<_>>()?;
+    let overlap = areas.iter().enumerate().any(|(index, area)| {
+        let mut others = areas[..index].iter();
+        others.any(|other| other.overlaps(*area))
+    });
+    // One screen alone is always at the corner.
+    (areas.len() > 1 && !overlap).then(|| areas.into_iter().map(|area| area.loc).collect())
 }
 
 /// What a screen shows at one time.
@@ -797,6 +812,7 @@ impl State {
                 screen.output = output;
                 screen.is_connected = true;
                 screen.shows_lock = false;
+                screen.wanted = None;
             }
             None => {
                 let mut monitor = Monitor::new(1.0, 1.0);
@@ -806,6 +822,7 @@ impl State {
                 let screen = Screen {
                     output,
                     position: Point::default(),
+                    wanted: None,
                     is_connected: true,
                     monitor,
                     lock: None,
@@ -875,13 +892,21 @@ impl State {
     /// Puts the screens next to each other after a change of a size.
     fn arrange_screens(&mut self) {
         let now = self.now();
-        let mut x = 0.0;
         // The pointer cannot go to a mirror, so it is not between the other screens.
         let mut order: Vec<_> = (0..self.screens.len()).collect();
         order.sort_by_key(|index| self.is_mirror(&self.screens[*index]));
+        let screens = self.screens.iter();
+        let screens = screens.filter(|screen| !self.is_mirror(screen));
+        let wanted = wanted_positions(screens.map(|screen| {
+            let corner = screen.wanted?.to_f64();
+            Some(Rectangle::new(corner, screen.size()))
+        }));
+        let mut wanted = wanted.unwrap_or_default().into_iter();
+        // The next screen without a position from the user is on the right of the other ones.
+        let mut x: f64 = 0.0;
         for index in order {
             let screen = &mut self.screens[index];
-            screen.position = (x, 0.0).into();
+            screen.position = wanted.next().unwrap_or_else(|| (x, 0.0).into());
             let place = screen.position.to_i32_round();
             screen
                 .output
@@ -889,7 +914,7 @@ impl State {
             let size = screen.size();
             screen.monitor.resize(size.w, size.h, now);
             // The apps get whole numbers for the positions.
-            x += size.w.ceil();
+            x = x.max(screen.position.x + size.w.ceil());
         }
         let _ = self.casts.to_bus.send(bus::Notice::DisplaysChanged);
         for index in 0..self.screens.len() {
@@ -1061,4 +1086,22 @@ fn find<'a>(
         let toplevel = window.toplevel();
         toplevel.is_some_and(|toplevel| toplevel.wl_surface() == surface)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screens_that_overlap_do_not_get_their_positions() {
+        let area = |x, y, width| Some(Rectangle::new((x, y).into(), (width, 1000.0).into()));
+        let above =
+            wanted_positions([area(0.0, 1000.0, 1500.0), area(300.0, 0.0, 1920.0)].into_iter());
+        assert_eq!(above.unwrap()[1], (300.0, 0.0).into());
+        let screens = [area(0.0, 0.0, 1500.0), area(1499.0, 0.0, 1920.0)];
+        assert_eq!(wanted_positions(screens.into_iter()), None);
+        let screens = [area(0.0, 0.0, 1500.0), None];
+        assert_eq!(wanted_positions(screens.into_iter()), None);
+        assert_eq!(wanted_positions([area(5.0, 0.0, 1500.0)].into_iter()), None);
+    }
 }

@@ -111,6 +111,8 @@ pub struct Output {
     pub resolution: Option<Resolution>,
     /// In percent.
     pub scale: Option<u32>,
+    /// The place of an enabled output. A higher scale makes it smaller.
+    pub area: Option<Region>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +218,13 @@ pub enum Command {
     SetScale {
         output: String,
         scale: u32,
+    },
+    /// Puts the corner of an output at this position. The compositor selects the positions if two
+    /// outputs overlap, or if one of them did not get a position.
+    SetPosition {
+        output: String,
+        x: i32,
+        y: i32,
     },
     /// Starts, changes, or stops the mirror.
     Mirror(Option<Mirror>),

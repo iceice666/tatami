@@ -1043,6 +1043,7 @@ mod tests {
             resolutions: vec![mode(1280), mode(1920)],
             resolution: Some(mode(1920)),
             scale: Some(150),
+            area: None,
         };
         let (monitor, logical) = describe(Display {
             output,

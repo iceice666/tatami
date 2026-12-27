@@ -177,10 +177,15 @@ MSCHAPv2.
 `tailscaled` allows only root and one selected user to change its state. To select your user, run
 `sudo tailscale set --operator=$USER`.
 
+The page "Displays" has the scale of the laptop screen, and the position, the scale, and the
+resolution of the external display. Drag the display in the picture to the correct side of the laptop
+screen, or use the buttons below it.
+
 ## External display
 
 When you connect a display for the first time, it shows only the wallpaper, and a menu opens. Tatami
-remembers the mode, the resolution, and the scale of each display. It uses them again the next time.
+remembers the mode, the position, the resolution, and the scale of each display. It uses them again
+the next time.
 
 | Mode | Function |
 |---|---|

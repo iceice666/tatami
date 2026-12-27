@@ -1,5 +1,6 @@
 //! The process that draws. It holds no state that the user can lose, so it can restart at any time.
 
+mod arrangement;
 mod bar;
 mod center;
 mod clock;
@@ -428,8 +429,13 @@ impl Shell {
                 _ => Task::none(),
             };
         };
+        let old = panel.page;
         let outcome = panel.update(message, &self.system);
         let mut tasks = Vec::new();
+        if panel.page != old {
+            let top = iced::widget::operation::RelativeOffset { x: 0.0, y: 0.0 };
+            tasks.push(iced::widget::operation::snap_to(panel_view::LIST, top));
+        }
         if let Some(key) = &outcome.focus {
             let id = panel_view::input_id(key);
             tasks.push(iced::widget::operation::focus(id));
@@ -1109,6 +1115,7 @@ mod tests {
             resolutions: Vec::new(),
             resolution: None,
             scale: None,
+            area: None,
         });
         // The menu is on the laptop screen.
         projection.ask_on = Some("eDP-1".into());

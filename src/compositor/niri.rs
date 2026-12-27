@@ -5,15 +5,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use niri_ipc::socket::{SOCKET_PATH_ENV, Socket};
 use niri_ipc::state::{EventStreamState, EventStreamStatePart};
 use niri_ipc::{
-    Action, ConfiguredMode, ModeToSet, OutputAction, Reply, Request, Response, ScaleToSet,
-    SizeChange, WorkspaceReferenceArg,
+    Action, ConfiguredMode, ConfiguredPosition, ModeToSet, OutputAction, PositionToSet, Reply,
+    Request, Response, ScaleToSet, SizeChange, WorkspaceReferenceArg,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 use super::wl_mirror::WlMirror;
-use super::{Command, Compositor, Output, Resolution, Snapshot, Window, Workspace};
+use super::{Command, Compositor, Output, Region, Resolution, Snapshot, Window, Workspace};
 
 pub struct Niri {
     socket: PathBuf,
@@ -126,6 +126,12 @@ fn output(output: niri_ipc::Output) -> Output {
             .current_mode
             .and_then(|mode| resolutions.get(mode).copied()),
         enabled: output.logical.is_some(),
+        area: output.logical.map(|logical| Region {
+            x: logical.x,
+            y: logical.y,
+            width: logical.width as i32,
+            height: logical.height as i32,
+        }),
         scale: output
             .logical
             .map(|logical| (logical.scale * 100.0).round() as u32),
@@ -152,6 +158,10 @@ fn requests(command: Command) -> Vec<Request> {
         Command::SetScale { output, scale } => {
             let scale = ScaleToSet::Specific(f64::from(scale) / 100.0);
             (output, OutputAction::Scale { scale })
+        }
+        Command::SetPosition { output, x, y } => {
+            let position = PositionToSet::Specific(ConfiguredPosition { x, y });
+            (output, OutputAction::Position { position })
         }
         command => return actions(command).into_iter().map(Request::Action).collect(),
     };
@@ -243,6 +253,7 @@ fn actions(command: Command) -> Vec<Action> {
         Command::EnableOutput { .. }
         | Command::SetResolution { .. }
         | Command::SetScale { .. }
+        | Command::SetPosition { .. }
         | Command::Mirror(_)
         | Command::Agent { .. } => {
             unreachable!("these commands are not actions")

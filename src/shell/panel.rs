@@ -12,10 +12,11 @@ use iced::keyboard::{Modifiers, key};
 use iced::widget::image;
 use iced::window::Id;
 
+use super::arrangement::Arrangement;
 use super::clock;
 use super::icons::Icon;
 use crate::compositor::Resolution;
-use crate::projection::{Mode, ProjectionControl, SCALES};
+use crate::projection::{Display, Mode, Position, Projection, ProjectionControl, SCALES, Side};
 use crate::system::audio::{Device, Level, Target};
 use crate::system::images;
 use crate::system::media::{Player, PlayerCommand};
@@ -42,7 +43,7 @@ pub enum Page {
     Sound,
     Power,
     Projection,
-    Resolution,
+    Displays,
     Notifications,
     Calendar,
     Session,
@@ -57,18 +58,10 @@ impl Page {
             Self::Sound => "Sound",
             Self::Power => "Power",
             Self::Projection => "External display",
-            Self::Resolution => "Resolution and scale",
+            Self::Displays => "Displays",
             Self::Notifications => "Notifications",
             Self::Calendar => "Calendar",
             Self::Session => "Session",
-        }
-    }
-
-    fn parent(self) -> Option<Self> {
-        match self {
-            Self::Home => None,
-            Self::Resolution => Some(Self::Projection),
-            _ => Some(Self::Home),
         }
     }
 }
@@ -114,6 +107,10 @@ pub enum Key {
     ProjectorSound,
     Resolution(u16, u16, u32),
     Scale(u32),
+    LaptopScale(u32),
+    Side(Side),
+    /// The picture of the screens.
+    Arrangement,
     /// Runs the default action, or shows all of the text.
     Notification(u32),
     CloseNotification(u32),
@@ -176,6 +173,7 @@ pub enum Row {
     Error(String),
     Player(Player),
     Month(clock::Month),
+    Arrangement(Arrangement),
 }
 
 impl Cell {
@@ -220,6 +218,8 @@ pub enum Message {
     Activate(Key),
     Slide(Key, u8),
     Edit(Key, String),
+    /// The user moved the display in the picture.
+    Place(Position),
     /// The answer of the core to a control.
     Reply(Key, Result<(), String>),
     /// One second passed.
@@ -250,6 +250,8 @@ pub struct Panel {
     pub page: Page,
     /// The page that the user opened. The panel closes when the user goes back from it.
     pub first: Page,
+    /// The pages between the first one and this one.
+    before: Vec<Page>,
     pub focus: Option<Key>,
     /// The controls that the system did not confirm until now.
     pending: HashSet<Key>,
@@ -267,6 +269,8 @@ pub struct Panel {
     month: i32,
     /// The action that the user must confirm with a second press.
     confirm: Option<SessionAction>,
+    /// The new place of the display, until the core confirms it.
+    position: Option<Position>,
 }
 
 impl Panel {
@@ -275,6 +279,7 @@ impl Panel {
             window,
             page: first,
             first,
+            before: Vec::new(),
             focus: None,
             pending: HashSet::new(),
             errors: HashMap::new(),
@@ -286,6 +291,7 @@ impl Panel {
             seconds: 0,
             month: 0,
             confirm: None,
+            position: None,
         }
     }
 
@@ -339,6 +345,18 @@ impl Panel {
                 self.focus = Some(key);
                 Outcome::default()
             }
+            Message::Place(position) => {
+                if !self.pending.insert(Key::Arrangement) {
+                    return Outcome::default();
+                }
+                self.position = Some(position);
+                self.errors.remove(&Key::Arrangement);
+                let control = Control::Projection(ProjectionControl::Position(position));
+                Outcome {
+                    controls: vec![(Some(Key::Arrangement), control)],
+                    ..Outcome::default()
+                }
+            }
             Message::Reply(key, result) => self.reply(key, result, system),
             Message::Tick => {
                 self.seconds += 1;
@@ -381,18 +399,17 @@ impl Panel {
     }
 
     fn open(&mut self, page: Page, system: &System) -> Outcome {
+        self.before.push(self.page);
+        self.show(page, Key::Back, system)
+    }
+
+    /// `focus` is the cell for the keyboard, if the user uses it.
+    fn show(&mut self, page: Page, focus: Key, system: &System) -> Outcome {
         let mut outcome = Outcome::default();
         outcome
             .controls
             .extend(self.closing().map(|control| (None, control)));
-        // The keyboard stays on the cell that opened the page.
-        self.focus = self
-            .focus
-            .take()
-            .map(|_| match page.parent() == Some(self.page) {
-                true => Key::Back,
-                false => Key::Open(self.page),
-            });
+        self.focus = self.focus.take().map(|_| focus);
         self.page = page;
         self.more = None;
         // This also removes the password.
@@ -413,12 +430,13 @@ impl Panel {
         if self.more.take().is_some() {
             return Outcome::default();
         }
-        match self.page.parent() {
-            Some(page) if self.page != self.first => {
+        match self.before.pop() {
+            Some(page) => {
                 self.focus.get_or_insert(Key::Back);
-                self.open(page, system)
+                // The keyboard goes to the cell that opened the page.
+                self.show(page, Key::Open(self.page), system)
             }
-            _ => self.close(),
+            None => self.close(),
         }
     }
 
@@ -550,6 +568,9 @@ impl Panel {
 
     fn reply(&mut self, key: Key, result: Result<(), String>, system: &System) -> Outcome {
         self.pending.remove(&key);
+        if key == Key::Arrangement {
+            self.position = None;
+        }
         if let Some((percent, true)) = self.sliders.remove(&key) {
             return self.slide(key, percent, system);
         }
@@ -781,6 +802,11 @@ impl Panel {
                 }))
             }
             Key::Scale(scale) => Control::Projection(ProjectionControl::Scale(*scale)),
+            Key::LaptopScale(scale) => Control::Projection(ProjectionControl::LaptopScale(*scale)),
+            Key::Side(side) => Control::Projection(ProjectionControl::Position(Position {
+                side: *side,
+                offset: 0,
+            })),
             Key::Notification(id) => Control::Notification(NotificationControl::Invoke {
                 id: *id,
                 key: "default".into(),
@@ -799,6 +825,7 @@ impl Panel {
             }),
             Key::Session(action) => Control::Session(*action),
             Key::Back
+            | Key::Arrangement
             | Key::Month(_)
             | Key::Today
             | Key::Label(_)
@@ -827,7 +854,7 @@ impl Panel {
             Page::Sound => self.sound(system, &mut rows),
             Page::Power => power(system, &mut rows),
             Page::Projection => projection(system, &mut rows),
-            Page::Resolution => resolution(system, &mut rows),
+            Page::Displays => self.displays(system, &mut rows),
             Page::Notifications => self.notifications(system, &mut rows),
             Page::Calendar => self.calendar(&mut rows),
             Page::Session => self.session(system, &mut rows),
@@ -845,6 +872,13 @@ impl Panel {
                     .filter_map(|cell| self.errors.get(&cell.key))
                     .map(|error| Row::Error(error.clone()))
                     .collect(),
+                Row::Arrangement(_) => {
+                    let error = self.errors.get(&Key::Arrangement);
+                    error
+                        .map(|error| Row::Error(error.clone()))
+                        .into_iter()
+                        .collect()
+                }
                 _ => Vec::new(),
             };
             result.push(row);
@@ -982,11 +1016,77 @@ impl Panel {
                 .detail(mode);
             rows.push(Row::Cells(vec![item]));
         }
+        if let Some(laptop) = &system.projection.laptop {
+            let scale = laptop
+                .scale
+                .map(|scale| format!("Laptop screen: {scale} %"));
+            let item = Cell::new(Key::Open(Page::Displays), Kind::Item, "Displays")
+                .icon(Icon::Laptop)
+                .detail(scale.unwrap_or_default());
+            rows.push(Row::Cells(vec![item]));
+        }
         rows.push(Row::Cells(vec![
             Cell::new(Key::Open(Page::Session), Kind::Item, "Session")
                 .icon(Icon::Shutdown)
                 .detail("Lock, restart, shut down"),
         ]));
+    }
+
+    fn displays(&self, system: &System, rows: &mut Vec<Row>) {
+        let Projection {
+            laptop,
+            display,
+            mode,
+            ..
+        } = &system.projection;
+        let area = |display: &Option<Display>| display.as_ref()?.area;
+        if let (Some(place), Some(other)) = (area(laptop), area(display))
+            && *mode == Some(Mode::Extend)
+        {
+            let (laptop, external) = ((place.width, place.height), (other.width, other.height));
+            let corner = (other.x - place.x, other.y - place.y);
+            let position = self.position;
+            let position = position.unwrap_or_else(|| Position::nearest(laptop, external, corner));
+            rows.push(Row::Arrangement(Arrangement {
+                laptop,
+                external,
+                position,
+                name: display
+                    .as_ref()
+                    .map(|one| one.name.clone())
+                    .unwrap_or_default(),
+            }));
+            let sides = Side::ALL.map(|side| {
+                Cell::new(Key::Side(side), Kind::Button, side.name()).on(position.side == side)
+            });
+            rows.push(Row::Cells(sides.to_vec()));
+        }
+        if let Some(laptop) = laptop.as_ref().filter(|laptop| laptop.area.is_some()) {
+            rows.push(Row::Heading("Scale of the laptop screen".into()));
+            rows.push(scales(laptop.scale, Key::LaptopScale));
+        }
+        let Some(display) = display.as_ref().filter(|display| display.area.is_some()) else {
+            return;
+        };
+        rows.push(Row::Heading(format!("Scale of {}", display.name)));
+        rows.push(scales(display.scale, Key::Scale));
+        rows.push(Row::Heading(format!("Resolution of {}", display.name)));
+        for resolution in best_resolutions(&display.resolutions, display.resolution) {
+            let Resolution {
+                width,
+                height,
+                refresh,
+            } = resolution;
+            rows.push(Row::Cells(vec![
+                Cell::new(
+                    Key::Resolution(width, height, refresh),
+                    Kind::Item,
+                    size(resolution),
+                )
+                .detail(format!("{} Hz", (refresh + 500) / 1000))
+                .on(display.resolution == Some(resolution)),
+            ]));
+        }
     }
 
     /// The notifications of each app. The app with the newest notification is first.
@@ -1524,9 +1624,9 @@ fn projection(system: &System, rows: &mut Vec<Row>) {
         ]));
     }
     let mut cell = Cell::new(
-        Key::Open(Page::Resolution),
+        Key::Open(Page::Displays),
         Kind::Item,
-        Page::Resolution.title(),
+        "Position, scale, and resolution",
     )
     .icon(Icon::Display);
     if let (Some(resolution), Some(scale)) = (display.resolution, display.scale) {
@@ -1535,34 +1635,16 @@ fn projection(system: &System, rows: &mut Vec<Row>) {
     rows.push(Row::Cells(vec![cell]));
 }
 
-fn resolution(system: &System, rows: &mut Vec<Row>) {
-    let Some(display) = &system.projection.display else {
-        rows.push(Row::Text("There is no external display.".into()));
-        return;
-    };
-    rows.push(Row::Heading("Scale".into()));
-    let scales = SCALES.iter().map(|scale| {
-        Cell::new(Key::Scale(*scale), Kind::Button, format!("{scale} %"))
-            .on(display.scale == Some(*scale))
+/// The buttons for the scale. The current scale also has one if it is an unusual value.
+fn scales(current: Option<u32>, key: fn(u32) -> Key) -> Row {
+    let mut scales = SCALES.to_vec();
+    scales.extend(current);
+    scales.sort_unstable();
+    scales.dedup();
+    let cells = scales.into_iter().map(|scale| {
+        Cell::new(key(scale), Kind::Button, format!("{scale} %")).on(current == Some(scale))
     });
-    rows.push(Row::Cells(scales.collect()));
-    rows.push(Row::Heading("Resolution".into()));
-    for resolution in best_resolutions(&display.resolutions, display.resolution) {
-        let Resolution {
-            width,
-            height,
-            refresh,
-        } = resolution;
-        rows.push(Row::Cells(vec![
-            Cell::new(
-                Key::Resolution(width, height, refresh),
-                Kind::Item,
-                size(resolution),
-            )
-            .detail(format!("{} Hz", (refresh + 500) / 1000))
-            .on(display.resolution == Some(resolution)),
-        ]));
-    }
+    Row::Cells(cells.collect())
 }
 
 /// One entry for each size: the current one, or the one with the highest refresh rate.
@@ -1652,6 +1734,7 @@ fn login(form: &Form) -> Login {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compositor::Region;
     use crate::projection::{Display, Projection};
     use crate::system::audio::Audio;
     use crate::system::bluetooth::{self, Bluetooth};
@@ -1709,7 +1792,9 @@ mod tests {
 
     fn panel(page: Page) -> Panel {
         let mut panel = Panel::new(Id::unique(), Page::Home);
-        panel.open(page, &system());
+        if page != Page::Home {
+            panel.open(page, &system());
+        }
         panel
     }
 
@@ -1884,6 +1969,7 @@ mod tests {
                 resolutions: Vec::new(),
                 resolution: None,
                 scale: None,
+                area: None,
             }),
             ..Projection::default()
         };
@@ -1898,6 +1984,64 @@ mod tests {
         let mut panel = Panel::new(Id::unique(), Page::Projection);
         assert!(panel.update(Message::Activate(Key::Region), &system).close);
         assert!(press(&mut panel, key::Named::Escape, &system).close);
+    }
+
+    #[test]
+    fn the_page_for_the_displays_has_the_connected_ones() {
+        let display = |x, scale| Display {
+            output: "x".into(),
+            name: "Projector".into(),
+            resolutions: Vec::new(),
+            resolution: None,
+            scale: Some(scale),
+            area: Some(Region {
+                x,
+                y: 0,
+                width: 1000,
+                height: 800,
+            }),
+        };
+        let mut system = System::default();
+        system.projection.laptop = Some(display(1000, 140));
+        let mut panel = Panel::new(Id::unique(), Page::Home);
+        panel.update(Message::Activate(Key::Open(Page::Displays)), &system);
+        let scales = panel.cells(&system)[1].clone();
+        let scale = scales.iter().find(|cell| cell.on).unwrap();
+        assert_eq!(
+            (scale.key.clone(), scales.len()),
+            (Key::LaptopScale(140), 6)
+        );
+
+        system.projection.display = Some(display(0, 100));
+        system.projection.mode = Some(Mode::Extend);
+        let place = |panel: &Panel| {
+            let rows = panel.rows(&system).into_iter();
+            let mut rows = rows.filter_map(|row| match row {
+                Row::Arrangement(arrangement) => Some(arrangement.position.side),
+                _ => None,
+            });
+            rows.next()
+        };
+        assert_eq!(place(&panel), Some(Side::Left));
+        let below = Position {
+            side: Side::Below,
+            offset: 0,
+        };
+        let outcome = panel.update(Message::Place(below), &system);
+        assert_eq!(outcome.controls.len(), 1);
+        assert_eq!(place(&panel), Some(Side::Below));
+        let reply = Message::Reply(Key::Arrangement, Err("no".into()));
+        panel.update(reply, &system);
+        assert_eq!(place(&panel), Some(Side::Left));
+        let error = Row::Error("no".into());
+        assert!(panel.rows(&system).contains(&error));
+
+        // Each page goes back to the page that opened it.
+        let mut panel = Panel::new(Id::unique(), Page::Projection);
+        panel.update(Message::Activate(Key::Open(Page::Displays)), &system);
+        press(&mut panel, key::Named::Escape, &system);
+        assert_eq!(panel.page, Page::Projection);
+        assert_eq!(panel.focus, Some(Key::Open(Page::Displays)));
     }
 
     #[test]

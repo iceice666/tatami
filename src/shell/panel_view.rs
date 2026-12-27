@@ -6,6 +6,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Border, Color, Element, Length, Padding};
 
+use super::arrangement;
 use super::clock::Month;
 use super::icons::{Icon, picture};
 use super::panel::{Cell, Key, Kind, Message, Page, Panel, Row};
@@ -113,6 +114,7 @@ fn view_row<'a>(content: Row, panel: &'a Panel, theme: Theme) -> Element<'a, Mes
         Row::Player(player) => view_player(&player, panel.cover(&player), theme),
         Row::Cells(cells) => view_cells(cells, panel, theme),
         Row::Month(month) => view_month(&month, theme),
+        Row::Arrangement(screens) => arrangement::view(screens, theme, Message::Place),
     }
 }
 

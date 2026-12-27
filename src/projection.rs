@@ -22,6 +22,8 @@ pub const SCALES: [u32; 5] = [100, 125, 150, 175, 200];
 /// niri has no event if a disabled output disappears.
 const POLL: Duration = Duration::from_secs(2);
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The length of the edge that both screens have, in logical pixels.
+const MIN_SHARED: i32 = 100;
 const NO_MIRROR: &str = "The display does not mirror the laptop screen";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -52,6 +54,7 @@ impl Mode {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Projection {
+    pub laptop: Option<Display>,
     /// The external display. `None` if there is none, or if this computer is not a laptop.
     pub display: Option<Display>,
     /// `None` until the user selects a mode for a new display.
@@ -76,6 +79,8 @@ pub struct Display {
     pub resolution: Option<Resolution>,
     /// In percent.
     pub scale: Option<u32>,
+    /// `None` if the display is off.
+    pub area: Option<Region>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +95,79 @@ pub enum ProjectionControl {
     Sound(bool),
     Resolution(Resolution),
     Scale(u32),
+    LaptopScale(u32),
+    Position(Position),
+}
+
+/// The side of the laptop screen where the external display is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Side {
+    Left,
+    Right,
+    Above,
+    Below,
+}
+
+impl Side {
+    pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Above, Self::Below];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Above => "Above",
+            Self::Below => "Below",
+        }
+    }
+}
+
+/// The place of the external display. It is always next to the laptop screen, so that the pointer
+/// can go there. A new scale or resolution does not change this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Position {
+    pub side: Side,
+    /// The distance between the top edges, or between the left edges if one is above the other.
+    pub offset: i32,
+}
+
+impl Position {
+    /// The corner of the display, if the corner of the laptop screen is at 0.
+    pub fn corner(self, laptop: (i32, i32), display: (i32, i32)) -> (i32, i32) {
+        let limit = |laptop: i32, display: i32| {
+            let shared = MIN_SHARED.min(laptop).min(display);
+            self.offset.clamp(shared - display, laptop - shared)
+        };
+        match self.side {
+            Side::Left => (-display.0, limit(laptop.1, display.1)),
+            Side::Right => (laptop.0, limit(laptop.1, display.1)),
+            Side::Above => (limit(laptop.0, display.0), -display.1),
+            Side::Below => (limit(laptop.0, display.0), laptop.1),
+        }
+    }
+
+    /// The possible place that is nearest to this corner of the display.
+    pub fn nearest(laptop: (i32, i32), display: (i32, i32), corner: (i32, i32)) -> Self {
+        let positions = Side::ALL.map(|side| {
+            let (offset, laptop, display) = match side {
+                Side::Left | Side::Right => (corner.1, laptop.1, display.1),
+                Side::Above | Side::Below => (corner.0, laptop.0, display.0),
+            };
+            // The edges or the centers of the screens are on one line if they almost are.
+            let mut lines = [0, laptop - display, (laptop - display) / 2].into_iter();
+            let line = lines.find(|line| (offset - line).abs() * 12 < laptop);
+            Self {
+                side,
+                offset: line.unwrap_or(offset),
+            }
+        });
+        let distance = |position: &Self| {
+            let (x, y) = position.corner(laptop, display);
+            let (x, y) = (i64::from(x - corner.0), i64::from(y - corner.1));
+            x * x + y * y
+        };
+        let nearest = positions.into_iter().min_by_key(distance);
+        nearest.expect("there are four sides")
+    }
 }
 
 /// The last settings of each display.
@@ -101,6 +179,7 @@ struct Settings {
     mode: Option<Mode>,
     resolution: Option<Resolution>,
     scale: Option<u32>,
+    position: Option<Position>,
 }
 
 struct Call {
@@ -175,6 +254,7 @@ struct Projector<C> {
     events: broadcast::Sender<Event>,
     path: PathBuf,
     saved: Saved,
+    laptop: Option<Output>,
     external: Option<Output>,
     before: Option<Before>,
     mirror: Option<Mirror>,
@@ -255,6 +335,7 @@ impl<C: Compositor> Projector<C> {
             events,
             path,
             saved,
+            laptop: None,
             external: None,
             before: None,
             mirror: None,
@@ -283,14 +364,24 @@ impl<C: Compositor> Projector<C> {
 
     /// Compares the connected displays with the last state.
     async fn refresh(&mut self) {
+        let is_start = self.laptop.is_none();
         let outputs = match self.compositor.outputs().await {
+            Ok(outputs) if is_start => self.restore_laptop(outputs).await,
+            outputs => outputs,
+        };
+        let outputs = match outputs {
             Ok(outputs) => outputs,
             Err(error) => {
                 tracing::warn!("cannot read the outputs: {error:#}");
                 return;
             }
         };
-        let has_laptop = outputs.iter().any(Output::is_laptop);
+        let laptop = outputs.iter().find(|output| output.is_laptop());
+        let has_laptop = laptop.is_some();
+        if self.laptop.as_ref() != laptop {
+            self.laptop = laptop.cloned();
+            self.publish();
+        }
         let mut others = outputs.iter().filter(|output| !output.is_laptop());
         let old = self.external.as_ref().map(identity);
         // Continue with the same display if there are more than one.
@@ -316,15 +407,36 @@ impl<C: Compositor> Projector<C> {
         }
     }
 
+    /// Sets the last scale of the laptop screen. Returns the new state of the outputs.
+    async fn restore_laptop(&self, outputs: Vec<Output>) -> Result<Vec<Output>> {
+        let laptop = outputs.iter().find(|output| output.is_laptop());
+        let scale = laptop.and_then(|laptop| {
+            let scale = self.saved.get(&identity(laptop))?.scale?;
+            (laptop.scale != Some(scale)).then(|| (laptop.name.clone(), scale))
+        });
+        let Some((output, scale)) = scale else {
+            return Ok(outputs);
+        };
+        let command = Command::SetScale { output, scale };
+        self.compositor.run(command).await?;
+        self.compositor.outputs().await
+    }
+
     fn publish(&self) {
-        let display = self.external.as_ref().map(|output| Display {
+        let describe = |output: &Output| Display {
             output: output.name.clone(),
             name: name(output),
             resolutions: output.resolutions.clone(),
             resolution: output.resolution,
             scale: output.scale,
+            area: output.area,
+        };
+        let laptop = self.laptop.as_ref().map(describe);
+        let display = self.external.as_ref().map(describe);
+        self.update(|projection| {
+            projection.laptop = laptop;
+            projection.display = display;
         });
-        self.update(|projection| projection.display = display);
     }
 
     async fn connected(&mut self) {
@@ -391,7 +503,12 @@ impl<C: Compositor> Projector<C> {
         }
         self.restore_sound().await;
         self.before = None;
-        self.update(|projection| *projection = Projection::default());
+        self.update(|projection| {
+            *projection = Projection {
+                laptop: projection.laptop.take(),
+                ..Projection::default()
+            };
+        });
     }
 
     /// Uses the sound device from the time before the display, if it still exists.
@@ -414,13 +531,24 @@ impl<C: Compositor> Projector<C> {
         if let ProjectionControl::Presentation(on) = control {
             return self.set_presentation(on).await;
         }
-        if self.external.is_none() {
-            bail!("There is no external display");
+        if let ProjectionControl::LaptopScale(scale) = control {
+            let laptop = self.laptop.clone();
+            let laptop = laptop.context("This computer has no laptop screen")?;
+            let output = laptop.name.clone();
+            let command = Command::SetScale { output, scale };
+            self.compositor.run(command).await?;
+            self.save(&laptop, |settings| settings.scale = Some(scale));
+            self.arrange().await?;
+            self.refresh().await;
+            return Ok(());
         }
+        let external = self.external.clone();
+        let external = external.context("There is no external display")?;
         match control {
             ProjectionControl::Mode(mode) => {
                 self.set_mode(mode).await?;
-                self.save(|settings| settings.mode = Some(mode));
+                self.save(&external, |settings| settings.mode = Some(mode));
+                self.refresh().await;
             }
             ProjectionControl::Region(_) => {
                 self.change_mirror(|mirror| mirror.region = region).await?;
@@ -445,15 +573,24 @@ impl<C: Compositor> Projector<C> {
             ProjectionControl::Sound(false) => self.restore_sound().await,
             ProjectionControl::Resolution(resolution) => {
                 self.set_resolution(resolution).await?;
-                self.save(|settings| settings.resolution = Some(resolution));
+                self.save(&external, |settings| {
+                    settings.resolution = Some(resolution);
+                });
+                self.arrange().await?;
                 self.refresh().await;
             }
             ProjectionControl::Scale(scale) => {
                 self.set_scale(scale).await?;
-                self.save(|settings| settings.scale = Some(scale));
+                self.save(&external, |settings| settings.scale = Some(scale));
+                self.arrange().await?;
                 self.refresh().await;
             }
-            ProjectionControl::Presentation(_) => {}
+            ProjectionControl::Position(position) => {
+                self.save(&external, |settings| settings.position = Some(position));
+                self.arrange().await?;
+                self.refresh().await;
+            }
+            ProjectionControl::Presentation(_) | ProjectionControl::LaptopScale(_) => {}
         }
         Ok(())
     }
@@ -491,6 +628,36 @@ impl<C: Compositor> Projector<C> {
         {
             self.update(|projection| projection.mode = Some(Mode::Extend));
             return Err(error);
+        }
+        self.arrange().await
+    }
+
+    /// Puts the display at the place that the user selected. This is also necessary after a screen
+    /// got a different size.
+    async fn arrange(&self) -> Result<()> {
+        let (Some(laptop), Some(external)) = (&self.laptop, &self.external) else {
+            return Ok(());
+        };
+        let settings = self.saved.get(&identity(external));
+        let position = settings.and_then(|settings| settings.position);
+        let Some(position) = position.filter(|_| self.state().mode == Some(Mode::Extend)) else {
+            return Ok(());
+        };
+        let outputs = self.compositor.outputs().await?;
+        let size = |output: &Output| {
+            let output = outputs.iter().find(|other| other.name == output.name)?;
+            output.area.map(|area| (area.width, area.height))
+        };
+        let (Some(laptop_size), Some(external_size)) = (size(laptop), size(external)) else {
+            return Ok(());
+        };
+        let (x, y) = position.corner(laptop_size, external_size);
+        // Some apps have problems with negative positions.
+        let (left, top) = (x.min(0), y.min(0));
+        for (output, x, y) in [(laptop, -left, -top), (external, x - left, y - top)] {
+            let output = output.name.clone();
+            let command = Command::SetPosition { output, x, y };
+            self.compositor.run(command).await?;
         }
         Ok(())
     }
@@ -583,6 +750,9 @@ impl<C: Compositor> Projector<C> {
                 projection.mode = Some(Mode::Extend);
             }
         });
+        if let Err(error) = self.arrange().await {
+            tracing::warn!("cannot arrange the screens: {error:#}");
+        }
         self.show(OsdKind::Info, "The mirror stopped".into(), None)
             .await;
     }
@@ -618,11 +788,8 @@ impl<C: Compositor> Projector<C> {
         Ok(())
     }
 
-    fn save(&mut self, change: impl FnOnce(&mut Settings)) {
-        let Some(external) = &self.external else {
-            return;
-        };
-        change(self.saved.entry(identity(external)).or_default());
+    fn save(&mut self, output: &Output, change: impl FnOnce(&mut Settings)) {
+        change(self.saved.entry(identity(output)).or_default());
         if let Err(error) = self.write() {
             tracing::warn!("cannot save {}: {error:#}", self.path.display());
         }
@@ -715,7 +882,16 @@ mod tests {
                     find(&mut outputs, &output).unwrap().resolution = Some(resolution);
                 }
                 Command::SetScale { output, scale } => {
-                    find(&mut outputs, &output).unwrap().scale = Some(scale);
+                    let output = find(&mut outputs, &output).unwrap();
+                    output.scale = Some(scale);
+                    let area = output.area.as_mut().unwrap();
+                    area.width = 192_000 / scale as i32;
+                    area.height = 108_000 / scale as i32;
+                }
+                Command::SetPosition { output, x, y } => {
+                    let area = &mut find(&mut outputs, &output).unwrap().area;
+                    let area = area.as_mut().unwrap();
+                    (area.x, area.y) = (x, y);
                 }
                 Command::Mirror(mirror) => *self.1.lock().unwrap() = mirror,
                 _ => unreachable!(),
@@ -751,6 +927,12 @@ mod tests {
                 resolutions: vec![FULL_HD],
                 resolution: None,
                 scale: Some(100),
+                area: Some(Region {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                }),
             });
         }
 
@@ -789,7 +971,8 @@ mod tests {
     async fn a_new_display_waits_for_the_user() {
         let mut test = test();
         test.projector.refresh().await;
-        assert_eq!(test.projector.state(), Projection::default());
+        assert_eq!(test.projector.state().display, None);
+        assert_eq!(test.projector.state().laptop.unwrap().output, "eDP-1");
         assert!(test.received.try_recv().is_err());
 
         test.screens.connect("HDMI-A-1", "1");
@@ -823,7 +1006,8 @@ mod tests {
         test.screens.disconnect("HDMI-A-1");
         test.projector.refresh().await;
         assert_eq!(test.screens.enabled(), ["eDP-1"]);
-        assert_eq!(test.projector.state(), Projection::default());
+        assert_eq!(test.projector.state().display, None);
+        assert_eq!(test.projector.state().mode, None);
 
         // The same display on a different connector, after a restart of the core.
         test.screens.connect("DP-2", "1");
@@ -841,6 +1025,82 @@ mod tests {
         let outputs = test.screens.outputs().await.unwrap();
         assert_eq!(outputs[1].scale, Some(150));
         assert_eq!(outputs[1].resolution, Some(FULL_HD));
+    }
+
+    #[test]
+    fn the_display_is_always_next_to_the_laptop() {
+        let (laptop, display) = ((1500, 1000), (1920, 1080));
+        let nearest = |corner| {
+            let position = Position::nearest(laptop, display, corner);
+            (position.side, position.offset)
+        };
+        assert_eq!(nearest((1600, 30)), (Side::Right, 0));
+        assert_eq!(nearest((1600, -300)), (Side::Right, -300));
+        // The bottom edges are on one line.
+        assert_eq!(nearest((-2000, -100)), (Side::Left, -80));
+        // The centers are on one line.
+        assert_eq!(nearest((-190, -1300)), (Side::Above, -210));
+        assert_eq!(nearest((700, 900)), (Side::Below, 700));
+
+        let corner = |side, offset| Position { side, offset }.corner(laptop, display);
+        assert_eq!(corner(Side::Left, 40), (-1920, 40));
+        // The screens share a part of an edge.
+        assert_eq!(corner(Side::Right, 5000), (1500, 900));
+        assert_eq!(corner(Side::Above, -5000), (-1820, -1080));
+    }
+
+    #[tokio::test]
+    async fn the_position_stays_after_a_new_scale() {
+        let mut test = test();
+        test.screens.connect("HDMI-A-1", "1");
+        test.projector.refresh().await;
+        let corners = |test: &Test| {
+            let outputs = test.screens.0.lock().unwrap();
+            let areas = outputs.iter().map(|output| output.area.unwrap());
+            areas.map(|area| (area.x, area.y)).collect::<Vec<_>>()
+        };
+        let above = Position {
+            side: Side::Above,
+            offset: 0,
+        };
+        for control in [
+            ProjectionControl::Mode(Mode::Extend),
+            ProjectionControl::Position(above),
+        ] {
+            test.projector.run(control, None).await.unwrap();
+        }
+        assert_eq!(corners(&test), [(0, 1080), (0, 0)]);
+        let scale = ProjectionControl::Scale(200);
+        test.projector.run(scale, None).await.unwrap();
+        assert_eq!(corners(&test), [(0, 540), (0, 0)]);
+        let left = Position {
+            side: Side::Left,
+            offset: 0,
+        };
+        for control in [
+            ProjectionControl::Position(left),
+            ProjectionControl::LaptopScale(150),
+        ] {
+            test.projector.run(control, None).await.unwrap();
+        }
+        assert_eq!(corners(&test), [(960, 0), (0, 0)]);
+        let state = test.projector.state();
+        assert_eq!(state.laptop.unwrap().scale, Some(150));
+        assert_eq!(state.display.unwrap().area.unwrap().width, 960);
+
+        // The settings come back after a restart.
+        test.screens.0.lock().unwrap().clear();
+        test.screens.connect("eDP-1", "");
+        test.screens.connect("DP-1", "1");
+        let mut projector = Projector::new(
+            test.screens.clone(),
+            Services::without_tasks(State::default()),
+            test.projector.events.clone(),
+            test.projector.path.clone(),
+        );
+        projector.refresh().await;
+        assert_eq!(corners(&test), [(960, 0), (0, 0)]);
+        assert_eq!(projector.state().laptop.unwrap().scale, Some(150));
     }
 
     #[tokio::test]

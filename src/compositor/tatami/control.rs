@@ -20,7 +20,7 @@ use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 use super::agent::{self, Task};
 use super::{Backend, State};
 use crate::compositor::remote::{Reply, Request, line};
-use crate::compositor::{self, Command, Resolution, Snapshot};
+use crate::compositor::{self, Command, Region, Resolution, Snapshot};
 
 /// The socket file. It goes away together with this value.
 pub struct Socket {
@@ -233,7 +233,18 @@ impl State {
 
     pub fn outputs(&self) -> Vec<compositor::Output> {
         let screens = self.screens.iter().filter(|screen| screen.is_connected);
-        let outputs = screens.map(|screen| describe(&screen.output, true));
+        let outputs = screens.map(|screen| {
+            let (position, size) = (screen.position.to_i32_round(), screen.size());
+            compositor::Output {
+                area: Some(Region {
+                    x: position.x,
+                    y: position.y,
+                    width: size.w.ceil() as i32,
+                    height: size.h.ceil() as i32,
+                }),
+                ..describe(&screen.output, true)
+            }
+        });
         let mut outputs: Vec<_> = outputs.collect();
         if let Backend::Tty(tty) = &self.backend {
             outputs.extend(tty.disabled().map(|(output, on)| describe(output, on)));
@@ -333,6 +344,13 @@ impl State {
             Command::SetResolution { output, resolution } => {
                 self.set_resolution(&output, resolution)?;
             }
+            Command::SetPosition { output, x, y } => {
+                let mut screens = self.screens.iter_mut();
+                let screen = screens.find(|screen| screen.output.name() == output);
+                let screen = screen.context("The display is not connected")?;
+                screen.wanted = Some((x, y).into());
+                self.arrange_screens();
+            }
             Command::Mirror(mirror) => self.show_mirror(mirror)?,
             Command::Agent { agent, action } => self.control_agent(agent, action)?,
         }
@@ -353,6 +371,7 @@ fn describe(output: &Output, enabled: bool) -> compositor::Output {
         resolutions: output.modes().into_iter().map(resolution_of).collect(),
         resolution: output.current_mode().map(resolution_of),
         scale: Some((scale * 100.0).round() as u32),
+        area: None,
     }
 }
 
