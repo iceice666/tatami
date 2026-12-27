@@ -4,7 +4,8 @@ use iced::widget::{Button, button, column, container, row, scrollable, space, te
 use iced::window::Id;
 use iced::{Border, Color, Element, Font, Length};
 use iced_exwlshell::reexport::{
-    Anchor, KeyboardInteractivity, Layer, LayerSize, NewLayerShellSettings, OutputOption,
+    Anchor, BlurOption, KeyboardInteractivity, Layer, LayerSize, NewLayerShellSettings,
+    OutputOption,
 };
 
 use super::view::BOLD;
@@ -64,6 +65,7 @@ impl Question {
                 .clone()
                 .map_or(OutputOption::Active, OutputOption::OutputName),
             namespace: Some("tatami-envrc".into()),
+            blur_option: BlurOption::FullRegion,
             ..Default::default()
         }
     }

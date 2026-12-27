@@ -4,6 +4,7 @@
 
 mod agent;
 mod attention;
+mod blur;
 mod bus;
 mod cast;
 mod control;
@@ -56,7 +57,7 @@ use smithay::reexports::wayland_server::backend::{ClientData, ClientId, Disconne
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
 use smithay::utils::{
-    Clock, Logical, Monotonic, Point, Rectangle, SERIAL_COUNTER, Size, Transform,
+    Clock, Logical, Monotonic, Physical, Point, Rectangle, SERIAL_COUNTER, Size, Transform,
 };
 use smithay::wayland::compositor::{
     CompositorClientState, CompositorState, SurfaceData, send_surface_state,
@@ -74,6 +75,7 @@ use smithay::wayland::selection::ext_data_control::DataControlState as ExtDataCo
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::selection::wlr_data_control::DataControlState as WlrDataControlState;
 use smithay::wayland::session_lock::{LockSurface, SessionLockManagerState};
+use smithay::wayland::background_effect::BackgroundEffectState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::wlr_layer::{Layer, WlrLayerShellState};
 use smithay::wayland::shell::xdg::XdgShellState;
@@ -141,6 +143,13 @@ impl Screen {
         Rectangle::new(self.position, self.size())
     }
 
+    /// The size in pixels, after the rotation of the screen.
+    fn pixels(&self) -> Size<i32, Physical> {
+        let size = self.output.current_mode().map(|mode| mode.size);
+        let transform = self.output.current_transform();
+        transform.transform_size(size.unwrap_or_default())
+    }
+
     /// The bars are behind a window that fills the screen.
     fn front_layers(&self) -> &'static [Layer] {
         if self.monitor.is_filled() {
@@ -191,6 +200,8 @@ struct Scene {
     mark: Option<Rect>,
     /// Whether the next frame is different.
     moves: bool,
+    /// The size of the screen.
+    size: Size<i32, Physical>,
     /// The position of the pointer on this screen.
     pointer: Option<Point<f64, Logical>>,
     /// The image of the content that the user drags between apps, and its corner.
@@ -324,6 +335,8 @@ struct Protocols {
     _outputs: OutputManagerState,
     _decoration: XdgDecorationState,
     kde_decoration: KdeDecorationState,
+    /// The shell asks for a blur behind its panels with this protocol.
+    _background_effect: BackgroundEffectState,
     _viewporter: ViewporterState,
     _fractional_scale: FractionalScaleManagerState,
     _cursor_shape: CursorShapeManagerState,
@@ -360,6 +373,7 @@ impl Protocols {
             _outputs: OutputManagerState::new_with_xdg_output::<State>(display),
             _decoration: XdgDecorationState::new::<State>(display),
             kde_decoration: KdeDecorationState::new::<State>(display, KdeMode::Server),
+            _background_effect: BackgroundEffectState::new::<State>(display),
             _viewporter: ViewporterState::new::<State>(display),
             _fractional_scale: FractionalScaleManagerState::new::<State>(display),
             _cursor_shape: CursorShapeManagerState::new::<State>(display),
@@ -975,6 +989,7 @@ impl State {
                 zoom: 1.0,
                 mark: None,
                 moves: false,
+                size: screen.pixels(),
                 pointer,
                 drag_image: None,
                 scale: screen.scale(),
@@ -993,6 +1008,7 @@ impl State {
             zoom: screen.monitor.zoom(now),
             mark: screen.monitor.mark(now),
             moves,
+            size: screen.pixels(),
             pointer,
             drag_image,
             scale: screen.scale(),

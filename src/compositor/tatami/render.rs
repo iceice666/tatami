@@ -1,6 +1,7 @@
 //! The parts of the picture on a screen. The first part is in front of the others.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use anyhow::{Context, Result};
 use smithay::backend::egl::EGLDevice;
@@ -23,6 +24,7 @@ use smithay::utils::{Physical, Point, Rectangle};
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufState};
 
 use super::agent::View;
+use super::blur::{Blurs, Glass};
 use super::cursor::Cursor;
 use super::layer::LayerPlace;
 use super::monitor::{Placement, Rect};
@@ -42,6 +44,7 @@ smithay::backend::renderer::element::render_elements! {
     Line = SolidColorRenderElement,
     Image = MemoryRenderBufferRenderElement<GlesRenderer>,
     Mirror = TextureRenderElement<GlesTexture>,
+    Glass = Glass,
 }
 
 /// The IDs of the four lines around a window. The renderer uses them to find changes.
@@ -63,6 +66,7 @@ pub struct Shapes {
     mark: Option<Id>,
     /// The background of each agent, and the lines around it.
     agents: HashMap<u64, (Id, Ring)>,
+    blurs: Blurs,
 }
 
 /// How much of the dragged window hides the things behind it.
@@ -113,8 +117,11 @@ pub fn parts(
         add_popups_of(&mut parts, renderer, surface, corner, scale, 1.0);
         add_surface(&mut parts, renderer, surface, corner, corner, scale, 1.0);
     }
+    // The surfaces that can have a blur behind them, with the positions of their parts.
+    let mut panes = Vec::new();
     for place in &scene.front {
-        add_layer(&mut parts, renderer, place, Point::default(), scale, 1.0);
+        let own = add_layer(&mut parts, renderer, place, Point::default(), scale, 1.0);
+        panes.push((place.surface.wl_surface().clone(), own));
     }
     for place in &scene.placements {
         add_popups(&mut parts, renderer, place, scale);
@@ -163,6 +170,9 @@ pub fn parts(
         let id = shapes.rows.entry(*row).or_insert_with(Id::new).clone();
         add_rect(&mut parts, id, *rect, scale, color(theme.ground));
     }
+    let background = background(scene, theme);
+    let blurs = &mut shapes.blurs;
+    blurs.add(&mut parts, renderer, panes, background, scene.size, scale);
     parts
 }
 
@@ -358,7 +368,8 @@ fn add_surface(
     }));
 }
 
-/// `origin` is the corner of the screen, or of a workspace in the overview.
+/// `origin` is the corner of the screen, or of a workspace in the overview. The result has the
+/// positions of the parts of the surface without its menus.
 fn add_layer(
     parts: &mut Vec<Part>,
     renderer: &mut GlesRenderer,
@@ -366,11 +377,13 @@ fn add_layer(
     origin: Point<i32, Physical>,
     scale: f64,
     zoom: f64,
-) {
+) -> Range<usize> {
     let surface = place.surface.wl_surface();
     let corner = origin + place.corner.to_f64().to_physical_precise_round(scale);
     add_popups_of(parts, renderer, surface, corner, scale, zoom);
+    let start = parts.len();
     add_surface(parts, renderer, surface, corner, origin, scale, zoom);
+    start..parts.len()
 }
 
 /// A window can be larger than its tile until the app draws the new size. A floating window can also

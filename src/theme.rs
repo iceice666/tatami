@@ -9,10 +9,10 @@ use crate::config::config_dir;
 const TINT: Color = Color::from_rgb8(0xa1, 0xca, 0xfd);
 /// How much of the tint the glass gets, from 0 to 1.
 const STRENGTH: f32 = 0.45;
-/// How opaque the glass is. The compositor cannot blur the things behind a surface yet, so the
-/// values are large. With a blur, 0.69 and 0.85 are sufficient.
-const THIN: f32 = 0.8;
-const THICK: f32 = 0.94;
+/// How opaque the glass is. The compositor blurs the things behind the glass, so the text stays
+/// easy to read with these values.
+const THIN: f32 = 0.69;
+const THICK: f32 = 0.85;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {

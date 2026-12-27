@@ -656,6 +656,7 @@ impl Shell {
                 keyboard_interactivity: KeyboardInteractivity::None,
                 output_option: OutputOption::OutputName(output.clone()),
                 namespace: Some("tatami-bar".into()),
+                blur_option: BlurOption::FullRegion,
                 ..Default::default()
             };
             self.bar_windows.push((window, output));
@@ -847,6 +848,7 @@ impl Shell {
                     keyboard_interactivity: KeyboardInteractivity::None,
                     output_option: OutputOption::Active,
                     namespace: Some("tatami-notifications".into()),
+                    blur_option: BlurOption::FullRegion,
                     ..Default::default()
                 };
                 Task::done(Message::NewLayerShell {
@@ -1244,6 +1246,7 @@ fn full_layer(output: Option<String>, name: &str) -> NewLayerShellSettings {
         keyboard_interactivity: KeyboardInteractivity::Exclusive,
         output_option: output.map_or(OutputOption::Active, OutputOption::OutputName),
         namespace: Some(name.into()),
+        blur_option: BlurOption::FullRegion,
         ..Default::default()
     }
 }
@@ -1263,7 +1266,7 @@ fn layer(output: Option<String>) -> NewLayerShellSettings {
         output_option: output.map_or(OutputOption::Active, OutputOption::OutputName),
         events_transparent: true,
         namespace: Some("tatami-osd".into()),
-        ..Default::default()
+        blur_option: BlurOption::FullRegion,
     }
 }
 
