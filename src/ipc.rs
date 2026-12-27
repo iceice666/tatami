@@ -1,5 +1,6 @@
 //! The protocol between the core and its clients: one JSON value in each line, on a Unix socket.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,8 @@ pub enum Request {
     Action(Action),
     /// Saves the order of the apps in the Launchpad. The core sends one `Reply`.
     SaveLayout(Layout),
+    /// The user selected this item in the launcher. The core counts this, and sends one `Reply`.
+    CountUse(String),
     /// Gives the focus to a window. The core sends one `Reply`.
     FocusWindow(u64),
     /// Shows, pauses, continues, or stops an AI agent. The core sends one `Reply`.
@@ -41,6 +44,12 @@ pub enum Event {
     Osd(Osd),
     /// Opens the Launchpad, or closes it if it is open.
     Launchpad(Launchpad),
+    /// Opens the launcher, or closes it if it is open.
+    Launcher(Launcher),
+    /// Shows the recipes of a justfile in the launcher, or closes them.
+    Recipes(Recipes),
+    /// Asks for the name of a workspace in the launcher, or closes the question.
+    Rename(Rename),
     AskEnvrc(AskEnvrc),
     /// Opens the history of the clipboard, or closes it if it is open.
     Clipboard(Clipboard),
@@ -65,6 +74,44 @@ pub struct Launchpad {
     pub projects: Vec<Project>,
     /// The output that has the focus.
     pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Launcher {
+    pub apps: Vec<App>,
+    /// The window with the most recent focus is the first one. The focused window is not here.
+    pub windows: Vec<OpenWindow>,
+    pub projects: Vec<Project>,
+    pub uses: Uses,
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recipes {
+    pub justfile: PathBuf,
+    /// The name and the description of each recipe, in the order of the file.
+    pub recipes: Vec<(String, String)>,
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rename {
+    pub workspace: u64,
+    /// The current name, or an empty text.
+    pub name: String,
+    pub output: Option<String>,
+}
+
+/// How often the user selected each item in the launcher.
+pub type Uses = BTreeMap<String, u32>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenWindow {
+    pub id: u64,
+    pub title: String,
+    /// The name of its app, and of its project.
+    pub detail: String,
+    pub icon: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

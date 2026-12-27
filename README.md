@@ -4,9 +4,9 @@ Tatami is a personal desktop environment in one Rust binary. It runs on
 [niri](https://github.com/niri-wm/niri).
 
 These parts are implemented: the bar with the system tray, the notifications, the core, the message
-that shows the project after each workspace switch, the Launchpad, the control center, the control of
-the displays, the history of the clipboard, the question for the password, the lock screen, the
-login screen, and a screen for AI agents.
+that shows the project after each workspace switch, the launcher, the Launchpad, the control center,
+the control of the displays, the history of the clipboard, the question for the password, the lock
+screen, the login screen, and a screen for AI agents.
 
 ## Processes
 
@@ -38,15 +38,15 @@ because all Ghostty windows are in one process.
 
 | Key | Action |
 |---|---|
-| Mod+Space | Opens or closes the Launchpad. |
+| Mod+Space | Opens or closes the launcher. |
 | Mod+A | Opens or closes the control center. |
 | Mod+P | Opens or closes the menu for an external display. |
 | Mod+T | Opens a terminal in the project directory. |
-| Alt+N | Changes the name of the workspace. |
+| Alt+N | Asks for a new name of the workspace. An empty text removes the name. |
 | Mod+Enter | Goes to a window that needs you. |
 | Mod+Shift+V | Opens or closes the history of the clipboard. |
 | Alt+G | Shows or hides lazygit. Hidden windows are on the workspace `scratch`. |
-| Alt+J | Shows the `just` recipes in fuzzel, and runs the selected recipe. |
+| Alt+J | Shows the `just` recipes of the project in the launcher, and runs the selected recipe. |
 | The keys for volume, microphone, media, and brightness | Change the setting, and show the new level. They also work when the screen is locked. |
 
 lazygit and `just` start with `direnv exec`. If an action is not possible, Tatami shows the reason.
@@ -96,7 +96,27 @@ your user can read this file.
 
 Tatami can show notifications only if no other notification service runs.
 
+## Launcher
+
+`Mod+Space` opens a list with a search field. It finds apps, open windows, the projects in `~/code`,
+and commands of Tatami, for example "Lock" or "Clipboard history". The items that you use most are at
+the top.
+
+| Input | Function |
+|---|---|
+| Type a text | Searches all items. |
+| Up, Down, Tab, Shift+Tab, Ctrl+N, Ctrl+P, PageUp, PageDown | Selects an item. |
+| Enter, or a click | Opens the item. If an app already has a window, this goes to the window. |
+| Shift+Enter | Opens a new window of the app. |
+| Esc, or a click outside the list | Closes the launcher. |
+
+"Log out", "Hibernate", "Restart", and "Shut down" need a second press of `Enter`. The number of uses
+is in `~/.local/state/tatami/launcher.json`.
+
 ## Launchpad
+
+Bring four fingers together on the touchpad to open the Launchpad. You can also select it in the
+launcher, or run `tatami ctl launchpad`.
 
 Page 0 has the repositories in `~/code` and their worktrees. The other pages have the apps. The
 Launchpad opens on the first page of apps.
@@ -263,7 +283,8 @@ niri. You do not need to log out of niri:
 | Make the window fill the screen, or put it back | | `Mod+Shift+M` |
 | Lock the session | | `Mod+Alt+L` |
 | Turn off the screens until the next input | | `Mod+Alt+P` |
-| Open the Launchpad | Four fingers that come together | `Mod+Space` |
+| Open the Launchpad | Four fingers that come together | |
+| Open the launcher | | `Mod+Space` |
 | Take a screenshot of an area | | `Print` |
 | Take a screenshot of the screen | | `Ctrl+Print` |
 | Take a screenshot of the window | | `Alt+Print` |
@@ -421,7 +442,7 @@ workspace "scratch"
 include "tatami.kdl"
 ```
 
-`ghostty`, `lazygit`, `just`, `direnv`, `fuzzel`, `cliphist`, `wl-copy`, `wl-mirror`, and `slurp`
+`ghostty`, `lazygit`, `just`, `direnv`, `cliphist`, `wl-copy`, `wl-mirror`, and `slurp`
 must be in the `PATH` of the systemd user session. Only the mirror in niri needs `wl-mirror`. The
 compositor also uses `grim`, `swappy`, and `xwayland-satellite`. The icons come from the icon theme
 Papirus.

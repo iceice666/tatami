@@ -1,16 +1,18 @@
-//! The Launchpad, and the rules that open an app.
+//! The Launchpad, the launcher, and the rules that open an app.
 
-use std::path::Path;
+use std::cmp::Reverse;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use freedesktop_desktop_entry::DesktopEntry;
 
-use super::{Context, TERMINAL_APP_ID, check_envrc, program, terminal};
+use super::{Context, LAZYGIT_APP_ID_PREFIX, TERMINAL_APP_ID, check_envrc, program, terminal};
 use crate::apps;
-use crate::compositor::{Command, Compositor};
-use crate::config::state_dir;
-use crate::ipc::{self, Event};
+use crate::compositor::{Command, Compositor, Window};
+use crate::config::{save_json, state_dir};
+use crate::ipc::{self, Event, OpenWindow, Uses};
 use crate::layout::Layout;
+use crate::place::Place;
 use crate::projects;
 
 pub fn launchpad(context: &Context) -> Result<()> {
@@ -26,6 +28,68 @@ pub fn launchpad(context: &Context) -> Result<()> {
         projects: projects::list(&context.code_dir()),
         output: context.output(),
     }))
+}
+
+pub fn launcher(context: &Context) -> Result<()> {
+    let snapshot = &context.snapshot;
+    let apps = apps::list();
+    let window = |window: &Window| {
+        let app_id = window.app_id.as_deref().unwrap_or_default();
+        let app = apps.iter().find(|app| app.id.eq_ignore_ascii_case(app_id));
+        let mut workspaces = snapshot.workspaces.iter();
+        let workspace = workspaces.find(|workspace| window.workspace == Some(workspace.id));
+        let name = workspace.and_then(|workspace| workspace.name.as_deref());
+        let place = match Place::from_workspace_name(name, &context.home) {
+            Place::Checkout(checkout) => Some(format!("{} · {}", checkout.repo, checkout.branch)),
+            Place::Named { name, .. } => Some(name),
+            Place::Unbound => workspace.map(|one| format!("Workspace {}", one.index)),
+        };
+        let app = app.map_or(app_id, |app| &app.name).to_owned();
+        OpenWindow {
+            id: window.id,
+            title: window.title.clone(),
+            detail: [Some(app), place]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · "),
+            icon: apps::window_icon(app_id),
+        }
+    };
+    // A different action shows the windows of lazygit.
+    let is_lazygit = |window: &Window| {
+        let app_id = window.app_id.as_deref();
+        app_id.is_some_and(|app_id| app_id.starts_with(LAZYGIT_APP_ID_PREFIX))
+    };
+    let windows = snapshot.windows.iter();
+    let windows = windows.filter(|window| !window.focused && !is_lazygit(window));
+    let mut windows: Vec<_> = windows.collect();
+    windows.sort_by_key(|window| Reverse(window.focused_at));
+    let windows = windows.into_iter().map(window).collect();
+    context.send(Event::Launcher(ipc::Launcher {
+        windows,
+        apps,
+        projects: projects::list(&context.code_dir()),
+        uses: load_uses(&context.home),
+        output: context.output(),
+    }))
+}
+
+fn load_uses(home: &Path) -> Uses {
+    let text = std::fs::read(uses_path(home)).unwrap_or_default();
+    // Without this file, only the order of the items is different.
+    serde_json::from_slice(&text).unwrap_or_default()
+}
+
+fn uses_path(home: &Path) -> PathBuf {
+    state_dir(home).join("launcher.json")
+}
+
+pub fn count_use(home: &Path, item: String) -> Result<()> {
+    let mut uses = load_uses(home);
+    let count = uses.entry(item).or_default();
+    *count = count.saturating_add(1);
+    save_json(&uses_path(home), &uses)
 }
 
 /// Opens an app. If the app already has a window, this goes to the window instead, unless the app

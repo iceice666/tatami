@@ -1227,7 +1227,7 @@ mod tests {
         );
         assert_eq!(overview_key(&logo, Keysym::Left), None);
         let space = core_key(&logo, false, Keysym::space);
-        assert_eq!(space, Some(Key::Core(Action::Launchpad)));
+        assert_eq!(space, Some(Key::Core(Action::Launcher)));
         assert_eq!(core_key(&logo, true, Keysym::space), None);
         assert!(core_key(&ModifiersState::default(), false, Keysym::XF86_AudioMute).is_some());
         assert_eq!(core_key(&ModifiersState::default(), false, Keysym::a), None);

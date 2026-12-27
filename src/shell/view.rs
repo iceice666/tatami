@@ -481,7 +481,7 @@ fn app_icon<'a>(app: &App, size: f32, theme: Theme) -> Element<'a, Message> {
 }
 
 /// An icon with the first letter of the name.
-fn letter<'a>(name: &str, size: f32, theme: Theme) -> Element<'a, Message> {
+pub fn letter<'a, Message: 'a>(name: &str, size: f32, theme: Theme) -> Element<'a, Message> {
     let letter: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
     container(
         text(letter)

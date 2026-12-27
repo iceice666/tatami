@@ -14,8 +14,8 @@ struct Bind {
 const BINDS: &[Bind] = &[
     Bind {
         key: "Mod+Space",
-        title: "Open Launchpad",
-        action: Action::Launchpad,
+        title: "Open launcher",
+        action: Action::Launcher,
     },
     Bind {
         key: "Mod+T",
@@ -169,6 +169,7 @@ fn subcommand(action: &Action) -> &'static str {
         Action::Rename => "rename",
         Action::Clipboard => "clipboard",
         Action::Launchpad => "launchpad",
+        Action::Launcher => "launcher",
         Action::ControlCenter => "control-center",
         Action::Projection => "projection",
         Action::Attention => "attention",

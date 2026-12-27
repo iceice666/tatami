@@ -9,6 +9,7 @@ mod clock;
 mod envrc;
 mod geometry;
 mod icons;
+mod launcher;
 mod launchpad;
 mod menu;
 mod panel;
@@ -40,6 +41,7 @@ use tokio::net::UnixStream;
 use self::authentication::Dialog;
 use self::clipboard::Clipboard;
 use self::envrc::Question;
+use self::launcher::Launcher;
 use self::launchpad::Launchpad;
 use self::menu::Menu;
 use self::panel::{Page, Panel};
@@ -80,6 +82,7 @@ pub fn run() -> Result<()> {
                 Subscription::run(events).map(Message::Core),
                 iced::window::close_events().map(Message::Closed),
                 iced::event::listen_with(launchpad_input),
+                iced::event::listen_with(launcher_input),
                 iced::event::listen_with(panel_input),
                 iced::event::listen_with(menu_input),
                 iced::event::listen_with(clipboard_input),
@@ -110,6 +113,7 @@ struct Shell {
     theme: Theme,
     warm_up: Option<OpenOsd>,
     launchpad: Option<Launchpad>,
+    launcher: Option<Launcher>,
     question: Option<Question>,
     clipboard: Option<Clipboard>,
     dialog: Option<Dialog>,
@@ -150,6 +154,7 @@ enum Message {
     WarmedUp,
     Closed(Id),
     Launchpad(Id, launchpad::Message),
+    Launcher(Id, launcher::Message),
     Panel(Id, panel::Message),
     Clipboard(Id, clipboard::Message),
     ClipboardOpened(Id),
@@ -276,6 +281,20 @@ impl Shell {
                 Some(clipboard) => iced::window::close(clipboard.window),
                 None => self.open_clipboard(data),
             },
+            Message::Core(Event::Launcher(data)) => {
+                let output = data.output.clone();
+                let launcher = Launcher::search(Id::unique(), data, &self.system);
+                self.open_launcher(launcher, output)
+            }
+            Message::Core(Event::Recipes(data)) => {
+                let output = data.output.clone();
+                self.open_launcher(Launcher::recipes(Id::unique(), data), output)
+            }
+            Message::Core(Event::Rename(data)) => {
+                let output = data.output.clone();
+                self.open_launcher(Launcher::rename(Id::unique(), data), output)
+            }
+            Message::Launcher(window, message) => self.update_launcher(window, message),
             Message::DialogOpened(window)
                 if self.dialog.as_ref().is_some_and(|one| one.window == window) =>
             {
@@ -343,6 +362,7 @@ impl Shell {
                 self.question.take_if(|question| question.window == id);
                 self.dialog.take_if(|dialog| dialog.window == id);
                 self.clipboard.take_if(|clipboard| clipboard.window == id);
+                self.launcher.take_if(|launcher| launcher.window == id);
                 self.black.take_if(|(window, _)| *window == id);
                 self.popup_window.take_if(|(window, _)| *window == id);
                 self.bar_windows.retain(|(window, _)| *window != id);
@@ -363,7 +383,8 @@ impl Shell {
     fn close_all(&mut self) -> Task<Message> {
         let launchpad = self.launchpad.take().map(|launchpad| launchpad.window);
         let clipboard = self.clipboard.take().map(|clipboard| clipboard.window);
-        let windows = launchpad.into_iter().chain(clipboard);
+        let launcher = self.launcher.take().map(|launcher| launcher.window);
+        let windows = launchpad.into_iter().chain(clipboard).chain(launcher);
         let close = Task::batch(windows.map(iced::window::close));
         Task::batch([self.close_panel(), self.close_menu(), close])
     }
@@ -392,6 +413,47 @@ impl Shell {
             }
             (None, None) => Task::none(),
         }
+    }
+
+    /// Opens this launcher, or closes the open one if it has the same content.
+    fn open_launcher(&mut self, launcher: Launcher, output: Option<String>) -> Task<Message> {
+        let old = self.launcher.as_ref().map(|launcher| &launcher.content);
+        let is_open = old == Some(&launcher.content);
+        let close = self.close_all();
+        if is_open {
+            return close;
+        }
+        self.theme = Theme::load();
+        let open = Task::done(Message::NewLayerShell {
+            settings: full_layer(output, "tatami-launcher"),
+            id: launcher.window,
+        });
+        self.launcher = Some(launcher);
+        Task::batch([close, open])
+    }
+
+    fn update_launcher(&mut self, window: Id, message: launcher::Message) -> Task<Message> {
+        let launcher = self.launcher.as_mut();
+        let Some(launcher) = launcher.filter(|launcher| launcher.window == window) else {
+            return Task::none();
+        };
+        let outcome = launcher.update(message);
+        let requests = Task::batch(outcome.requests.into_iter().map(send));
+        if outcome.close {
+            self.launcher = None;
+            return Task::batch([iced::window::close(window), requests]);
+        }
+        let focus = match outcome.focus {
+            // A new text replaces the old name of a workspace.
+            true => iced::widget::operation::focus(launcher::SEARCH)
+                .chain(iced::widget::operation::select_all(launcher::SEARCH)),
+            false => Task::none(),
+        };
+        let scroll = outcome.scroll.map_or_else(Task::none, |y| {
+            let offset = iced::widget::operation::AbsoluteOffset { x: 0.0, y };
+            iced::widget::operation::scroll_to(launcher::LIST, offset)
+        });
+        Task::batch([focus, scroll])
     }
 
     fn open_clipboard(&mut self, data: ipc::Clipboard) -> Task<Message> {
@@ -899,6 +961,13 @@ impl Shell {
                 .view(question, self.theme)
                 .map(move |message| Message::Dialog(window, message));
         }
+        if let Some(launcher) = &self.launcher
+            && launcher.window == window
+        {
+            return launcher
+                .view(self.theme)
+                .map(move |message| Message::Launcher(window, message));
+        }
         if let Some(clipboard) = &self.clipboard
             && clipboard.window == window
         {
@@ -1080,6 +1149,24 @@ fn menu_input(event: iced::Event, _: iced::event::Status, window: Id) -> Option<
         }
         _ => None,
     }
+}
+
+/// The launcher handles the keys and the movement of the mouse directly. The search field also gets
+/// these events.
+fn launcher_input(event: iced::Event, _: iced::event::Status, window: Id) -> Option<Message> {
+    use launcher::Message as Input;
+    let input = match event {
+        iced::Event::Window(
+            iced::window::Event::Opened { size, .. } | iced::window::Event::Resized(size),
+        ) => Input::Opened(size),
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            Input::Key(key, modifiers)
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => Input::KeyReleased(key),
+        iced::Event::Mouse(mouse::Event::CursorMoved { position }) => Input::Moved(position),
+        _ => return None,
+    };
+    Some(Message::Launcher(window, input))
 }
 
 /// The clipboard handles the keys directly. The search field also gets these events.

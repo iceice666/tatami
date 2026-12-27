@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::lock;
 
@@ -55,6 +56,15 @@ impl Config {
             Self::default()
         })
     }
+}
+
+/// Writes a file. A crash during the write does not destroy the old file.
+pub fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let dir = path.parent().context("the path has no directory")?;
+    std::fs::create_dir_all(dir)?;
+    let new = path.with_extension("json.new");
+    std::fs::write(&new, serde_json::to_string_pretty(value)?)?;
+    std::fs::rename(new, path).with_context(|| format!("cannot write {}", path.display()))
 }
 
 pub fn config_dir(home: &Path) -> PathBuf {

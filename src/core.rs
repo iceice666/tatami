@@ -10,7 +10,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::action::{self, Action};
+use crate::action::{self, Action, launch};
 use crate::apps;
 use crate::bar::{self, Bars};
 use crate::compositor::niri::Niri;
@@ -100,6 +100,10 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
                 Request::Action(action) => core.start(action, reply),
                 Request::SaveLayout(layout) => {
                     let _ = reply.send(core.save(&layout));
+                }
+                Request::CountUse(item) => {
+                    let result = launch::count_use(&core.home, item);
+                    let _ = reply.send(result.map_err(|error| format!("{error:#}")));
                 }
                 Request::Control(Control::Session(SessionAction::Lock)) => {
                     let command = Command::Spawn(Config::load(&core.home).lock().unwrap_or_default());

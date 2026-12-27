@@ -6,8 +6,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
+
+use crate::config::save_json;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layout {
@@ -44,12 +46,7 @@ impl Layout {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let dir = path.parent().context("the path has no directory")?;
-        std::fs::create_dir_all(dir)?;
-        // A crash during the write must not destroy the old file.
-        let new = path.with_extension("json.new");
-        std::fs::write(&new, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(new, path).with_context(|| format!("cannot write {}", path.display()))
+        save_json(path, self)
     }
 
     /// Adds the new apps at the end. Returns whether there were new apps.

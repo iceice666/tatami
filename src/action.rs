@@ -39,8 +39,15 @@ pub enum Action {
     Lazygit,
     /// Select a just recipe of the project and run it
     Just,
+    /// Run a recipe. Only the shell uses this action.
+    #[command(skip)]
+    RunRecipe { justfile: PathBuf, recipe: String },
     /// Change the name of the workspace
     Rename,
+    /// Give a workspace this name. An empty name removes the old one. Only the shell uses this
+    /// action.
+    #[command(skip)]
+    SetName { workspace: u64, name: String },
     /// Open or close the history of the clipboard
     Clipboard,
     /// Copy an old entry of the clipboard again. Only the shell uses this action and the next two.
@@ -57,6 +64,8 @@ pub enum Action {
     },
     /// Open or close the Launchpad
     Launchpad,
+    /// Open or close the launcher: a search for apps, windows, projects, and commands
+    Launcher,
     /// Open an app, or go to its window
     Launch {
         /// The desktop ID, for example org.gnome.Nautilus
@@ -154,8 +163,17 @@ pub async fn run(action: Action, context: &Context, compositor: &impl Compositor
         Action::Terminal => terminal(context, compositor).await,
         Action::ScreensOff => compositor.run(Command::TurnOffScreens).await,
         Action::Lazygit => lazygit(context, compositor).await,
-        Action::Just => just(context, compositor).await,
-        Action::Rename => rename(context, compositor).await,
+        Action::Just => just(context).await,
+        Action::RunRecipe { justfile, recipe } => run_recipe(&justfile, recipe, compositor).await,
+        Action::Rename => rename(context),
+        Action::SetName { workspace, name } => {
+            let name = name.trim().to_owned();
+            let command = match name.is_empty() {
+                true => Command::UnnameWorkspace(workspace),
+                false => Command::NameWorkspace { workspace, name },
+            };
+            compositor.run(command).await
+        }
         Action::Clipboard => clipboard(context).await,
         Action::CopyClip { id } => copy_clip(id, compositor).await,
         Action::RemoveClip { id } => remove_clip(id).await,
@@ -165,6 +183,7 @@ pub async fn run(action: Action, context: &Context, compositor: &impl Compositor
         }
         Action::Cwd { path } => bind(&path, context, compositor).await,
         Action::Launchpad => launch::launchpad(context),
+        Action::Launcher => launch::launcher(context),
         Action::Launch { id, new_window } => {
             launch::launch(&id, new_window, context, compositor).await
         }
@@ -291,7 +310,8 @@ fn lazygit_app_id(root: &Path) -> String {
     format!("{LAZYGIT_APP_ID_PREFIX}repo{hash:016x}")
 }
 
-async fn just(context: &Context, compositor: &impl Compositor) -> Result<()> {
+/// Shows the recipes of the project in the launcher.
+async fn just(context: &Context) -> Result<()> {
     let place = context.place();
     let Some(dir) = place.dir() else {
         match place {
@@ -317,9 +337,6 @@ async fn just(context: &Context, compositor: &impl Compositor) -> Result<()> {
             justfile.display()
         );
     }
-    let just_dir = justfile
-        .parent()
-        .context("the justfile has no parent directory")?;
 
     // The JSON object is sorted by name. The summary has the order of the file.
     let order = output(
@@ -329,14 +346,19 @@ async fn just(context: &Context, compositor: &impl Compositor) -> Result<()> {
             .args(["--summary", "--unsorted"]),
     )
     .await?;
-    let menu = dump.menu(&order);
-    if menu.is_empty() {
-        bail!("The justfile has no public recipes");
-    }
-    let Some(recipe) = select("Just: ", &menu).await? else {
-        return Ok(());
-    };
+    let recipes = dump.public(&order);
+    ensure!(!recipes.is_empty(), "The justfile has no public recipes");
+    context.send(Event::Recipes(ipc::Recipes {
+        justfile,
+        recipes,
+        output: context.output(),
+    }))
+}
 
+async fn run_recipe(justfile: &Path, recipe: String, compositor: &impl Compositor) -> Result<()> {
+    let just_dir = justfile
+        .parent()
+        .context("the justfile has no parent directory")?;
     check_envrc(just_dir).await?;
     let command = vec![
         program("ghostty")?,
@@ -347,7 +369,7 @@ async fn just(context: &Context, compositor: &impl Compositor) -> Result<()> {
         program("direnv")?,
         "exec".into(),
         just_dir.display().to_string(),
-        just,
+        program("just")?,
         "--justfile".into(),
         justfile.display().to_string(),
         "--working-directory".into(),
@@ -371,33 +393,26 @@ struct Recipe {
 }
 
 impl Dump {
-    /// One line for each public recipe: the name, a tab, and the description.
-    fn menu(&self, order: &str) -> String {
-        order
-            .split_whitespace()
-            .filter_map(|name| Some((name, self.recipes.get(name)?)))
+    /// The name and the description of each public recipe.
+    fn public(&self, order: &str) -> Vec<(String, String)> {
+        let recipes = order.split_whitespace();
+        let recipes = recipes.filter_map(|name| Some((name, self.recipes.get(name)?)));
+        recipes
             .filter(|(_, recipe)| !recipe.private)
-            .map(|(name, recipe)| format!("{name}\t{}\n", recipe.doc.as_deref().unwrap_or("")))
+            .map(|(name, recipe)| (name.to_owned(), recipe.doc.clone().unwrap_or_default()))
             .collect()
     }
 }
 
-/// Asks for a new name. The menu has the current name, and an empty text removes it.
-async fn rename(context: &Context, compositor: &impl Compositor) -> Result<()> {
+/// Asks for a new name in the launcher.
+fn rename(context: &Context) -> Result<()> {
     let workspace = context.snapshot.focused_workspace();
     let workspace = workspace.context("No workspace has the focus")?;
-    let name = workspace.name.as_deref().unwrap_or_default();
-    let Some(name) = ask("Workspace name: ", &format!("{name}\n")).await? else {
-        return Ok(());
-    };
-    let workspace = workspace.id;
-    let name = name.trim().to_owned();
-    let command = if name.is_empty() {
-        Command::UnnameWorkspace(workspace)
-    } else {
-        Command::NameWorkspace { workspace, name }
-    };
-    compositor.run(command).await
+    context.send(Event::Rename(ipc::Rename {
+        workspace: workspace.id,
+        name: workspace.name.clone().unwrap_or_default(),
+        output: context.output(),
+    }))
 }
 
 /// Shows the history of the clipboard. `cliphist` records it.
@@ -458,31 +473,6 @@ async fn remove_clip(id: u64) -> Result<()> {
     let status = child.wait().await?;
     ensure!(status.success(), "Cannot remove the entry");
     Ok(())
-}
-
-/// Shows a menu. Returns the first column of the selected line, or `None` if the user cancels.
-async fn select(prompt: &str, menu: &str) -> Result<Option<String>> {
-    let line = ask(prompt, menu).await?.unwrap_or_default();
-    let selected = line.split('\t').next().unwrap_or_default();
-    Ok((!selected.is_empty()).then(|| selected.to_owned()))
-}
-
-/// Shows a menu. Returns the selected line or the text of the user, or `None` if the user cancels.
-async fn ask(prompt: &str, menu: &str) -> Result<Option<String>> {
-    let mut child = Process::new(program("fuzzel")?)
-        .args(["--dmenu", "--no-sort", "--prompt", prompt])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("cannot start fuzzel")?;
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    stdin.write_all(menu.as_bytes()).await?;
-    drop(stdin);
-
-    let output = child.wait_with_output().await?;
-    let line = String::from_utf8_lossy(&output.stdout);
-    let line = output.status.success().then(|| line.trim_end().to_owned());
-    Ok(line)
 }
 
 /// Gives the focused workspace the name of the repository that contains `path`.
@@ -799,8 +789,24 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_empty_text_removes_the_name() {
+        let Fixture { context, _dir } = fixture(None);
+        let action = |name: &str| Action::SetName {
+            workspace: 1,
+            name: name.into(),
+        };
+        let name = Command::NameWorkspace {
+            workspace: 1,
+            name: "chat".into(),
+        };
+        assert_eq!(commands(action(" chat "), &context).await, [name]);
+        let remove = Command::UnnameWorkspace(1);
+        assert_eq!(commands(action(" "), &context).await, [remove]);
+    }
+
     #[test]
-    fn menu_has_the_order_of_the_file_and_no_private_recipes() {
+    fn recipes_have_the_order_of_the_file_and_are_public() {
         let dump: Dump = serde_json::from_str(
             r#"{"source": "/x/justfile", "recipes": {
                 "build": {"doc": "Build all", "private": false},
@@ -809,8 +815,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            dump.menu("test _help build mod::other\n"),
-            "test\t\nbuild\tBuild all\n"
+            dump.public("test _help build mod::other\n"),
+            [("test", ""), ("build", "Build all")].map(|(name, doc)| (name.into(), doc.into()))
         );
     }
 }
