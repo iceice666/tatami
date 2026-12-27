@@ -41,11 +41,19 @@ pub enum AgentState {
     WantsWindow(String),
 }
 
+impl AgentState {
+    /// Whether the input of the user goes to the screen of the agent.
+    pub fn user_has_control(&self) -> bool {
+        matches!(self, Self::Paused | Self::Waiting(_))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentAction {
     /// Goes to the workspace of the agent.
     Show,
-    Pause,
+    /// Gives the control to the user.
+    TakeControl,
     /// Gives the control back to the agent.
     Continue,
     /// Closes the apps of the agent.

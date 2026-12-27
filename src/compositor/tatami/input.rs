@@ -738,7 +738,7 @@ impl State {
             self.update_windows();
         }
         self.drag(person, position);
-        self.user_moves(person, pointer.current_location(), position);
+        self.user_moves(person, position);
         // The focus follows the mouse to a different window, if all of this window is visible.
         let last = self.window_at(pointer.current_location());
         if can_change_focus

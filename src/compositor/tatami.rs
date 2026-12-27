@@ -746,7 +746,6 @@ impl State {
                 keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
             }
         }
-        self.release_agents();
         for index in 0..self.agents.len() {
             self.update_agent(index);
         }

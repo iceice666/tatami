@@ -266,8 +266,8 @@ fn view_agent(agent: &Agent, look: Look) -> Element<'_, Message> {
         AgentState::Running => (
             "The agent works here".into(),
             Icon::Pause,
-            "Pause",
-            AgentAction::Pause,
+            "Take control",
+            AgentAction::TakeControl,
         ),
         AgentState::Paused => (
             "You have the control".into(),

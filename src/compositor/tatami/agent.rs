@@ -65,8 +65,6 @@ const FRAME: Duration = Duration::from_millis(16);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// The movement of the content for one step of the wheel.
 const WHEEL_STEP: f64 = 15.0;
-/// The pointer can move a little without a wish of the user. This is the distance in pixels.
-const SHORT_MOVEMENT: f64 = 12.0;
 /// Shift, Ctrl, Alt, and Caps Lock, on both sides of the keyboard. The numbers are from XKB.
 const MODIFIERS: [u32; 7] = [50, 62, 37, 105, 64, 108, 66];
 const BTN_LEFT: u32 = 0x110;
@@ -90,10 +88,6 @@ pub struct Agent {
     stream: UnixStream,
     pub state: AgentState,
     user_turns: u64,
-    /// The user only moved the pointer. So the agent continues when the user leaves.
-    only_moved: bool,
-    /// The movement of the user's pointer on this screen, in pixels.
-    moved: f64,
     /// The buttons that are down.
     buttons: Vec<u32>,
     /// The window that the user showed to the agent.
@@ -655,8 +649,6 @@ impl State {
             stream,
             state: AgentState::Running,
             user_turns: 0,
-            only_moved: false,
-            moved: 0.0,
             buttons: Vec::new(),
             shared: None,
             clients: Vec::new(),
@@ -912,7 +904,7 @@ impl State {
         self.redraw_agent(index);
     }
 
-    /// The agent that the user looks at. The next key or click goes to its screen.
+    /// The agent that the user looks at.
     pub fn watched_agent(&self, person: usize) -> Option<usize> {
         if self.is_locked() || self.is_overview() || self.people[person].gesture.is_some() {
             return None;
@@ -938,7 +930,7 @@ impl State {
         let (_, rect, zoom) = places.find(|(id, ..)| *id == agent.id)?;
         let position = position - screen.position;
         // A drag can go outside, and then it continues at the edge.
-        let is_drag = agent.state != AgentState::Running && !agent.buttons.is_empty();
+        let is_drag = agent.state.user_has_control() && !agent.buttons.is_empty();
         if !is_drag && !rect.contains(position.x, position.y) {
             return None;
         }
@@ -947,47 +939,26 @@ impl State {
         Some((index, (x, y).into()))
     }
 
-    /// The user does something on the screen of an agent, so the agent stops. Returns whether the
-    /// user has the control. A very short movement of the pointer has no effect.
-    fn take_control(&mut self, index: usize, movement: Option<f64>) -> bool {
-        let agent = &mut self.agents[index];
-        agent.only_moved &= movement.is_some();
-        match agent.state {
-            AgentState::Running => {}
-            AgentState::Paused | AgentState::Waiting(_) => return true,
-            AgentState::WantsWindow(_) => {
-                agent.user_turns += u64::from(movement.is_none());
-                return true;
-            }
+    /// The agent stops, and the user can use its screen. If the agent asked the user something, the
+    /// question stays.
+    fn take_control(&mut self, index: usize) {
+        if self.agents[index].state == AgentState::Running {
+            self.agents[index].user_turns += 1;
+            self.set_agent_state(index, AgentState::Paused);
         }
-        if let Some(movement) = movement {
-            agent.moved += movement;
-            if agent.moved < SHORT_MOVEMENT {
-                return false;
-            }
-        }
-        agent.only_moved = movement.is_some();
-        agent.user_turns += 1;
-        self.set_agent_state(index, AgentState::Paused);
-        true
     }
 
     /// The user moves the pointer, possibly on the screen of an agent.
-    pub fn user_moves(
-        &mut self,
-        person: usize,
-        from: Point<f64, Logical>,
-        to: Point<f64, Logical>,
-    ) {
-        if let Some((index, position)) = self.agent_at(person, to) {
-            let movement = to - from;
-            if self.take_control(index, Some(movement.x.hypot(movement.y))) {
-                self.move_agent_pointer(index, position);
-            }
+    pub fn user_moves(&mut self, person: usize, position: Point<f64, Logical>) {
+        if let Some((index, position)) = self.agent_at(person, position)
+            && self.agents[index].state.user_has_control()
+        {
+            self.move_agent_pointer(index, position);
         }
     }
 
-    /// The user presses or releases a button. Returns whether an agent gets it.
+    /// The user presses or releases a button. Returns whether this is on the screen of an agent. If
+    /// the user does not have the control, nothing happens there.
     pub fn user_clicks(
         &mut self,
         person: usize,
@@ -998,13 +969,13 @@ impl State {
         let Some((index, position)) = self.agent_at(person, position) else {
             return false;
         };
+        if !self.agents[index].state.user_has_control() {
+            return true;
+        }
         if pressed {
-            self.take_control(index, None);
             self.move_agent_pointer(index, position);
             self.agent_button(index, button, true);
-        } else if self.agents[index].state != AgentState::Running
-            && self.agents[index].buttons.contains(&button)
-        {
+        } else if self.agents[index].buttons.contains(&button) {
             self.agent_button(index, button, false);
         }
         true
@@ -1019,7 +990,9 @@ impl State {
         let Some((index, position)) = self.agent_at(person, position) else {
             return false;
         };
-        self.take_control(index, None);
+        if !self.agents[index].state.user_has_control() {
+            return true;
+        }
         self.move_agent_pointer(index, position);
         let pointer = self.agents[index].seat.get_pointer();
         let pointer = pointer.expect("each seat has a pointer");
@@ -1037,7 +1010,7 @@ impl State {
         if !pressed {
             // The user can already look at a different workspace.
             let is_down = |agent: &Agent| {
-                let is_user = agent.state != AgentState::Running;
+                let is_user = agent.state.user_has_control();
                 is_user && keyboard_of(agent).pressed_keys().contains(&code)
             };
             if let Some(index) = self.agents.iter().position(is_down) {
@@ -1054,15 +1027,12 @@ impl State {
         // A key together with Super is for Tatami. In a window, this is Alt.
         let modifiers = user.modifier_state();
         let is_for_tatami = modifiers.logo || (self.backend.is_nested() && modifiers.alt);
-        let is_modifier = MODIFIERS.contains(&code.raw());
-        let is_running = self.agents[index].state == AgentState::Running;
         if is_for_tatami
-            || (is_modifier && is_running)
+            || !self.agents[index].state.user_has_control()
             || self.layer_with_keyboard(person).is_some()
         {
             return;
         }
-        self.take_control(index, None);
         let keyboard = keyboard_of(&self.agents[index]);
         // The user can hold Shift since before.
         let held = user.pressed_keys().into_iter();
@@ -1084,36 +1054,13 @@ impl State {
         for button in self.agents[index].buttons.clone() {
             self.agent_button(index, button, false);
         }
-        let agent = &mut self.agents[index];
-        agent.moved = 0.0;
-        if state == AgentState::Running {
-            agent.only_moved = false;
-        }
-        agent.state = state;
+        self.agents[index].state = state;
         self.redraw_agent(index);
-    }
-
-    /// If the user only moved the pointer over an agent, the agent continues after the user left.
-    pub fn release_agents(&mut self) {
-        for index in 0..self.agents.len() {
-            let id = self.agents[index].id;
-            let mut screens = self.screens.iter();
-            if screens.any(|screen| screen.monitor.active_agent() == Some(id)) {
-                continue;
-            }
-            self.agents[index].moved = 0.0;
-            if self.agents[index].only_moved && self.agents[index].state == AgentState::Paused {
-                self.set_agent_state(index, AgentState::Running);
-            }
-        }
     }
 
     pub fn pause_agents(&mut self) {
         for index in 0..self.agents.len() {
-            self.agents[index].only_moved = false;
-            if self.agents[index].state == AgentState::Running {
-                self.set_agent_state(index, AgentState::Paused);
-            }
+            self.take_control(index);
         }
     }
 
@@ -1152,10 +1099,7 @@ impl State {
                 let screen = screens.position(|screen| screen.monitor.show_agent(id, now));
                 self.go_to_screen(screen.context("The agent has no workspace")?);
             }
-            AgentAction::Pause => {
-                self.agents[index].only_moved = false;
-                self.set_agent_state(index, AgentState::Paused);
-            }
+            AgentAction::TakeControl => self.take_control(index),
             AgentAction::Continue => self.set_agent_state(index, AgentState::Running),
             AgentAction::ShareWindow => self.share_window(index)?,
             // The end of the connection closes the apps.

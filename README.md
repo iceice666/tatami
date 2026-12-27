@@ -395,11 +395,14 @@ when the agent program ends.
 
 | You want to | Do this |
 |---|---|
-| Take the control | Use the mouse, the touchpad, or the keyboard in the workspace of the agent. |
-| Give the control back | Press `Mod+Enter`, or "Continue" in the bar. If you only moved the pointer, go to a different workspace. |
-| Pause all agents | Press `Mod+Shift+Esc`. |
+| Take the control | Press "Take control" in the bar. |
+| Give the control back | Press `Mod+Enter`, or "Continue" in the bar. |
+| Take the control of all agents | Press `Mod+Shift+Esc`. |
 | Go to an agent that needs you | Press `Mod+Enter`, or click "needs you" in the bar. |
 | Close the screen of the agent | Press "Stop" in the bar. |
+
+You can look at the screen of an agent and not disturb it: without the control, your mouse and your
+keyboard do nothing there. If the agent asks you to do something, you have the control immediately.
 
 While you have the control, the agent gets no pictures, so you can type a password. After that, the
 agent must first look at the screen again. An agent can also ask you to do something, for example to
