@@ -4,8 +4,8 @@ Tatami is a personal desktop environment in one Rust binary. It runs on
 [niri](https://github.com/niri-wm/niri).
 
 These parts are implemented: the bar with the system tray, the notifications, the core, the message
-that shows the project after each workspace switch, the Launchpad, the control center, and the
-control of an external display, the lock screen, and the login screen.
+that shows the project after each workspace switch, the Launchpad, the control center, the control of
+an external display, the lock screen, the login screen, and a screen for AI agents.
 
 ## Processes
 
@@ -17,6 +17,7 @@ control of an external display, the lock screen, and the login screen.
 | `tatami compositor` | Runs the compositor of Tatami, on a console or in a window. It is not complete. |
 | `tatami lock` | Locks the session. It also works in niri. |
 | `tatami login` | The login screen for greetd. |
+| `tatami mcp` | Gives an AI agent its own screen in the compositor of Tatami. |
 | `tatami niri-config` | Prints the keys and the window rule for niri. |
 
 The processes communicate on `$XDG_RUNTIME_DIR/tatami.sock`, with one JSON value in each line.
@@ -314,6 +315,58 @@ The compositor also works in a window of niri. niri uses the swipes with three f
 does not send them to a window. In the window, Mod is Alt, and two fingers do the operations: together
 with Alt, they go to a window or workspace. With Alt+Shift, they open the overview. With Alt+Ctrl,
 they change the width of the window. `Alt+J` goes to a workspace, and does not start `just`.
+
+## AI agents
+
+An AI agent can use apps on its own screen, while you use yours. The agent has its own workspace,
+pointer, and keyboard. It does not see your windows. This works only in the compositor of Tatami, not
+in niri.
+
+`tatami mcp` is a server for the Model Context Protocol (MCP). This command adds it to Claude Code:
+
+```sh
+claude mcp add --scope user tatami -- tatami mcp
+```
+
+The screen opens when the agent uses the first tool. Its workspace has a violet border, and the bar
+shows an icon for the agent. Click the icon to go there. The screen closes, together with its apps,
+when the agent program ends.
+
+| You want to | Do this |
+|---|---|
+| Take the control | Use the mouse, the touchpad, or the keyboard in the workspace of the agent. |
+| Give the control back | Press `Mod+Enter`, or "Continue" in the bar. If you only moved the pointer, go to a different workspace. |
+| Pause all agents | Press `Mod+Shift+Esc`. |
+| Go to an agent that needs you | Press `Mod+Enter`, or click "needs you" in the bar. |
+| Close the screen of the agent | Press "Stop" in the bar. |
+
+While you have the control, the agent gets no pictures, so you can type a password. After that, the
+agent must first look at the screen again. An agent can also ask you to do something, for example to
+log in. Press "Done" when you are ready.
+
+If the agent needs a picture of one of your windows, a question is in the bar. Select the window, and
+press "Share this window". The agent gets one picture, and cannot use the window. It must ask again
+for the next picture.
+
+The browser of the agent has a new, empty profile, without your accounts. Tatami deletes this profile
+at the end. When you lock the session, the agent continues to work.
+
+`~/.local/state/tatami/agents` has a record of the actions, with a picture of the screen before each
+action. Only your user can read it. It also contains the text that the agent types. Tatami deletes
+the records after 30 days.
+
+**This is not a security boundary.** The programs of the agent run as your user, so they can read your
+files. The agent gets the instruction to ask you before it sends, buys, or deletes something, but
+Tatami cannot check this.
+
+These limits are known:
+
+- Only Wayland apps work, not X11 apps.
+- There is no input method on this screen. The agent can type Chinese, but some apps do not accept
+  emoji.
+- An app that finds its open window without D-Bus can open a new window on your screen.
+- `ask_user` waits for up to 5 minutes. If your MCP client stops earlier, increase its time limit for
+  tools.
 
 ## Installation
 

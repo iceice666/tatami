@@ -5,6 +5,9 @@ use serde::{Deserialize, Deserializer};
 
 use crate::config::config_dir;
 
+/// The color of the agents that work. No other part of the desktop uses it.
+pub const AGENT: Color = Color::from_rgb8(0xc3, 0x9b, 0xf5);
+
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct Theme {
     #[serde(deserialize_with = "color")]

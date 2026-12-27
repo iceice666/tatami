@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::action::Action;
 use crate::apps::App;
 use crate::bar::Bars;
+use crate::compositor::AgentAction;
 use crate::layout::Layout;
 use crate::projects::Project;
 use crate::system::audio::Level;
@@ -25,6 +26,8 @@ pub enum Request {
     SaveLayout(Layout),
     /// Gives the focus to a window. The core sends one `Reply`.
     FocusWindow(u64),
+    /// Shows, pauses, continues, or stops an AI agent. The core sends one `Reply`.
+    Agent { agent: u64, action: AgentAction },
     /// Changes a system setting. The core sends one `Reply` when the system confirms the change.
     Control(Control),
     /// Sends the `System` state and each `Event` to this client until the client disconnects.

@@ -17,6 +17,7 @@ use smithay::reexports::calloop::channel::{self, Event, Sender};
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 
+use super::agent::{self, Task};
 use super::{Backend, State};
 use crate::compositor::remote::{Reply, Request, line};
 use crate::compositor::{self, Command, Resolution, Snapshot};
@@ -32,8 +33,12 @@ impl Drop for Socket {
     }
 }
 
-/// A request of a client, and the way back to it.
-type Call = (Request, mpsc::Sender<String>);
+/// Something that the thread of a client asks the compositor to do, and the way back to the client.
+pub enum Call {
+    Request(Request, mpsc::Sender<String>),
+    /// The ID of the agent comes first.
+    Agent(u64, Task, mpsc::Sender<String>),
+}
 
 /// The clients that want to know each change.
 #[derive(Default)]
@@ -75,10 +80,10 @@ pub fn listen(events: &LoopHandle<'static, State>, name: &str) -> Result<Socket>
     let listener = listener.with_context(|| format!("cannot create {}", path.display()))?;
 
     let (sender, calls) = channel::channel::<Call>();
-    let source = events.insert_source(calls, |event, (), state| {
-        if let Event::Msg((request, client)) = event {
-            state.answer(request, client);
-        }
+    let source = events.insert_source(calls, |event, (), state| match event {
+        Event::Msg(Call::Request(request, client)) => state.answer(request, client),
+        Event::Msg(Call::Agent(id, task, client)) => state.run_task(id, task, client),
+        Event::Closed => {}
     });
     source.map_err(|error| anyhow!("{error}"))?;
     let accept = move || {
@@ -102,9 +107,13 @@ fn serve(stream: UnixStream, calls: &Sender<Call>) -> Result<()> {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
     stream.read_line(&mut line)?;
+    let request = match serde_json::from_str(&line)? {
+        Request::Agent { name } => return agent::serve(stream, calls, name),
+        request => request,
+    };
     let (sender, answers) = mpsc::channel();
     calls
-        .send((serde_json::from_str(&line)?, sender))
+        .send(Call::Request(request, sender))
         .map_err(|_| anyhow!("the compositor stops"))?;
     for answer in answers {
         stream.get_mut().write_all(answer.as_bytes())?;
@@ -112,7 +121,7 @@ fn serve(stream: UnixStream, calls: &Sender<Call>) -> Result<()> {
     Ok(())
 }
 
-fn send(client: &mpsc::Sender<String>, value: &impl Serialize) -> bool {
+pub fn send(client: &mpsc::Sender<String>, value: &impl Serialize) -> bool {
     match line(value) {
         Ok(line) => client.send(line).is_ok(),
         Err(error) => {
@@ -134,6 +143,8 @@ impl State {
             Request::Outputs => {
                 send(&client, &Reply::Ok(self.outputs()));
             }
+            // The thread of the client does this one.
+            Request::Agent { .. } => {}
             Request::Run(command) => {
                 let result = self.run_command(command);
                 send(&client, &result.map_err(|error| format!("{error:#}")));
@@ -190,8 +201,18 @@ impl State {
                     active: row.id == active,
                     focused: is_focused,
                 });
+                let mut agents = self.agents.iter();
+                if let Some(agent) = agents.find(|agent| Some(agent.id) == row.agent) {
+                    snapshot.agents.push(compositor::Agent {
+                        id: agent.id,
+                        name: row.name.clone().unwrap_or_default(),
+                        workspace: row.id,
+                        state: agent.state.clone(),
+                    });
+                }
             }
         }
+        snapshot.agents.sort_by_key(|agent| agent.id);
         snapshot.workspaces.sort_by_key(|workspace| workspace.id);
         snapshot.windows.sort_by_key(|window| window.id);
         snapshot
@@ -300,6 +321,7 @@ impl State {
                 self.set_resolution(&output, resolution)?;
             }
             Command::Mirror(mirror) => self.show_mirror(mirror)?,
+            Command::Agent { agent, action } => self.control_agent(agent, action)?,
         }
         self.update_windows();
         Ok(())

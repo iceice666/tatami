@@ -1,6 +1,9 @@
 //! The Launchpad, and the rules that open an app.
 
+use std::path::Path;
+
 use anyhow::{Context as _, Result};
+use freedesktop_desktop_entry::DesktopEntry;
 
 use super::{Context, TERMINAL_APP_ID, check_envrc, program, terminal};
 use crate::apps;
@@ -59,10 +62,26 @@ pub async fn launch(
 
     let place = context.place();
     let dir = place.dir().filter(|_| is_dev_tool);
+    let command = command(&entry, dir, &[]).await?;
+    compositor.run(Command::Spawn(command)).await
+}
+
+/// The command that opens an app. With a directory, the app starts there, in the environment of
+/// direnv. An app that can open directories also shows this one, unless there is something else to
+/// open.
+pub async fn command(
+    entry: &DesktopEntry,
+    dir: Option<&Path>,
+    uris: &[&str],
+) -> Result<Vec<String>> {
     let dir_text = dir.map(|dir| dir.display().to_string());
+    let mut open = uris.to_vec();
+    if open.is_empty() {
+        open.extend(dir_text.as_deref());
+    }
     let mut exec = entry
-        .parse_exec_with_uris(&Vec::from_iter(dir_text.as_deref()), &[] as &[&str])
-        .with_context(|| format!("The Exec line of {id} is not valid"))?;
+        .parse_exec_with_uris(&open, &[] as &[&str])
+        .with_context(|| format!("The Exec line of {} is not valid", entry.id()))?;
     exec[0] = program(&exec[0])?;
 
     let mut command = Vec::new();
@@ -71,11 +90,21 @@ pub async fn launch(
         command.push("--gtk-single-instance=false".into());
         command.push("-e".into());
     }
-    if let (Some(dir), Some(text)) = (dir, dir_text) {
-        check_envrc(dir).await?;
-        command.extend([program("env")?, "-C".into(), text.clone()]);
-        command.extend([program("direnv")?, "exec".into(), text]);
+    if let Some(dir) = dir {
+        command.extend(in_directory(dir).await?);
     }
     command.append(&mut exec);
-    compositor.run(Command::Spawn(command)).await
+    Ok(command)
+}
+
+/// The start of a command that must run in a directory. If direnv is installed, the command gets its
+/// environment.
+pub async fn in_directory(dir: &Path) -> Result<Vec<String>> {
+    let text = dir.display().to_string();
+    let mut command = vec![program("env")?, "-C".into(), text.clone()];
+    if let Ok(direnv) = program("direnv") {
+        check_envrc(dir).await?;
+        command.extend([direnv, "exec".into(), text]);
+    }
+    Ok(command)
 }

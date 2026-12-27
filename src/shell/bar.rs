@@ -9,11 +9,12 @@ use super::clock;
 use super::icons::{Icon, picture};
 use super::panel::{self, Page};
 use crate::bar::{Bar, Group, Item};
+use crate::compositor::{Agent, AgentAction, AgentState};
 use crate::system::System;
 use crate::system::load::Load;
 use crate::system::power::Battery;
 use crate::system::tray::{self, Status};
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
 
 pub const HEIGHT: u32 = 44;
 const ISLAND: f32 = 40.0;
@@ -27,6 +28,7 @@ const SMALL: f32 = 11.0;
 /// The largest width of a text, in Latin letters.
 const MAX_TITLE: usize = 28;
 const MAX_MEDIA: usize = 52;
+const MAX_QUESTION: usize = 60;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -38,6 +40,7 @@ pub enum Message {
     /// The mouse is on this part, so the part shows more.
     Enter(Part),
     Leave(Part),
+    Agent(u64, AgentAction),
     /// A click on an empty part of the bar.
     Press,
 }
@@ -114,9 +117,18 @@ pub fn view<'a>(
     options: Options<'_>,
     look: Look,
 ) -> Element<'a, Message> {
-    let left = bar.workspace.as_ref().map(|group| view_group(group, look));
+    let here = bar.workspace.as_ref().map(|group| group.id);
+    let is_here = |agent: &&Agent| Some(agent.workspace) == here;
+    let agent = bar.agents.iter().find(is_here);
+    let left = bar.workspace.as_ref();
+    let left = left.map(|group| view_group(group, agent, look));
 
-    let mut right = row![].spacing(SPACING);
+    let others = bar.agents.iter().filter(|agent| !is_here(agent));
+    let windows = bar.workspace.as_ref().map(|group| &group.windows);
+    let has_window =
+        windows.is_some_and(|windows| windows.iter().any(|window| window.title.is_some()));
+    let others = others.map(|agent| view_other_agent(agent, has_window, look));
+    let mut right = row![].spacing(SPACING).extend(others);
     if let Some(load) = &system.load {
         right = right.push(island(view_load(load, look), [0.0, 8.0], look));
     }
@@ -237,7 +249,7 @@ fn short(content: &str, limit: usize) -> String {
 }
 
 /// The name of the workspace, and an island for each window.
-fn view_group(group: &Group, look: Look) -> Element<'_, Message> {
+fn view_group<'a>(group: &'a Group, agent: Option<&'a Agent>, look: Look) -> Element<'a, Message> {
     let branch = group.branch.as_deref().map(|branch| {
         let branch = format!("· {}", short(branch, MAX_TITLE));
         look.text(branch, TEXT).color(look.dim())
@@ -248,8 +260,102 @@ fn view_group(group: &Group, look: Look) -> Element<'_, Message> {
     let windows = group.windows.iter().map(|item| view_window(item, look));
     row![island(name, [0.0, 12.0], look)]
         .extend(windows)
+        .extend(agent.map(|agent| view_agent(agent, look)))
         .spacing(SPACING)
         .into()
+}
+
+/// What the agent on this workspace does, and the buttons for it.
+fn view_agent(agent: &Agent, look: Look) -> Element<'_, Message> {
+    let theme = look.theme;
+    let (state, icon, label, action) = match &agent.state {
+        AgentState::Running => (
+            "The agent works here".into(),
+            Icon::Pause,
+            "Pause",
+            AgentAction::Pause,
+        ),
+        AgentState::Paused => (
+            "You have the control".into(),
+            Icon::Play,
+            "Continue",
+            AgentAction::Continue,
+        ),
+        AgentState::Waiting(text) => (
+            short(text, MAX_QUESTION),
+            Icon::Check,
+            "Done",
+            AgentAction::Continue,
+        ),
+        AgentState::WantsWindow(_) => (
+            "The agent wants to see one of your windows".into(),
+            Icon::Close,
+            "Refuse",
+            AgentAction::Continue,
+        ),
+    };
+    let color = agent_color(agent, look);
+    let state = row![Icon::Agent.view(20.0, color), look.text(state, TEXT)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    let part = |icon: Icon, label, action| {
+        let content = row![icon.view(16.0, theme.text), look.bold(label, TEXT)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        press(content, [0.0, 10.0], Message::Agent(agent.id, action), look)
+    };
+    row![
+        island(state, [0.0, 12.0], look),
+        part(icon, label, action),
+        part(Icon::Close, "Stop", AgentAction::Stop),
+    ]
+    .spacing(SPACING)
+    .into()
+}
+
+/// An agent on a different workspace. A click goes there. If the agent wants to see a window, the
+/// user can share the focused one.
+fn view_other_agent(agent: &Agent, has_window: bool, look: Look) -> Element<'_, Message> {
+    let color = agent_color(agent, look);
+    if let AgentState::WantsWindow(text) = &agent.state {
+        let text = format!("wants to see a window: {}", short(text, MAX_TITLE));
+        let content = row![Icon::Agent.view(ICON, color), look.text(text, TEXT)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        let part = |label, action| {
+            let message = Message::Agent(agent.id, action);
+            press(look.bold(label, TEXT), [0.0, 10.0], message, look)
+        };
+        let share = has_window.then(|| part("Share this window", AgentAction::ShareWindow));
+        return row![island(content, [0.0, 10.0], look)]
+            .push(share)
+            .push(part("Refuse", AgentAction::Continue))
+            .spacing(SPACING)
+            .into();
+    }
+    let is_waiting = matches!(agent.state, AgentState::Waiting(_));
+    let (border, background) = if is_waiting {
+        (color, look.surface(color, 0.3))
+    } else {
+        let border = look.theme.outline.scale_alpha(0.34);
+        (border, look.surface(Color::BLACK, 0.0))
+    };
+    let label = is_waiting.then(|| look.bold("needs you", TEXT));
+    let content = row![Icon::Agent.view(ICON, color)]
+        .push(label)
+        .spacing(6)
+        .align_y(Alignment::Center);
+    let show = Message::Agent(agent.id, AgentAction::Show);
+    press_with(content, [0.0, 8.0], show, border, background, look)
+}
+
+/// The same colors as the line around the screen of the agent.
+fn agent_color(agent: &Agent, look: Look) -> Color {
+    match agent.state {
+        AgentState::Running => theme::AGENT,
+        AgentState::Paused => look.dim(),
+        AgentState::Waiting(_) | AgentState::WantsWindow(_) => look.theme.error,
+    }
 }
 
 fn view_window(item: &Item, look: Look) -> Element<'_, Message> {

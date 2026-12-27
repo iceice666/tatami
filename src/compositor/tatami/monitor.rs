@@ -357,10 +357,98 @@ impl<W: Clone + PartialEq> Monitor<W> {
             .unwrap_or(self.active)
     }
 
+    /// The position of the workspace for a new window. If the user looks at an agent, the window opens
+    /// in a new workspace below, and the user goes there.
+    fn row_for_window(&mut self, id: Option<u64>, now: Duration) -> usize {
+        let row = self.row_or_active(id);
+        if self.workspaces[row].agent.is_none() {
+            return row;
+        }
+        self.gesture_end(now);
+        let row = self.row_or_active(id) + 1;
+        // The last workspace is always empty.
+        if row + 1 < self.workspaces.len() {
+            self.insert_row(row, Workspace::new(), now);
+        }
+        self.go_to(row, now);
+        row
+    }
+
+    /// Adds a workspace. The user continues to see the same one.
+    fn insert_row(&mut self, index: usize, row: Workspace<W>, now: Duration) {
+        self.rearrange(now, |monitor| {
+            monitor.workspaces.insert(index, row);
+            if index <= monitor.active {
+                monitor.active += 1;
+                monitor.view.shift(1.0);
+            }
+        });
+    }
+
+    /// Adds a workspace for the screen of an agent, below the other ones.
+    pub fn add_agent(&mut self, agent: u64, name: &str, now: Duration) {
+        let row = Workspace {
+            name: Some(name.to_owned()),
+            agent: Some(agent),
+            ..Workspace::new()
+        };
+        // The last workspace stays empty.
+        self.gesture_end(now);
+        self.insert_row(self.workspaces.len() - 1, row, now);
+    }
+
+    /// The workspace of a stopped agent goes away when the user leaves it.
+    pub fn remove_agent(&mut self, agent: u64, now: Duration) {
+        let mut rows = self.workspaces.iter_mut();
+        if let Some(row) = rows.find(|row| row.agent == Some(agent)) {
+            row.agent = None;
+            row.name = None;
+            self.tidy(now);
+        }
+    }
+
+    /// The visible workspaces of agents: the ID of the agent, and the space without the bars.
+    pub fn agents(&self, now: Duration) -> Vec<(u64, Rect)> {
+        let stack = self.stack(now);
+        let area = self.free_area();
+        let rows = self.workspaces.iter().enumerate();
+        rows.filter_map(|(index, row)| {
+            let rect = Rect {
+                x: stack.left + area.x * stack.zoom,
+                y: self.row_top(&stack, index, now) + area.y * stack.zoom,
+                width: area.width * stack.zoom,
+                height: area.height * stack.zoom,
+            };
+            Some((row.agent?, rect)).filter(|(_, rect)| self.is_visible(rect))
+        })
+        .collect()
+    }
+
+    /// The agent on the active workspace.
+    pub fn active_agent(&self) -> Option<u64> {
+        self.workspaces[self.active].agent
+    }
+
+    pub fn agent_name(&self, agent: u64) -> Option<&str> {
+        let mut rows = self.workspaces.iter();
+        let row = rows.find(|row| row.agent == Some(agent))?;
+        row.name.as_deref()
+    }
+
+    /// Goes to the workspace of an agent. Returns whether it is here.
+    pub fn show_agent(&mut self, agent: u64, now: Duration) -> bool {
+        let mut rows = self.workspaces.iter();
+        let id = rows.find(|row| row.agent == Some(agent)).map(|row| row.id);
+        if let Some(id) = id {
+            self.show_workspace(id, now);
+        }
+        id.is_some()
+    }
+
     /// Adds a window next to the focused one in a workspace, or in the active workspace. The new
     /// window gets the focus of this workspace.
     pub fn insert(&mut self, id: Option<u64>, window: W, width: f64, now: Duration) {
-        let row = self.row_or_active(id);
+        let row = self.row_for_window(id, now);
         let row = &mut self.workspaces[row];
         let index = (row.focus + 1).min(row.tiles.len());
         let tile = Tile {
@@ -397,7 +485,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
         let place = row.and_then(|index| self.place_in_row(index, parent?, now));
         let rect = floating::centered(&place.unwrap_or(area), size);
         let rect = floating::inside(&area, rect);
-        let row = row.unwrap_or_else(|| self.row_or_active(id));
+        let row = row.unwrap_or_else(|| self.row_for_window(id, now));
         self.workspaces[row].insert_float(Float::new(window, rect));
         self.tidy(now);
     }
@@ -640,9 +728,12 @@ impl<W: Clone + PartialEq> Monitor<W> {
     /// Adds a window at the end of a workspace. The active workspace does not change.
     pub fn give(&mut self, id: u64, item: Item<W>, now: Duration) {
         let width = self.width;
-        if let Some(row) = self.workspace(id) {
-            row.give(row.tiles.len(), item, width, now);
-        }
+        let mut rows = self.workspaces.iter();
+        // The workspace of an agent has no space for the window. The last one is always free.
+        let row = rows.position(|row| row.id == id && row.agent.is_none());
+        let row = row.unwrap_or(self.workspaces.len() - 1);
+        let row = &mut self.workspaces[row];
+        row.give(row.tiles.len(), item, width, now);
         // The window can come from a larger screen.
         self.keep_floats();
         self.tidy(now);
@@ -827,7 +918,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
     pub fn move_to_workspace(&mut self, down: bool, now: Duration) {
         self.gesture_end(now);
         let window = self.active().focused().cloned();
-        let (Some(target), Some(window)) = (self.next_workspace(down), window) else {
+        let (Some(target), Some(window)) = (self.next_free_workspace(down), window) else {
             return;
         };
         let row = &mut self.workspaces[self.active];
@@ -838,6 +929,16 @@ impl<W: Clone + PartialEq> Monitor<W> {
         }
         self.go_to(target, now);
         self.tidy(now);
+    }
+
+    /// The next workspace that can get a window.
+    fn next_free_workspace(&self, down: bool) -> Option<usize> {
+        let is_free = |index: &usize| self.workspaces[*index].agent.is_none();
+        if down {
+            (self.active + 1..self.workspaces.len()).find(is_free)
+        } else {
+            (0..self.active).rev().find(is_free)
+        }
     }
 
     fn next_workspace(&self, down: bool) -> Option<usize> {
@@ -1145,7 +1246,8 @@ impl<W: Clone + PartialEq> Monitor<W> {
             return (Target::New(0), Some(gap(0)));
         }
         let mut index = (place.max(0.0) as usize).min(last);
-        if (place - index as f64) * stack.step >= height {
+        let is_agent = self.workspaces[index].agent.is_some();
+        if is_agent || (place - index as f64) * stack.step >= height {
             index += 1;
             if index < last {
                 return (Target::New(index), Some(gap(index)));
@@ -1192,13 +1294,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
         let (row, tile) = match self.target(&drag, now).0 {
             Target::Row(row, tile) => (row, tile),
             Target::New(index) => {
-                self.rearrange(now, |monitor| {
-                    monitor.workspaces.insert(index, Workspace::new());
-                    if index <= monitor.active {
-                        monitor.active += 1;
-                        monitor.view.shift(1.0);
-                    }
-                });
+                self.insert_row(index, Workspace::new(), now);
                 (index, 0)
             }
         };
@@ -1219,6 +1315,11 @@ impl<W: Clone + PartialEq> Monitor<W> {
     /// Adds the dragged window to a workspace. It moves there from the place where the user sees it.
     /// Without an index, the window goes back to its old place.
     fn land(&mut self, drag: Drag<W>, row: usize, index: Option<usize>, now: Duration) {
+        let row = if self.workspaces[row].agent.is_some() {
+            self.workspaces.len() - 1
+        } else {
+            row
+        };
         let rect = self.drag_rect(&drag, now);
         let stack = self.stack(now);
         let top = self.row_top(&stack, row, now);
@@ -2054,6 +2155,62 @@ mod tests {
         monitor.toggle_full_width(ms(6000));
         assert_eq!(monitor.placements(ms(9000)), before);
         Monitor::<usize>::new(1000.0, 600.0).toggle_full_width(ms(0));
+    }
+
+    #[test]
+    fn the_windows_of_the_user_do_not_go_to_an_agent() {
+        // The user is on an empty workspace, which is the last one.
+        let mut monitor = monitor(&[1]);
+        monitor.focus_workspace(true, ms(6000));
+        monitor.settle(ms(9000));
+        let last = monitor.active_id();
+        monitor.add_agent(5, "agent", ms(9000));
+        assert_eq!(
+            (monitor.active_id(), monitor.agents(ms(9000))),
+            (last, vec![])
+        );
+        assert_eq!(windows(&monitor), [vec![0], vec![], vec![]]);
+        // The user looks at the agent, and opens a window. It opens below.
+        monitor.focus_workspace(false, ms(9000));
+        monitor.settle(ms(12000));
+        let place = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 600.0,
+        };
+        assert_eq!(monitor.agents(ms(12000)), [(5, place)]);
+        assert!(!monitor.is_filled() && monitor.focused().is_none());
+        monitor.insert(None, 7, DEFAULT_WIDTH, ms(12000));
+        monitor.settle(ms(15000));
+        assert_eq!(windows(&monitor), [vec![0], vec![], vec![7], vec![]]);
+        assert_eq!(monitor.focused(), Some(&7));
+        // A window goes past the agent.
+        monitor.move_to_workspace(false, ms(15000));
+        monitor.settle(ms(18000));
+        assert_eq!(windows(&monitor), [vec![0, 7], vec![], vec![]]);
+        let agent = monitor.workspaces()[1].id;
+        let item = monitor.take(&7, ms(18000)).unwrap();
+        monitor.give(agent, item, ms(18000));
+        assert_eq!(windows(&monitor), [vec![0], vec![], vec![7], vec![]]);
+        // The workspace goes away with the agent.
+        monitor.remove_agent(5, ms(18000));
+        assert_eq!(windows(&monitor), [vec![0], vec![7], vec![]]);
+    }
+
+    #[test]
+    fn a_window_that_is_dropped_on_an_agent_gets_a_new_workspace() {
+        let mut monitor = monitor(&[2]);
+        monitor.add_agent(5, "agent", ms(6000));
+        monitor.show_overview(true, ms(6000));
+        monitor.settle(ms(9000));
+        let (_, place) = monitor.agents(ms(9000))[0];
+        assert_eq!((place.width, place.height), (500.0, 300.0));
+        assert!(monitor.drag_begin(&1, (600.0, 300.0), ms(9000)));
+        monitor.drag_to(500.0, place.y + 20.0);
+        monitor.drop_here(ms(9000));
+        monitor.drag_end(ms(9000));
+        assert_eq!(windows(&monitor), [vec![0], vec![], vec![1], vec![]]);
     }
 
     #[test]

@@ -17,6 +17,41 @@ use tokio::sync::mpsc;
 pub struct Snapshot {
     pub workspaces: Vec<Workspace>,
     pub windows: Vec<Window>,
+    pub agents: Vec<Agent>,
+}
+
+/// An AI agent that uses apps on its own workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    pub id: u64,
+    pub name: String,
+    pub workspace: u64,
+    pub state: AgentState,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentState {
+    #[default]
+    Running,
+    /// The user has the control.
+    Paused,
+    /// The agent asked the user to do this.
+    Waiting(String),
+    /// The agent asked for a picture of a window of the user, for this reason.
+    WantsWindow(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentAction {
+    /// Goes to the workspace of the agent.
+    Show,
+    Pause,
+    /// Gives the control back to the agent.
+    Continue,
+    /// Closes the apps of the agent.
+    Stop,
+    /// Gives the agent a picture of the focused window of the user.
+    ShareWindow,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +219,10 @@ pub enum Command {
     },
     /// Starts, changes, or stops the mirror.
     Mirror(Option<Mirror>),
+    Agent {
+        agent: u64,
+        action: AgentAction,
+    },
 }
 
 pub trait Compositor: Send + Sync + 'static {

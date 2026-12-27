@@ -41,6 +41,8 @@ icons! {
     BellOff r#"<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 21h4M4 3l16 18"/>"#
     Close r#"<path d="M6 6l12 12M18 6L6 18"/>"#
     Clear r#"<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>"#
+    Agent r#"<path d="M5 9h14v10H5zM12 9V5M2.5 13v3M21.5 13v3M9.5 16h5"/><circle cx="12" cy="4" r="1"/><circle cx="9" cy="13" r=".8"/><circle cx="15" cy="13" r=".8"/>"#
+    Check r#"<path d="M5 12.5l4.5 4.5L19 7.5"/>"#
     Window r#"<path d="M3 5h18v14H3zM3 9h18"/>"#
     RadioOn r#"<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="black"/>"#
     RadioOff r#"<circle cx="12" cy="12" r="8"/>"#

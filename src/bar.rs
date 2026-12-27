@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::apps;
-use crate::compositor::{Snapshot, Window, Workspace};
+use crate::compositor::{Agent, Snapshot, Window, Workspace};
 use crate::place::Place;
 
 /// One bar for each output that is on.
@@ -18,6 +18,8 @@ pub struct Bar {
     pub output: String,
     /// The workspace that the output shows.
     pub workspace: Option<Group>,
+    /// All AI agents that use a screen.
+    pub agents: Vec<Agent>,
 }
 
 /// A workspace and its windows.
@@ -86,6 +88,7 @@ fn bars(snapshot: &Snapshot, home: &Path, icon: impl Fn(&str) -> Option<PathBuf>
         Bar {
             output: output.clone(),
             workspace,
+            agents: snapshot.agents.clone(),
         }
     };
     outputs.into_iter().map(bar).collect()
@@ -156,6 +159,7 @@ mod tests {
                 window(3, 1, Some((1, 1))),
                 window(4, 2, Some((1, 1))),
             ],
+            agents: Vec::new(),
         };
         let bars = bars(&snapshot, &home, |id| Some(id.into()));
         assert_eq!(bars.len(), 2);

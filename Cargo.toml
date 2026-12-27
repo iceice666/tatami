@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 bytemuck = { version = "1.24", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.5", features = ["derive"] }
@@ -33,6 +34,7 @@ serde_json = "1"
 # show a seat or an output only to some clients.
 smithay = { git = "https://github.com/iceice666/smithay.git", rev = "5aea822ea87d7367dfa313fc3658faec9e50b4f0", default-features = false, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "backend_winit", "desktop", "renderer_gl", "wayland_frontend"] }
 smithay-drm-extras = { git = "https://github.com/iceice666/smithay.git", rev = "5aea822ea87d7367dfa313fc3658faec9e50b4f0" }
+tempfile = "3"
 tiny-skia = "0.11"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
@@ -40,9 +42,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # `system-tray` needs version 5.
 xcursor = "0.3"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-
-[dev-dependencies]
-tempfile = "3"
 
 [profile.release]
 lto = "thin"

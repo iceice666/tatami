@@ -4,6 +4,8 @@
   git,
   makeWrapper,
   pkg-config,
+  at-spi2-core,
+  dbus,
   libdisplay-info_0_3,
   libgbm,
   libGL,
@@ -62,6 +64,12 @@ rustPlatform.buildRustPackage {
     udev
   ];
   nativeCheckInputs = [ git ];
+
+  # The apps of an AI agent use these programs, and not the ones of the user.
+  env = {
+    TATAMI_AT_SPI = "${at-spi2-core}/libexec/at-spi-bus-launcher";
+    TATAMI_DBUS_DAEMON = "${dbus}/bin/dbus-daemon";
+  };
 
   # The login screen shows this session.
   postInstall = ''

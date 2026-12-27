@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use freedesktop_desktop_entry::{DesktopEntry, Iter, default_paths, get_languages_from_env};
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +42,38 @@ pub fn find(id: &str) -> Result<DesktopEntry> {
     entries(default_paths(), &get_languages_from_env())
         .find(|entry| entry.id() == id)
         .with_context(|| format!("The app {id} is not installed"))
+}
+
+/// Finds an app by its desktop ID or its name, or by a part of the name if only one app has it.
+pub fn search(name: &str) -> Result<DesktopEntry> {
+    let apps = list();
+    let id = match_name(&apps, name)?;
+    find(&id)
+}
+
+fn match_name(apps: &[App], name: &str) -> Result<String> {
+    let wanted = name.to_lowercase();
+    let texts = |app: &App| {
+        let texts = [&app.id, &app.name].into_iter().chain(&app.keywords);
+        texts.map(|text| text.to_lowercase()).collect::<Vec<_>>()
+    };
+    let id = |app: &&App| app.id.to_lowercase() == wanted;
+    let exact = |app: &&App| app.name.to_lowercase() == wanted;
+    let first = apps.iter().find(id).or_else(|| apps.iter().find(exact));
+    if let Some(app) = first {
+        return Ok(app.id.clone());
+    }
+    let has_part = |app: &&App| texts(app).iter().any(|text| text.contains(&wanted));
+    let found: Vec<&App> = apps.iter().filter(has_part).collect();
+    match found[..] {
+        [app] => Ok(app.id.clone()),
+        [] => bail!("The app \"{name}\" is not installed"),
+        _ => {
+            let names = found.iter().map(|app| format!("{} ({})", app.name, app.id));
+            let names: Vec<String> = names.collect();
+            bail!("More than one app matches \"{name}\": {}", names.join(", "))
+        }
+    }
 }
 
 /// Whether a window with this app ID belongs to the app.
@@ -218,6 +250,13 @@ mod tests {
         assert_eq!(apps[0].name, "User A");
         assert_eq!(apps[1].name, "戊");
         assert_eq!(apps[1].keywords, ["E", "five"]);
+
+        assert_eq!(match_name(&apps, "E").unwrap(), "e");
+        assert_eq!(match_name(&apps, "user a").unwrap(), "a");
+        assert_eq!(match_name(&apps, "five").unwrap(), "e");
+        let error = match_name(&apps, "").unwrap_err().to_string();
+        assert!(error.ends_with("User A (a), 戊 (e)"), "{error}");
+        assert!(match_name(&apps, "nothing").is_err());
 
         let e = found.iter().find(|entry| entry.id() == "e").unwrap();
         assert!(has_window(e, "eee") && has_window(e, "e") && !has_window(e, "a"));

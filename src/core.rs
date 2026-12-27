@@ -111,6 +111,9 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
                 Request::FocusWindow(id) => {
                     core.tell_compositor(Command::FocusWindow(id), reply);
                 }
+                Request::Agent { agent, action } => {
+                    core.tell_compositor(Command::Agent { agent, action }, reply);
+                }
                 Request::Control(control) => {
                     let (services, projection) = (services.clone(), projection.clone());
                     // A control can wait for a device or for the user.
@@ -365,6 +368,7 @@ mod tests {
         Snapshot {
             workspaces,
             windows: Vec::new(),
+            agents: Vec::new(),
         }
     }
 

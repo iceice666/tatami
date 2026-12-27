@@ -35,6 +35,7 @@ use smithay::utils::{Logical, Physical, Point, Rectangle, Size, Transform};
 use smithay::wayland::{dmabuf, shm};
 
 use super::State;
+use super::agent::is_user;
 use super::picture::{Picture, draw_to_buffer};
 use super::render::Part;
 
@@ -260,6 +261,11 @@ impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for State {
     ) {
         let changes = OutputDamageTracker::new((0, 0), 1.0, Transform::Normal);
         data.init(manager, Arc::new(Mutex::new(changes)));
+    }
+
+    /// An agent must not see the screens of the user.
+    fn can_view(client: Client, (): &()) -> bool {
+        is_user(&client)
     }
 }
 

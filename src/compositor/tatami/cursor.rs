@@ -70,7 +70,22 @@ impl Cursor {
         pointer: Point<f64, Logical>,
         scale: f64,
     ) {
-        match self.image().clone() {
+        let image = self.image().clone();
+        if !self.is_nested || !matches!(image, CursorImageStatus::Named(_)) {
+            self.add_image(parts, renderer, image, pointer, scale);
+        }
+    }
+
+    /// Draws an image that can belong to a different pointer.
+    pub fn add_image(
+        &mut self,
+        parts: &mut Vec<Part>,
+        renderer: &mut GlesRenderer,
+        image: CursorImageStatus,
+        pointer: Point<f64, Logical>,
+        scale: f64,
+    ) {
+        match image {
             CursorImageStatus::Hidden => {}
             CursorImageStatus::Surface(surface) => {
                 let hotspot = with_states(&surface, |data| {
@@ -84,7 +99,6 @@ impl Cursor {
                     render_elements_from_surface_tree(renderer, &surface, place, scale, 1.0, kind);
                 parts.extend(image);
             }
-            CursorImageStatus::Named(_) if self.is_nested => {}
             CursorImageStatus::Named(name) => {
                 let Some(icon) = self.icon(name, scale.ceil() as i32) else {
                     return;

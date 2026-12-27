@@ -9,6 +9,7 @@ mod ipc;
 mod keys;
 mod layout;
 mod lock;
+mod mcp;
 mod niri_config;
 mod place;
 mod projection;
@@ -72,6 +73,8 @@ enum Cmd {
         #[arg(long, hide = true)]
         screen: bool,
     },
+    /// Let an AI agent use apps on its own screen. The agent starts this command as an MCP server.
+    Mcp,
     /// Start an action
     Ctl {
         #[command(subcommand)]
@@ -116,6 +119,7 @@ fn main() -> Result<()> {
             ..
         } => lock::login_screen(&sessions),
         Cmd::Login { sessions, .. } => lock::login(&sessions),
+        Cmd::Mcp => mcp::run(),
         Cmd::Ctl { action } => ipc::call(&ipc::Request::Action(action)),
         Cmd::NiriConfig { program } => {
             print!("{}", niri_config::generate(&program));

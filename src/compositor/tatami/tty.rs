@@ -34,6 +34,7 @@ use smithay::utils::{DeviceFd, Physical, Raw, Size};
 use smithay_drm_extras::display_info;
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 
+use super::agent::is_user;
 use super::control::resolution_of;
 use super::render::Part;
 use super::{Backend, Scene, State, render};
@@ -341,7 +342,7 @@ impl Tty {
         self.surfaces.push(Surface {
             crtc,
             connector: connector.clone(),
-            global: output.create_global::<State>(&self.display),
+            global: output.create_global_with_filter::<State, _>(&self.display, is_user),
             output: output.clone(),
             drm,
             needs_frame: true,

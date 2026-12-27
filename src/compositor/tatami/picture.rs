@@ -12,6 +12,7 @@ use smithay::backend::renderer::{Bind, Color32F, ExportMem, Offscreen};
 use smithay::desktop::Window;
 use smithay::utils::{Logical, Physical, Point, Rectangle, Size, Transform};
 
+use super::agent::View;
 use super::monitor::Placement;
 use super::render::{self, Part};
 use super::{State, mirror};
@@ -108,6 +109,26 @@ impl State {
     pub fn window_pixels(&mut self, index: usize, window: &Window) -> Result<Pixels> {
         let mut picture = self.window_picture(index, window);
         picture.parts.drain(..picture.pointer_parts);
+        self.pixels(&picture)
+    }
+
+    /// The pixels of the screen of an agent, together with its pointer.
+    pub fn view_pixels(&mut self, view: &View, size: Size<i32, Physical>) -> Result<Pixels> {
+        let mut parts = Vec::new();
+        let renderer = self.backend.renderer();
+        let (cursor, shapes) = (&mut self.cursor, &mut self.shapes);
+        render::add_view(&mut parts, renderer, view, cursor, shapes, &self.theme, 1.0);
+        self.pixels(&Picture {
+            parts: move_parts(parts, Point::default()),
+            pointer_parts: 0,
+            location: Point::default(),
+            background: render::color(self.theme.surface),
+            size,
+            scale: 1.0,
+        })
+    }
+
+    fn pixels(&mut self, picture: &Picture) -> Result<Pixels> {
         let size = picture.size.to_logical(1).to_buffer(1, Transform::Normal);
         let format = Fourcc::Abgr8888;
         let renderer = self.backend.renderer();

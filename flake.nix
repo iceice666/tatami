@@ -31,6 +31,10 @@
             rustfmt
           ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          inherit (self.packages.${pkgs.stdenv.hostPlatform.system}.tatami)
+            TATAMI_AT_SPI
+            TATAMI_DBUS_DAEMON
+            ;
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (
             self.packages.${pkgs.stdenv.hostPlatform.system}.tatami.guiRuntimeLibs
           );

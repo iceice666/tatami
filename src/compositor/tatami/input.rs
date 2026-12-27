@@ -92,6 +92,9 @@ enum Key {
     Overview,
     CloseOverview,
     Console(i32),
+    PauseAgents,
+    /// Gives the control back to the agent, or goes to the agent that needs the user.
+    ContinueAgent,
 }
 
 fn has_mod(modifiers: &ModifiersState, is_nested: bool) -> bool {
@@ -132,6 +135,7 @@ fn key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Ke
             Keysym::e if !modifiers.ctrl => Some(Key::Quit),
             Keysym::f if !modifiers.ctrl => Some(Key::SwitchFocus),
             Keysym::m if !modifiers.ctrl => Some(Key::Fullscreen),
+            Keysym::Escape if !modifiers.ctrl => Some(Key::PauseAgents),
             _ => None,
         };
     }
@@ -148,6 +152,7 @@ fn key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Ke
         (Keysym::minus, false) => Key::Narrower,
         (Keysym::m, false) => Key::FullWidth,
         (Keysym::o, false) => Key::Overview,
+        (Keysym::Return, false) => Key::ContinueAgent,
         (Keysym::q, false) => Key::Close,
         (Keysym::f, false) => Key::Float,
         (Keysym::t, false) => Key::Start,
@@ -384,6 +389,9 @@ impl State {
         }
         // Each press and each release stops the repetition of the last key.
         self.stop_repeat();
+        if action.is_none() {
+            self.user_types(person, code, key_state == KeyState::Pressed);
+        }
         if let Some(action) = action.flatten() {
             if repeats(&action) {
                 self.repeat_key(person, action.clone());
@@ -459,6 +467,8 @@ impl State {
             }
             Key::ScreensOff => self.turn_off_screens(),
             Key::SwitchFocus => monitor.switch_focus(now),
+            Key::PauseAgents => self.pause_agents(),
+            Key::ContinueAgent => self.continue_agent(person),
             Key::Overview => {
                 self.stop_drag(false);
                 self.show_overview(!self.is_overview());
@@ -526,22 +536,10 @@ impl State {
         }
         let global = position;
         let position = position - screen.position;
-        let placements = screen.monitor.placements(self.now());
-        let find = |kind: WindowSurfaceType, inside: bool| {
-            placements.iter().find_map(|place| {
-                let is_outside = !place.rect.contains(position.x, position.y);
-                if inside && is_outside && !place.floating {
-                    return None;
-                }
-                let (surface, corner) = surface_in(place, position, kind)?;
-                Some((surface, screen.position + corner))
-            })
-        };
-        let popup = WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE;
-        let window = WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE;
+        let found = surface_on(&screen.monitor.placements(self.now()), position);
         let back = || self.layer_at(global, &BACK);
-        find(popup, false)
-            .or_else(|| find(window, true))
+        found
+            .map(|(surface, corner)| (surface, screen.position + corner))
             .or_else(|| back().map(|(_, surface, corner)| (surface, corner)))
     }
 
@@ -740,6 +738,7 @@ impl State {
             self.update_windows();
         }
         self.drag(person, position);
+        self.user_moves(person, pointer.current_location(), position);
         // The focus follows the mouse to a different window, if all of this window is visible.
         let last = self.window_at(pointer.current_location());
         if can_change_focus
@@ -830,6 +829,12 @@ impl State {
                 return;
             }
         }
+        let is_pressed = event.state() == ButtonState::Pressed;
+        if !pointer.is_grabbed()
+            && self.user_clicks(person, pointer.current_location(), button, is_pressed)
+        {
+            return;
+        }
         // The overview has no use for the other buttons.
         if !pointer.is_grabbed() && is_overview {
             return;
@@ -900,8 +905,16 @@ impl State {
                 frame = frame.stop(axis);
             }
         }
+        if self.user_scrolls(person, pointer.current_location(), frame) {
+            return;
+        }
         pointer.axis(self, frame);
         pointer.frame(self);
+    }
+
+    /// Whether a menu, a panel, or a bar is at this position.
+    pub fn is_on_front_layer(&self, position: Point<f64, Logical>) -> bool {
+        self.layer_at(position, &FRONT).is_some()
     }
 
     /// Each step of the wheel goes to the next workspace or window.
@@ -1138,6 +1151,26 @@ impl State {
             self.update_windows();
         }
     }
+}
+
+/// The surface of an app at this position, and the position of its corner. Both positions are relative
+/// to the screen. A menu can be outside its window.
+pub fn surface_on(
+    placements: &[Placement<Window>],
+    position: Point<f64, Logical>,
+) -> Option<(WlSurface, Point<f64, Logical>)> {
+    let find = |kind: WindowSurfaceType, inside: bool| {
+        placements.iter().find_map(|place| {
+            let is_outside = !place.rect.contains(position.x, position.y);
+            if inside && is_outside && !place.floating {
+                return None;
+            }
+            surface_in(place, position, kind)
+        })
+    };
+    let popup = WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE;
+    let window = WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE;
+    find(popup, false).or_else(|| find(window, true))
 }
 
 /// The surface of a window at this position, and the position of its corner. Both positions are

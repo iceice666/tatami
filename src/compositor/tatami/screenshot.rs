@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use image::codecs::png::PngEncoder;
-use image::{ExtendedColorType, ImageEncoder};
+use image::imageops::{FilterType, resize};
+use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::channel::{self, Sender};
 use smithay::reexports::rustix::fs::{OFlags, fcntl_setfl};
@@ -21,6 +22,7 @@ use smithay::wayland::selection::data_device::set_data_device_selection;
 
 use super::State;
 use super::bus::Notice;
+use super::picture::Pixels;
 
 const PNG: &str = "image/png";
 /// The directory in the home directory.
@@ -148,8 +150,25 @@ fn save_in(directory: &Path, name: &str, png: &[u8]) -> Result<PathBuf> {
     bail!("there are too many pictures with the name {name}")
 }
 
+/// Claude does not accept pictures with a longer edge from tools.
+const LONGEST_EDGE: u32 = 1568;
+
+/// A PNG file that is small enough for an AI agent.
+pub fn small(pixels: Pixels) -> Result<Vec<u8>> {
+    let (width, height) = pixels.size;
+    let longest = width.max(height);
+    if longest <= LONGEST_EDGE {
+        return encode(pixels.data, width, height);
+    }
+    let size = |edge: u32| (edge * LONGEST_EDGE / longest).max(1);
+    let image = RgbaImage::from_raw(width, height, pixels.data).context("the picture is broken")?;
+    let image = resize(&image, size(width), size(height), FilterType::Triangle);
+    let (width, height) = image.dimensions();
+    encode(image.into_raw(), width, height)
+}
+
 /// The pixels have the color multiplied with the alpha value, and a PNG file does not.
-fn encode(mut pixels: Vec<u8>, width: u32, height: u32) -> Result<Vec<u8>> {
+pub fn encode(mut pixels: Vec<u8>, width: u32, height: u32) -> Result<Vec<u8>> {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = u32::from(pixel[3]);
         if alpha != 0 && alpha != 255 {

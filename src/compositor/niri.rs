@@ -88,6 +88,7 @@ impl Compositor for Niri {
     async fn run(&self, command: Command) -> Result<()> {
         let command = match command {
             Command::Mirror(mirror) => return self.mirror.show(mirror).await,
+            Command::Agent { .. } => bail!("There are no agents in niri"),
             command => command,
         };
         for request in requests(command) {
@@ -196,6 +197,7 @@ fn snapshot(state: &EventStreamState) -> Snapshot {
     Snapshot {
         workspaces,
         windows,
+        agents: Vec::new(),
     }
 }
 
@@ -241,7 +243,8 @@ fn actions(command: Command) -> Vec<Action> {
         Command::EnableOutput { .. }
         | Command::SetResolution { .. }
         | Command::SetScale { .. }
-        | Command::Mirror(_) => {
+        | Command::Mirror(_)
+        | Command::Agent { .. } => {
             unreachable!("these commands are not actions")
         }
     }

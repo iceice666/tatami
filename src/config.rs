@@ -65,6 +65,10 @@ pub fn state_dir(home: &Path) -> PathBuf {
     xdg_dir("XDG_STATE_HOME", home, ".local/state")
 }
 
+pub fn cache_dir(home: &Path) -> PathBuf {
+    xdg_dir("XDG_CACHE_HOME", home, ".cache")
+}
+
 fn xdg_dir(variable: &str, home: &Path, default: &str) -> PathBuf {
     std::env::var_os(variable)
         .map_or_else(|| home.join(default), PathBuf::from)

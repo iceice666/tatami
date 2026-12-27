@@ -2,6 +2,7 @@
 //!
 //! There can be more than one screen and more than one seat. Each seat controls one screen.
 
+mod agent;
 mod bus;
 mod cast;
 mod control;
@@ -83,6 +84,7 @@ use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 
+use self::agent::{Agent, is_user};
 use self::cast::Casts;
 use self::control::{Socket, Watchers};
 use self::cursor::Cursor;
@@ -159,6 +161,8 @@ struct Scene {
     is_mirror: bool,
     lock: Option<WlSurface>,
     placements: Vec<Placement<Window>>,
+    /// The screens of the agents, on their workspaces.
+    agents: Vec<agent::View>,
     /// The bars and the menus in front of the windows, and the surfaces behind them.
     front: Vec<LayerPlace>,
     back: Vec<LayerPlace>,
@@ -257,6 +261,8 @@ struct State {
 
     screens: Vec<Screen>,
     people: Vec<Person>,
+    /// The agents have their own screens and seats, so they cannot disturb the user.
+    agents: Vec<Agent>,
     /// The windows that have no content yet.
     new_windows: Vec<Window>,
     popups: PopupManager,
@@ -317,15 +323,15 @@ struct Protocols {
 impl Protocols {
     fn new(display: &DisplayHandle, events: LoopHandle<'static, State>) -> Self {
         let primary = PrimarySelectionState::new::<State>(display);
-        let wlr = WlrDataControlState::new::<State, _>(display, Some(&primary), |_| true);
-        let ext = ExtDataControlState::new::<State, _>(display, Some(&primary), |_| true);
+        let wlr = WlrDataControlState::new::<State, _>(display, Some(&primary), is_user);
+        let ext = ExtDataControlState::new::<State, _>(display, Some(&primary), is_user);
         Self {
             compositor: CompositorState::new_v6::<State>(display),
             xdg_shell: XdgShellState::new_with_capabilities::<State>(
                 display,
                 [WmCapabilities::Fullscreen],
             ),
-            layer_shell: WlrLayerShellState::new::<State>(display),
+            layer_shell: WlrLayerShellState::new_with_filter::<State, _>(display, is_user),
             shm: ShmState::new::<State>(display, Vec::new()),
             seats: SeatState::new(),
             data_device: DataDeviceState::new::<State>(display),
@@ -340,12 +346,12 @@ impl Protocols {
             _cursor_shape: CursorShapeManagerState::new::<State>(display),
             _single_pixel: SinglePixelBufferState::new::<State>(display),
             _pointer_gestures: PointerGesturesState::new::<State>(display),
-            session_lock: SessionLockManagerState::new::<State, _>(display, |_| true),
+            session_lock: SessionLockManagerState::new::<State, _>(display, is_user),
             idle_notifier: IdleNotifierState::new(display, events),
             _idle_inhibit: IdleInhibitManagerState::new::<State>(display),
             _text_input: TextInputManagerState::new::<State>(display),
-            _input_method: InputMethodManagerState::new::<State, _>(display, |_| true),
-            _virtual_keyboard: VirtualKeyboardManagerState::new::<State, _>(display, |_| true),
+            _input_method: InputMethodManagerState::new::<State, _>(display, is_user),
+            _virtual_keyboard: VirtualKeyboardManagerState::new::<State, _>(display, is_user),
         }
     }
 }
@@ -354,6 +360,8 @@ impl Protocols {
 #[derive(Default)]
 struct Client {
     compositor: CompositorClientState,
+    /// The ID of the agent that this app belongs to.
+    agent: Option<u64>,
 }
 
 impl ClientData for Client {
@@ -399,7 +407,9 @@ pub fn run(command: Vec<String>, role: Role) -> Result<()> {
         .shm
         .update_formats(backend.renderer().shm_formats());
     screencopy::share_screens(&handle);
-    let mut seat = protocols.seats.new_wl_seat(&handle, "user");
+    let mut seat = protocols
+        .seats
+        .new_wl_seat_with_filter(&handle, "user", is_user);
     let keyboard = seat.add_keyboard(XkbConfig::default(), 600, 25);
     let keyboard = keyboard.context("cannot load the keyboard layout")?;
     if !backend.is_nested() {
@@ -442,6 +452,7 @@ pub fn run(command: Vec<String>, role: Role) -> Result<()> {
             wheel: (0.0, 0.0),
             layer: None,
         }],
+        agents: Vec::new(),
         new_windows: Vec::new(),
         popups: PopupManager::default(),
         visible_layers: Vec::new(),
@@ -466,7 +477,7 @@ pub fn run(command: Vec<String>, role: Role) -> Result<()> {
     };
     if let Backend::Nested(nested) = &state.backend {
         let output = nested.output.clone();
-        output.create_global::<State>(&state.display);
+        output.create_global_with_filter::<State, _>(&state.display, is_user);
         state.add_screen(output);
     }
     state.scan_displays();
@@ -485,6 +496,7 @@ pub fn run(command: Vec<String>, role: Role) -> Result<()> {
     let address = bus::Address {
         socket: state.socket.clone(),
         core: state.core_socket().display().to_string(),
+        compositor: state.control.path.display().to_string(),
         x11: state.x11.as_ref().map(|x11| x11.display.clone()),
     };
     let address = (!state.backend.is_nested() && role != Role::Login).then_some(address);
@@ -633,11 +645,16 @@ impl State {
 
     /// The window with this surface, if it is on a screen.
     fn window(&self, surface: &WlSurface) -> Option<Window> {
-        let windows = self.screens.iter().flat_map(|screen| {
-            let windows = screen.monitor.windows();
-            windows.map(|(window, _)| window)
-        });
-        find(windows, surface).cloned()
+        let screens = self.screens.iter().map(|screen| &screen.monitor);
+        let monitors = screens.chain(self.agents.iter().map(|agent| &agent.monitor));
+        let windows = monitors.flat_map(Monitor::windows);
+        find(windows.map(|(window, _)| window), surface).cloned()
+    }
+
+    /// The layouts of the user, and of the agents.
+    fn monitors_mut(&mut self) -> impl Iterator<Item = &mut Monitor<Window>> {
+        let screens = self.screens.iter_mut().map(|screen| &mut screen.monitor);
+        screens.chain(self.agents.iter_mut().map(|agent| &mut agent.monitor))
     }
 
     /// Sends the sizes and the focus to the windows after a change of the layout.
@@ -656,8 +673,8 @@ impl State {
         let monitors = monitors.map(|person| &self.screens[person.screen].monitor);
         let focused = monitors.map(|monitor| monitor.focused().filter(|_| !is_locked).cloned());
         let focused: Vec<_> = focused.collect();
-        for screen in &mut self.screens {
-            screen.monitor.raise_dialogs(|dialog, parent| {
+        for monitor in self.monitors_mut() {
+            monitor.raise_dialogs(|dialog, parent| {
                 let parent = parent.toplevel().map(|parent| parent.wl_surface());
                 let wanted = dialog.toplevel().and_then(|dialog| dialog.parent());
                 wanted.is_some() && wanted.as_ref() == parent
@@ -696,6 +713,10 @@ impl State {
             if keyboard.current_focus() != surface {
                 keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
             }
+        }
+        self.release_agents();
+        for index in 0..self.agents.len() {
+            self.update_agent(index);
         }
         self.backend.request_redraw(None);
     }
@@ -897,6 +918,7 @@ impl State {
         let area = screen.area();
         let pointer = area.contains(pointer).then(|| pointer - area.loc);
         let is_locked = matches!(self.lock, Lock::Closing(_) | Lock::Closed(_));
+        let agents = agent::views(&self.agents, &screen.monitor, now);
         let drag_image = self.drag_image.as_ref().zip(pointer);
         let drag_image = drag_image
             .filter(|(image, _)| image.surface.is_alive())
@@ -917,6 +939,7 @@ impl State {
                 is_mirror: !is_locked,
                 lock: lock.map(|lock| lock.wl_surface().clone()),
                 placements: Vec::new(),
+                agents: Vec::new(),
                 front: layer::layers_on(&screen.output, front),
                 back: Vec::new(),
                 rows: Vec::new(),
@@ -934,6 +957,7 @@ impl State {
             is_mirror: false,
             lock: None,
             placements,
+            agents,
             front: layer::layers_on(&screen.output, screen.front_layers()),
             back: layer::layers_on(&screen.output, &layer::BACK),
             rows: screen.monitor.rows(now),
@@ -981,6 +1005,9 @@ impl State {
             for (window, _) in monitor.windows() {
                 window.send_frame(output, now, Some(HIDDEN_FRAME), on_screen);
             }
+        }
+        for agent in &self.agents {
+            agent.send_hidden_frames(now, HIDDEN_FRAME);
         }
     }
 }

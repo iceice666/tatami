@@ -526,6 +526,10 @@ impl Shell {
                 let close = Task::batch([self.close_panel(), self.close_menu()]);
                 Task::batch([close, send(Request::FocusWindow(id))])
             }
+            bar::Message::Agent(agent, action) => {
+                let close = Task::batch([self.close_panel(), self.close_menu()]);
+                Task::batch([close, send(Request::Agent { agent, action })])
+            }
             bar::Message::Press => Task::batch([self.close_panel(), self.close_menu()]),
             bar::Message::Tray(click, item) => {
                 let close = self.close_panel();
@@ -1093,6 +1097,7 @@ mod tests {
         let bar = |output: &str| Bar {
             output: output.into(),
             workspace: None,
+            agents: Vec::new(),
         };
         let bars = vec![bar("HDMI-A-1"), bar("eDP-1")];
         let mut projection = Projection::default();

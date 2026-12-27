@@ -32,6 +32,7 @@ use zbus::{Connection, interface};
 use super::control::{names, window_id};
 use super::screenshot::{self, Tools};
 use super::{Client, Screen, State, idle};
+use crate::compositor::remote;
 use crate::compositor::{self, is_laptop};
 use crate::ipc;
 
@@ -74,6 +75,11 @@ pub enum Notice {
     DisplaysChanged,
     /// The file with the new screenshot, or the error.
     Screenshot(Result<PathBuf, String>),
+    /// An agent asks the user to do something.
+    AgentAsks {
+        title: String,
+        text: String,
+    },
 }
 
 /// How the apps find the compositor.
@@ -83,6 +89,8 @@ pub struct Address {
     pub socket: String,
     /// The path of the socket of the core.
     pub core: String,
+    /// The path of the socket of the compositor.
+    pub compositor: String,
     /// The X11 display, if X11 apps can run.
     pub x11: Option<String>,
 }
@@ -703,9 +711,7 @@ async fn run(
         }
         let _ = calls.send(Call::Ready);
         while let Some(notice) = notices.recv().await {
-            if let Notice::Screenshot(result) = notice {
-                show_result(&bus, result);
-            }
+            tell_user(&bus, notice);
         }
     };
     tokio::select! {
@@ -807,26 +813,39 @@ async fn tell(bus: &Connection, casts: &ScreenCast, notice: Notice) -> zbus::Res
             let emitter = SignalEmitter::new(bus, "/org/gnome/Mutter/DisplayConfig")?;
             DisplayConfig::monitors_changed(&emitter).await
         }
-        Notice::Screenshot(result) => {
-            show_result(bus, result);
+        notice => {
+            tell_user(bus, notice);
             Ok(())
         }
     }
 }
 
+/// Shows the notices that need no other program.
+fn tell_user(bus: &Connection, notice: Notice) {
+    match notice {
+        Notice::Screenshot(result) => show_result(bus, &result),
+        Notice::AgentAsks { title, text } => notify(bus, String::new(), title, text),
+        _ => {}
+    }
+}
+
 /// Tells the user about a new screenshot.
-fn show_result(bus: &Connection, result: Result<PathBuf, String>) {
+fn show_result(bus: &Connection, result: &Result<PathBuf, String>) {
+    let (image, title, text) = match result {
+        Ok(path) => (
+            file_url(path),
+            "Screenshot captured",
+            "You can paste the image from the clipboard.",
+        ),
+        Err(error) => (String::new(), "Cannot take a screenshot", error.as_str()),
+    };
+    notify(bus, image, title.into(), text.into());
+}
+
+fn notify(bus: &Connection, image: String, title: String, text: String) {
     let bus = bus.clone();
     // The service for the notifications can be slow or not there.
     tokio::spawn(async move {
-        let (image, title, text) = match &result {
-            Ok(path) => (
-                file_url(path),
-                "Screenshot captured",
-                "You can paste the image from the clipboard.",
-            ),
-            Err(error) => (String::new(), "Cannot take a screenshot", error.as_str()),
-        };
         let name = "org.freedesktop.Notifications";
         let actions: &[&str] = &[];
         let hints = HashMap::from([
@@ -853,6 +872,8 @@ async fn share_environment(bus: &Connection, address: &Address) -> Environment {
         ("DISPLAY", address.x11.clone()),
         // `swayidle` and other services run `tatami ctl`.
         (ipc::SOCKET_ENV, Some(address.core.clone())),
+        // `tatami mcp` can run in a terminal that D-Bus started.
+        (remote::SOCKET_ENV, Some(address.compositor.clone())),
         ("XDG_CURRENT_DESKTOP", Some(DESKTOP.to_owned())),
         ("XDG_SESSION_TYPE", Some("wayland".to_owned())),
     ];

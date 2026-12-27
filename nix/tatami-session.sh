@@ -22,4 +22,5 @@ systemd-cat --identifier=tatami @tatami@ compositor --shell
 # The compositor cannot do this after a crash.
 systemctl --user stop tatami-session.target
 systemctl --user unset-environment \
-  WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP TATAMI_SOCKET
+  WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP \
+  TATAMI_SOCKET TATAMI_COMPOSITOR

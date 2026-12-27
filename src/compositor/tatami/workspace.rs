@@ -86,6 +86,8 @@ pub struct Workspace<W> {
     /// The removed output that had this workspace. The workspace goes back when the output comes
     /// back.
     pub origin: Option<String>,
+    /// The ID of an agent. The workspace shows the screen of this agent, and has no windows.
+    pub agent: Option<u64>,
     pub tiles: Vec<Tile<W>>,
     /// The index of the focused tile. It is 0 if there are no tiles.
     pub focus: usize,
@@ -109,6 +111,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             name: None,
             origin: None,
+            agent: None,
             tiles: Vec::new(),
             focus: 0,
             view: Motion::Rest(-GAP),
@@ -121,7 +124,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
 
     /// Whether the workspace can go away.
     pub fn is_spare(&self) -> bool {
-        self.is_empty() && self.name.is_none()
+        self.is_empty() && self.name.is_none() && self.agent.is_none()
     }
 
     pub fn is_empty(&self) -> bool {

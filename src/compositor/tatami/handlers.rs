@@ -52,6 +52,7 @@ use smithay::wayland::shell::xdg::{
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::tablet_manager::TabletSeatHandler;
 
+use super::agent;
 use super::layer::root_of;
 use super::monitor::Request;
 use super::render::content_corner;
@@ -93,6 +94,10 @@ impl CompositorHandler for State {
             && let Err(error) = popup.send_configure()
         {
             tracing::warn!("cannot open a menu: {error}");
+        }
+        if let Some(index) = self.agent_of(surface) {
+            self.agent_drew(index);
+            return;
         }
         self.continue_lock();
         self.move_drag_image(surface);
@@ -148,12 +153,19 @@ impl State {
             } else if let Some(toplevel) = window.toplevel()
                 && !toplevel.is_initial_configure_sent()
             {
+                let agent = self
+                    .agent_of(surface)
+                    .map(|index| &self.agents[index].monitor);
+                let is_agent = agent.is_some();
                 let monitor = &self.screens[self.people[0].screen].monitor;
+                let monitor = agent.unwrap_or(monitor);
                 let fullscreen = wants_fullscreen(toplevel);
                 let size = if fullscreen {
                     Some(monitor.size())
                 } else if rules::opens_floating(&window) {
                     rules::first_size(&window).map(|size| monitor.part_of_area(size))
+                } else if is_agent {
+                    Some(monitor.new_size(1.0))
                 } else {
                     Some(monitor.new_size(rules::width(&window)))
                 };
@@ -180,6 +192,22 @@ impl State {
             .filter(|toplevel| wants_fullscreen(toplevel))
             .is_some();
         let opened = window.clone();
+        if let Some(index) = toplevel.and_then(|toplevel| self.agent_of(toplevel.wl_surface())) {
+            let parent = toplevel.and_then(ToplevelSurface::parent);
+            let parent = parent.and_then(|parent| self.window(&parent));
+            let monitor = &mut self.agents[index].monitor;
+            if rules::opens_floating(&window) {
+                let size = window.geometry().size.to_f64();
+                monitor.insert_float(None, window, (size.w, size.h), parent.as_ref(), now);
+            } else {
+                monitor.insert(None, window, 1.0, now);
+            }
+            if fullscreen {
+                monitor.enter_fullscreen(&opened, now);
+            }
+            self.update_agent(index);
+            return;
+        }
         let workspace = rules::workspace(&window).and_then(|name| {
             let mut screens = self.screens.iter().enumerate();
             screens.find_map(|(index, screen)| Some((index, screen.monitor.find_name(name)?)))
@@ -222,8 +250,8 @@ impl State {
         }
         // The size that the app knew when it drew this content.
         let known = toplevel.with_committed_state(|state| state.and_then(|state| state.size));
-        for screen in &mut self.screens {
-            let request = screen.monitor.windows().find(|(one, _)| *one == window);
+        for monitor in self.monitors_mut() {
+            let request = monitor.windows().find(|(one, _)| *one == window);
             let Some((_, Request { size: wanted, .. })) = request.filter(|(_, one)| one.floating)
             else {
                 continue;
@@ -231,7 +259,7 @@ impl State {
             let wanted = (wanted.0.round() as i32, wanted.1.round() as i32);
             let is_answer = known.is_none_or(|known| (known.w, known.h) == wanted);
             let size = (f64::from(size.w), f64::from(size.h));
-            screen.monitor.drew(window, size, is_answer);
+            monitor.drew(window, size, is_answer);
         }
     }
 
@@ -247,14 +275,18 @@ impl State {
 
     fn remove(&mut self, window: &Window) {
         let now = self.now();
-        for screen in &mut self.screens {
-            screen.monitor.remove(window, now);
+        for monitor in self.monitors_mut() {
+            monitor.remove(window, now);
         }
         self.update_windows();
     }
 
     /// The surface that gets the keyboard of this seat.
     fn focused_surface(&self, seat: &Seat<Self>) -> Option<WlSurface> {
+        if let Some(index) = self.agent_with_seat(seat) {
+            let window = self.agents[index].monitor.focused()?;
+            return Some(window.toplevel()?.wl_surface().clone());
+        }
         let mut people = self.people.iter();
         let index = people.position(|person| person.seat == *seat)?;
         if self.is_locked() {
@@ -272,7 +304,8 @@ impl State {
     fn send_first_scale(&self, surface: &WlSurface) {
         let layer = self.layer(&root_of(surface));
         let screen = layer.map_or(self.people[0].screen, |(screen, _)| screen);
-        let output = &self.screens[screen].output;
+        let output = self.agent_output(surface);
+        let output = output.unwrap_or(&self.screens[screen].output);
         with_states(surface, |data| send_scale(output, surface, data));
     }
 
@@ -282,8 +315,8 @@ impl State {
         let Ok(root) = find_popup_root_surface(kind) else {
             return;
         };
-        let place = |screen: &Screen, corner: Point<i32, Logical>| {
-            let mut area = Rectangle::from_size(screen.size().to_i32_round());
+        let place = |size: Size<i32, Logical>, corner: Point<i32, Logical>| {
+            let mut area = Rectangle::from_size(size);
             area.loc -= corner;
             match kind {
                 PopupKind::Xdg(popup) => {
@@ -301,17 +334,21 @@ impl State {
             }
         };
         if let Some((screen, layer)) = self.layer(&root) {
-            place(&self.screens[screen], layer.corner);
+            place(self.screens[screen].size().to_i32_round(), layer.corner);
             return;
         }
         let Some(window) = self.window(&root) else {
             return;
         };
-        for screen in &self.screens {
-            let mut placements = screen.monitor.placements(now).into_iter();
+        let screens = self.screens.iter();
+        let screens = screens.map(|screen| (screen.size().to_i32_round(), &screen.monitor));
+        let agents = self.agents.iter();
+        let agents = agents.map(|agent| (agent::size(), &agent.monitor));
+        for (size, monitor) in screens.chain(agents) {
+            let mut placements = monitor.placements(now).into_iter();
             if let Some(window) = placements.find(|place| place.window == window) {
                 let (x, y) = content_corner(&window);
-                place(screen, (x as i32, y as i32).into());
+                place(size, (x as i32, y as i32).into());
             }
         }
     }
@@ -399,6 +436,7 @@ impl XdgShellHandler for State {
             let mut screens = self.screens.iter();
             let target = screens.position(|screen| Some(&screen.output) == output.as_ref());
             if let Some(target) = target
+                && self.agent_of(surface.wl_surface()).is_none()
                 && !self.screens[target].monitor.has(&window)
             {
                 let mut monitors = self.screens.iter_mut().map(|screen| &mut screen.monitor);
@@ -407,12 +445,16 @@ impl XdgShellHandler for State {
                     monitor.give(monitor.active_id(), item, now);
                 }
             }
-            for screen in &mut self.screens {
-                screen.monitor.enter_fullscreen(&window, now);
+            for monitor in self.monitors_mut() {
+                monitor.enter_fullscreen(&window, now);
             }
             self.update_windows();
         } else {
-            let size = self.screens[self.people[0].screen].size().to_i32_round();
+            let size = if self.agent_of(surface.wl_surface()).is_some() {
+                agent::size()
+            } else {
+                self.screens[self.people[0].screen].size().to_i32_round()
+            };
             surface.with_pending_state(|state| {
                 state.states.set(WindowState::Fullscreen);
                 state.size = Some(size);
@@ -427,8 +469,8 @@ impl XdgShellHandler for State {
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
         let now = self.now();
         if let Some(window) = self.window(surface.wl_surface()) {
-            for screen in &mut self.screens {
-                screen.monitor.leave_fullscreen(&window, now);
+            for monitor in self.monitors_mut() {
+                monitor.leave_fullscreen(&window, now);
             }
             self.update_windows();
         } else {
@@ -570,13 +612,20 @@ impl SeatHandler for State {
         &mut self.protocols.seats
     }
 
-    fn cursor_image(&mut self, _: &Seat<Self>, image: CursorImageStatus) {
+    fn cursor_image(&mut self, seat: &Seat<Self>, image: CursorImageStatus) {
+        if let Some(index) = self.agent_with_seat(seat) {
+            self.agents[index].cursor = image;
+            self.redraw_agent(index);
+            return;
+        }
         self.cursor.set(image);
         self.backend.request_redraw(None);
     }
 
-    fn led_state_changed(&mut self, _: &Seat<Self>, leds: LedState) {
-        if let Backend::Tty(tty) = &mut self.backend {
+    fn led_state_changed(&mut self, seat: &Seat<Self>, leds: LedState) {
+        if self.agent_with_seat(seat).is_none()
+            && let Backend::Tty(tty) = &mut self.backend
+        {
             tty.show_leds(leds);
         }
     }
@@ -615,6 +664,9 @@ impl DndGrabHandler for State {
         seat: Seat<Self>,
         location: Point<f64, Logical>,
     ) {
+        if self.agent_with_seat(&seat).is_some() {
+            return;
+        }
         self.drag_image = None;
         // The pointer still has its grab here.
         self.events.insert_idle(move |state| {
@@ -633,7 +685,10 @@ impl DndGrabHandler for State {
         });
     }
 
-    fn cancelled(&mut self, _: Seat<Self>, _: Point<f64, Logical>) {
+    fn cancelled(&mut self, seat: Seat<Self>, _: Point<f64, Logical>) {
+        if self.agent_with_seat(&seat).is_some() {
+            return;
+        }
         self.drag_image = None;
         self.backend.request_redraw(None);
     }
@@ -653,8 +708,12 @@ impl WaylandDndGrabHandler for State {
             .as_ref()
             .and_then(|pointer| pointer.grab_start_data());
         if let Some((pointer, start)) = pointer.zip(start) {
+            let is_agent = self.agent_with_seat(&seat).is_some();
             let grab = DnDGrab::new_pointer(&self.display, start, source, seat);
             pointer.set_grab(self, grab, serial, Focus::Keep);
+            if is_agent {
+                return;
+            }
             self.drag_image = image.map(|surface| DragImage {
                 surface,
                 offset: Point::default(),

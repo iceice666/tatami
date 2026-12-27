@@ -1,6 +1,6 @@
 //! The actions that `tatami ctl` can start.
 
-mod launch;
+pub mod launch;
 mod worktree;
 
 use std::path::{Path, PathBuf};
@@ -600,6 +600,7 @@ mod tests {
                 floating: false,
                 ..Window::default()
             }],
+            agents: Vec::new(),
         };
         Fixture {
             _dir: dir,

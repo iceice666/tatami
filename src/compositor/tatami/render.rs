@@ -22,11 +22,13 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Physical, Point, Rectangle};
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufState};
 
+use super::agent::View;
 use super::cursor::Cursor;
 use super::layer::LayerPlace;
 use super::monitor::{Placement, Rect};
 use super::{Scene, State};
-use crate::theme::Theme;
+use crate::compositor::AgentState;
+use crate::theme::{self, Theme};
 
 /// The width of the line around the focused window.
 const RING: f64 = 3.0;
@@ -59,6 +61,8 @@ struct Backdrop(Id);
 pub struct Shapes {
     rows: HashMap<u64, Id>,
     mark: Option<Id>,
+    /// The background of each agent, and the lines around it.
+    agents: HashMap<u64, (Id, Ring)>,
 }
 
 /// How much of the dragged window hides the things behind it.
@@ -137,6 +141,12 @@ pub fn parts(
         }
     }
     shapes
+        .agents
+        .retain(|id, _| scene.agents.iter().any(|view| view.agent == *id));
+    for view in &scene.agents {
+        add_view(&mut parts, renderer, view, cursor, shapes, theme, scale);
+    }
+    shapes
         .rows
         .retain(|id, _| scene.rows.iter().any(|(row, _)| row == id));
     if scene.rows.is_empty() {
@@ -154,6 +164,45 @@ pub fn parts(
         add_rect(&mut parts, id, *rect, scale, color(theme.surface));
     }
     parts
+}
+
+/// The screen of an agent. The line around it has a different color from the line around a window.
+pub fn add_view(
+    parts: &mut Vec<Part>,
+    renderer: &mut GlesRenderer,
+    view: &View,
+    cursor: &mut Cursor,
+    shapes: &mut Shapes,
+    theme: &Theme,
+    scale: f64,
+) {
+    cursor.add_image(parts, renderer, view.cursor.clone(), view.pointer, scale);
+    for place in &view.placements {
+        add_popups(parts, renderer, place, scale);
+    }
+    for place in &view.placements {
+        add_window(parts, renderer, place, scale);
+        if place.focused {
+            add_ring(parts, place, scale, color(theme.primary));
+        }
+    }
+    let (background, ring) = shapes.agents.entry(view.agent).or_insert_with(|| {
+        let ring = Ring::default();
+        (Id::new(), ring)
+    });
+    add_rect(
+        parts,
+        background.clone(),
+        view.rect,
+        scale,
+        color(theme.surface),
+    );
+    let line = match view.state {
+        AgentState::Running => theme::AGENT,
+        AgentState::Paused => theme.outline,
+        AgentState::Waiting(_) | AgentState::WantsWindow(_) => theme.error,
+    };
+    add_lines(parts, ring, view.rect, RING, scale, color(line));
 }
 
 /// The color behind everything. In the overview, it is darker than the workspaces.
@@ -370,20 +419,31 @@ fn add_window(
 }
 
 fn add_ring(parts: &mut Vec<Part>, place: &Placement<Window>, scale: f64, color: Color32F) {
-    let line = RING * place.zoom;
+    let ring = place.window.user_data().get_or_insert(Ring::default);
+    add_lines(parts, ring, place.rect, RING * place.zoom, scale, color);
+}
+
+/// Four lines around an area.
+fn add_lines(
+    parts: &mut Vec<Part>,
+    ring: &Ring,
+    area: Rect,
+    line: f64,
+    scale: f64,
+    color: Color32F,
+) {
     let Rect {
         x,
         y,
         width,
         height,
-    } = place.rect;
+    } = area;
     let lines = [
         (x - line, y - line, width + 2.0 * line, line),
         (x - line, y + height, width + 2.0 * line, line),
         (x - line, y, line, height),
         (x + width, y, line, height),
     ];
-    let ring = place.window.user_data().get_or_insert(Ring::default);
     for (id, (x, y, width, height)) in ring.0.iter().zip(lines) {
         let line = Rect {
             x,
