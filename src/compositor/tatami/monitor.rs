@@ -50,6 +50,15 @@ impl Rect {
     pub fn contains(&self, x: f64, y: f64) -> bool {
         (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
     }
+
+    /// The same corner with more pixels of a window that has this zoom.
+    pub fn larger(self, extra: (f64, f64), zoom: f64) -> Self {
+        Self {
+            width: (self.width + extra.0 * zoom).max(1.0),
+            height: (self.height + extra.1 * zoom).max(1.0),
+            ..self
+        }
+    }
 }
 
 /// A window that is visible on the output.
@@ -67,6 +76,9 @@ pub struct Placement<W> {
     pub fullscreen: bool,
     /// How far the window is open, from 0 to 1. `rect` and `zoom` are always for an open window.
     pub opening: f64,
+    /// How much wider and higher the user sees the window than `rect`, while its size changes. The
+    /// unit is a pixel of the window, so `zoom` is not in it.
+    pub extra: (f64, f64),
 }
 
 /// What the layout wants from an app.
@@ -541,8 +553,15 @@ impl<W: Clone + PartialEq> Monitor<W> {
         let Some(old) = self.place_in_row(row, window, now) else {
             return;
         };
-        let tile_top = self.tile_top();
+        let (tile_top, tile_height) = (self.tile_top(), self.tile_height());
         let row = &mut self.workspaces[row];
+        // The window goes to its new size from the size that the user sees.
+        let shrink = |extra: (Motion, Motion), size: (f64, f64)| {
+            let width = old.width + extra.0.value(now) - size.0;
+            let height = old.height + extra.1.value(now) - size.1;
+            let extra = |distance| Motion::from_to(distance, 0.0, 0.0, now);
+            (extra(width), extra(height))
+        };
         match row.take(window, width, now) {
             Some(Item::Tile(tile)) => {
                 let moved = Rect {
@@ -555,9 +574,12 @@ impl<W: Clone + PartialEq> Monitor<W> {
                 float.resize((rect.width, rect.height), (0.0, 0.0));
                 float.come_from((old.x, old.y), now);
                 float.opening = tile.opening;
+                float.extra = shrink(tile.extra, (rect.width, rect.height));
                 row.insert_float(float);
             }
             Some(Item::Float(float)) => {
+                // The window can still be on its way to its place.
+                let (x, y) = float.position(now);
                 let mut tile = Tile::new(float.window);
                 tile.width = ((old.width + GAP) / (width - GAP)).clamp(MIN_WIDTH, 1.0);
                 tile.floated = Some(old);
@@ -566,8 +588,9 @@ impl<W: Clone + PartialEq> Monitor<W> {
                 row.insert(index, tile, width, now);
                 let place = row.on_screen(index, width, now);
                 let tile = &mut row.tiles[index];
-                tile.offset = Motion::from_to(old.x - place, 0.0, 0.0, now);
-                tile.lift = Motion::from_to(old.y - tile_top, 0.0, 0.0, now);
+                tile.offset = Motion::from_to(x - place, 0.0, 0.0, now);
+                tile.lift = Motion::from_to(y - tile_top, 0.0, 0.0, now);
+                tile.extra = shrink(float.extra, (tile.pixels(width), tile_height));
             }
             None => {}
         }
@@ -590,6 +613,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
             self.switch_kind(row, window, now);
         }
         let (width, top) = (self.width, self.tile_top());
+        let (full, height) = (self.height, self.tile_height());
         let row = &mut self.workspaces[row];
         if let Some(index) = row.position(window)
             && row.tiles[index].fullscreen.is_none()
@@ -597,6 +621,8 @@ impl<W: Clone + PartialEq> Monitor<W> {
             row.enter_fullscreen(index, was_floating, width, now);
             let lift = &mut row.tiles[index].lift;
             *lift = Motion::from_to(lift.value(now) + top, 0.0, 0.0, now);
+            let extra = &mut row.tiles[index].extra.1;
+            *extra = Motion::from_to(extra.value(now) + height - full, 0.0, 0.0, now);
         }
         true
     }
@@ -607,6 +633,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
             return;
         };
         let (width, top) = (self.width, self.tile_top());
+        let (full, height) = (self.height, self.tile_height());
         let Some(old) = self.workspaces[place].tiles[index].fullscreen else {
             return;
         };
@@ -615,6 +642,8 @@ impl<W: Clone + PartialEq> Monitor<W> {
         row.leave_fullscreen(index, width, now);
         let lift = &mut row.tiles[index].lift;
         *lift = Motion::from_to(lift.value(now) - top, 0.0, 0.0, now);
+        let extra = &mut row.tiles[index].extra.1;
+        *extra = Motion::from_to(extra.value(now) + full - height, 0.0, 0.0, now);
         if old.was_floating {
             self.switch_kind(place, window, now);
         }
@@ -1435,6 +1464,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
                 Item::Tile(tile) => tile.opening.value(now),
                 Item::Float(float) => float.opening.value(now),
             },
+            extra: (0.0, 0.0),
         });
         let mut floats = Vec::from_iter(dragged);
         let mut front = Vec::new();
@@ -1452,7 +1482,8 @@ impl<W: Clone + PartialEq> Monitor<W> {
                     width: float.rect.width * stack.zoom,
                     height: float.rect.height * stack.zoom,
                 };
-                if self.is_visible(&rect) {
+                let extra = (float.extra.0.value(now), float.extra.1.value(now));
+                if self.is_visible(&rect.larger(extra, stack.zoom)) {
                     floats.push(Placement {
                         window: float.window.clone(),
                         rect,
@@ -1462,6 +1493,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
                         floating: true,
                         fullscreen: false,
                         opening: float.opening.value(now),
+                        extra,
                     });
                 }
             }
@@ -1477,7 +1509,8 @@ impl<W: Clone + PartialEq> Monitor<W> {
                     width: tile.pixels(self.width) * stack.zoom,
                     height: height * stack.zoom,
                 };
-                if self.is_visible(&rect) {
+                let extra = (tile.extra.0.value(now), tile.extra.1.value(now));
+                if self.is_visible(&rect.larger(extra, stack.zoom)) {
                     let list = if is_focused { &mut front } else { &mut back };
                     list.push(Placement {
                         window: tile.window.clone(),
@@ -1491,6 +1524,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
                         floating: false,
                         fullscreen,
                         opening: tile.opening.value(now),
+                        extra,
                     });
                 }
             }
@@ -1656,6 +1690,79 @@ mod tests {
         monitor.toggle_floating(ms(9000));
         monitor.move_to_workspace(true, ms(9000));
         assert_eq!(opening_of(&monitor, 7, ms(9050)), 1.0);
+    }
+
+    /// The place and the size of a window that the user sees.
+    fn seen(monitor: &Monitor<usize>, window: usize, now: u64) -> Rect {
+        let mut places = monitor.placements(ms(now)).into_iter();
+        let place = places.find(|place| place.window == window).unwrap();
+        place.rect.larger(place.extra, place.zoom)
+    }
+
+    fn is_near(one: Rect, other: Rect) -> bool {
+        let pairs = [
+            (one.x, other.x),
+            (one.y, other.y),
+            (one.width, other.width),
+            (one.height, other.height),
+        ];
+        pairs.iter().all(|(one, other)| (one - other).abs() < 0.01)
+    }
+
+    #[test]
+    fn a_tile_gets_its_new_width_slowly() {
+        let mut monitor = monitor(&[2]);
+        monitor.focus_side(Side::Left, ms(5000));
+        monitor.settle(ms(6000));
+        let before = seen(&monitor, 0, 6000);
+        monitor.set_size(&0, (0.3, 1.0), ms(6000));
+        assert!(is_near(seen(&monitor, 0, 6000), before));
+        // The layout has the new width from the start.
+        let (_, _, width) = place_of(&monitor, 0, ms(6000)).unwrap();
+        assert!((width - (990.0 * 0.3 - GAP)).abs() < 0.01);
+        for now in [6000, 6020, 6050, 6100] {
+            // The next tile stays at the edge.
+            let (left, right) = (seen(&monitor, 0, now), seen(&monitor, 1, now));
+            assert!((left.x + left.width + GAP - right.x).abs() < 0.01);
+        }
+        // A second change continues from the width that the user sees.
+        let before = seen(&monitor, 0, 6050);
+        assert!(before.width > width && before.width < 485.0);
+        monitor.set_size(&0, (0.8, 1.0), ms(6050));
+        assert!(is_near(seen(&monitor, 0, 6050), before));
+        assert!(monitor.settle(ms(6100)));
+        assert!(!monitor.settle(ms(9000)));
+        let place = &monitor.placements(ms(9000))[0];
+        assert_eq!((place.window, place.extra), (0, (0.0, 0.0)));
+    }
+
+    #[test]
+    fn nothing_jumps_when_a_window_changes_its_kind() {
+        let mut monitor = monitor(&[1]);
+        monitor.set_bars(40.0, 0.0);
+        let changes: [fn(&mut Monitor<usize>, Duration); 6] = [
+            |monitor, now| monitor.toggle_fullscreen(now),
+            |monitor, now| monitor.toggle_fullscreen(now),
+            |monitor, now| monitor.toggle_floating(now),
+            |monitor, now| monitor.toggle_fullscreen(now),
+            |monitor, now| monitor.toggle_fullscreen(now),
+            |monitor, now| monitor.toggle_floating(now),
+        ];
+        // The second time is in the middle of a movement.
+        for (start, pause) in [(6000, 3000), (40_000, 40)] {
+            for (step, change) in changes.iter().enumerate() {
+                let now = start + pause * step as u64;
+                monitor.settle(ms(now));
+                let before = seen(&monitor, 0, now);
+                change(&mut monitor, ms(now));
+                let after = seen(&monitor, 0, now);
+                assert!(
+                    is_near(after, before),
+                    "{pause} {step}: {before:?} {after:?}"
+                );
+            }
+        }
+        assert!(!monitor.settle(ms(90_000)));
     }
 
     #[test]

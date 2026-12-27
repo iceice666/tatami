@@ -27,6 +27,8 @@ pub struct Tile<W> {
     pub lift: Motion,
     /// How far the window is open, from 0 to 1.
     pub opening: Motion,
+    /// How much wider and higher the user sees the tile, while its size changes.
+    pub extra: (Motion, Motion),
     /// The last place of the window when it was floating.
     pub floated: Option<Rect>,
     pub fullscreen: Option<Fullscreen>,
@@ -49,6 +51,7 @@ impl<W> Tile<W> {
             offset: Motion::Rest(0.0),
             lift: Motion::Rest(0.0),
             opening: Motion::Rest(1.0),
+            extra: (Motion::Rest(0.0), Motion::Rest(0.0)),
             floated: None,
             fullscreen: None,
         }
@@ -346,7 +349,7 @@ impl<W: Clone + PartialEq> Workspace<W> {
         self.view.release(stop.view, velocity, now);
     }
 
-    /// Changes the tiles. The tiles move to their new places from the places where they were.
+    /// Changes the tiles. The tiles go to their new places and widths from the ones that the user sees.
     pub fn rearrange<T>(
         &mut self,
         output_width: f64,
@@ -354,11 +357,17 @@ impl<W: Clone + PartialEq> Workspace<W> {
         change: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let places = |row: &Self| -> Vec<_> {
-            let place = |index| row.on_screen(index, output_width, now);
+            let place = |index: usize| {
+                let width = row.tiles[index].pixels(output_width);
+                (row.on_screen(index, output_width, now), width)
+            };
             (0..row.tiles.len()).map(place).collect()
         };
         let windows = self.tiles.iter().map(|tile| tile.window.clone());
-        let old: Vec<_> = windows.zip(places(self)).collect();
+        let mut old: Vec<_> = windows.zip(places(self)).collect();
+        for (tile, (_, (_, width))) in self.tiles.iter().zip(&mut old) {
+            *width += tile.extra.0.value(now);
+        }
         let result = change(self);
         for tile in &mut self.tiles {
             tile.offset = Motion::Rest(0.0);
@@ -366,7 +375,8 @@ impl<W: Clone + PartialEq> Workspace<W> {
         for (index, new) in places(self).into_iter().enumerate() {
             let tile = &mut self.tiles[index];
             if let Some((_, old)) = old.iter().find(|(window, _)| *window == tile.window) {
-                tile.offset = Motion::from_to(old - new, 0.0, 0.0, now);
+                tile.offset = Motion::from_to(old.0 - new.0, 0.0, 0.0, now);
+                tile.extra.0 = Motion::from_to(old.1 - new.1, 0.0, 0.0, now);
             }
         }
         result
@@ -502,9 +512,15 @@ impl<W: Clone + PartialEq> Workspace<W> {
         is_still(self.view)
             && tile.is_some_and(|tile| {
                 tile.fullscreen.is_some()
-                    && [tile.offset, tile.lift, tile.opening]
-                        .into_iter()
-                        .all(is_still)
+                    && [
+                        tile.offset,
+                        tile.lift,
+                        tile.opening,
+                        tile.extra.0,
+                        tile.extra.1,
+                    ]
+                    .into_iter()
+                    .all(is_still)
             })
     }
 
@@ -548,9 +564,11 @@ impl<W: Clone + PartialEq> Workspace<W> {
         let mut moves = self.view.settle(now) | self.shift.settle(now);
         for tile in &mut self.tiles {
             moves |= tile.offset.settle(now) | tile.lift.settle(now) | tile.opening.settle(now);
+            moves |= tile.extra.0.settle(now) | tile.extra.1.settle(now);
         }
         for float in &mut self.floats {
             moves |= float.offset.settle(now) | float.lift.settle(now) | float.opening.settle(now);
+            moves |= float.extra.0.settle(now) | float.extra.1.settle(now);
         }
         moves
     }

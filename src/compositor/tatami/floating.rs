@@ -29,6 +29,8 @@ pub struct Float<W> {
     pub lift: Motion,
     /// How far the window is open, from 0 to 1.
     pub opening: Motion,
+    /// How much wider and higher the user sees the window, after it was a tile.
+    pub extra: (Motion, Motion),
 }
 
 impl<W> Float<W> {
@@ -41,6 +43,7 @@ impl<W> Float<W> {
             offset: Motion::Rest(0.0),
             lift: Motion::Rest(0.0),
             opening: Motion::Rest(1.0),
+            extra: (Motion::Rest(0.0), Motion::Rest(0.0)),
         }
     }
 

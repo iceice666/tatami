@@ -20,7 +20,7 @@ use smithay::desktop::{PopupManager, Window};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as WindowState;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Physical, Point, Rectangle};
+use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufState};
 
 use super::agent::View;
@@ -141,13 +141,12 @@ pub fn parts(
         let own = add_layer(&mut parts, renderer, place, Point::default(), scale, 1.0);
         panes.push((place.surface.wl_surface().clone(), own));
     }
-    let placements: Vec<_> = scene.placements.iter().map(growing).collect();
-    for place in &placements {
-        add_popups(&mut parts, renderer, place, scale);
+    let windows: Vec<_> = scene.placements.iter().map(Shown::new).collect();
+    for shown in &windows {
+        add_popups(&mut parts, renderer, shown, scale);
     }
-    let is_dragged = |place: &&Placement<Window>| place.dragged;
-    for place in placements.iter().filter(is_dragged) {
-        add_window(&mut parts, renderer, place, scale);
+    for shown in windows.iter().filter(|shown| shown.place.dragged) {
+        add_window(&mut parts, renderer, shown, scale);
     }
     if let Some(mark) = scene.mark {
         let id = shapes.mark.get_or_insert_with(Id::new).clone();
@@ -159,11 +158,11 @@ pub fn parts(
             color(theme.accent) * MARK_ALPHA,
         );
     }
-    for place in placements.iter().filter(|place| !place.dragged) {
-        add_window(&mut parts, renderer, place, scale);
-        if place.focused {
+    for shown in windows.iter().filter(|shown| !shown.place.dragged) {
+        add_window(&mut parts, renderer, shown, scale);
+        if shown.place.focused {
             let color = color(theme.accent);
-            add_ring(&mut parts, place, scale, color);
+            add_ring(&mut parts, shown, scale, color);
         }
     }
     shapes
@@ -214,14 +213,14 @@ pub fn add_view(
     scale: f64,
 ) {
     cursor.add_image(parts, renderer, view.cursor.clone(), view.pointer, scale);
-    let placements: Vec<_> = view.placements.iter().map(growing).collect();
-    for place in &placements {
-        add_popups(parts, renderer, place, scale);
+    let windows: Vec<_> = view.placements.iter().map(Shown::new).collect();
+    for shown in &windows {
+        add_popups(parts, renderer, shown, scale);
     }
-    for place in &placements {
-        add_window(parts, renderer, place, scale);
-        if place.focused {
-            add_ring(parts, place, scale, color(theme.accent));
+    for shown in &windows {
+        add_window(parts, renderer, shown, scale);
+        if shown.place.focused {
+            add_ring(parts, shown, scale, color(theme.accent));
         }
     }
     let (background, ring) = shapes.agents.entry(view.agent).or_insert_with(|| {
@@ -282,19 +281,73 @@ fn physical(rect: Rect, scale: f64) -> Rectangle<i32, Physical> {
     Rectangle::from_extremities(start, end)
 }
 
-/// The place of a window on the screen now. A window that opens grows from its center.
-fn growing(place: &Placement<Window>) -> Placement<Window> {
-    let mut place = place.clone();
-    let part = OPEN_SIZE + (1.0 - OPEN_SIZE) * place.opening;
-    let Rect { width, height, .. } = place.rect;
-    place.rect = Rect {
-        x: place.rect.x + width * (1.0 - part) / 2.0,
-        y: place.rect.y + height * (1.0 - part) / 2.0,
-        width: width * part,
-        height: height * part,
-    };
-    place.zoom *= part;
-    place
+/// What the user sees of a window now. The layout already has the place at the end of a movement.
+struct Shown<'a> {
+    place: &'a Placement<Window>,
+    rect: Rect,
+    /// The size of the lines and the menus.
+    zoom: f64,
+    /// The size of the content. The width and the height can be different until the app draws its
+    /// new size.
+    stretch: Scale<f64>,
+    /// The distance from the corner of `rect` to the content, in pixels of the window.
+    inset: Point<f64, Logical>,
+}
+
+impl<'a> Shown<'a> {
+    fn new(place: &'a Placement<Window>) -> Self {
+        // A window that opens grows from its center.
+        let part = OPEN_SIZE + (1.0 - OPEN_SIZE) * place.opening;
+        let full = place.rect.larger(place.extra, place.zoom);
+        let rect = Rect {
+            x: full.x + full.width * (1.0 - part) / 2.0,
+            y: full.y + full.height * (1.0 - part) / 2.0,
+            width: full.width * part,
+            height: full.height * part,
+        };
+        let zoom = place.zoom * part;
+        let mut stretch = Scale::from(zoom);
+        // An app that does not change its size is not stretched after the end of the movement.
+        if place.extra != (0.0, 0.0) {
+            let drawn = drawn_size(place);
+            stretch.x = stretch_of(place.rect.width / place.zoom, place.extra.0, drawn.w) * zoom;
+            stretch.y = stretch_of(place.rect.height / place.zoom, place.extra.1, drawn.h) * zoom;
+        }
+        let (x, y) = content_corner(place);
+        let inset = Point::from((x - place.rect.x, y - place.rect.y)).downscale(place.zoom);
+        Self {
+            place,
+            rect,
+            zoom,
+            stretch,
+            inset,
+        }
+    }
+
+    fn corner(&self, scale: f64) -> Point<i32, Physical> {
+        physical(self.rect, scale).loc
+    }
+}
+
+/// The size that the app drew its last content for.
+fn drawn_size(place: &Placement<Window>) -> Size<f64, Logical> {
+    let own = place.window.geometry().size;
+    let toplevel = place.window.toplevel().filter(|_| !place.floating);
+    // The content of a tile can be a bit smaller than the size that the app got.
+    let known = toplevel.and_then(|toplevel| {
+        toplevel.with_committed_state(|state| state.and_then(|state| state.size))
+    });
+    let known = known.filter(|size| size.w > 0 && size.h > 0);
+    known.unwrap_or(own).to_f64()
+}
+
+/// How much larger the content must be, so that it fills the size that the user sees. `size` is the
+/// size at the end, and `drawn` is the size that the app drew.
+fn stretch_of(size: f64, extra: f64, drawn: f64) -> f64 {
+    // The app gets a size without a fraction.
+    let is_new = (drawn - size).abs() < 1.0;
+    let drawn = if is_new { size } else { drawn.max(1.0) };
+    (size + extra).max(1.0) / drawn
 }
 
 /// Whether the app already drew its content for the full screen.
@@ -341,35 +394,14 @@ pub fn content_corner(place: &Placement<Window>) -> (f64, f64) {
     (x + space(width, size.w), y + space(height, size.h))
 }
 
-/// The position of the buffer of a window. Some apps draw a shadow outside the window.
-fn buffer_place(place: &Placement<Window>, scale: f64) -> Point<i32, Physical> {
-    let shadow = place.window.geometry().loc.to_f64().to_physical(scale);
-    content_place(place, scale) - shadow.to_i32_round()
-}
-
-fn content_place(place: &Placement<Window>, scale: f64) -> Point<i32, Physical> {
-    let (x, y) = content_corner(place);
-    physical(Rect { x, y, ..place.rect }, scale).loc
-}
-
-fn add_popups(
-    parts: &mut Vec<Part>,
-    renderer: &mut GlesRenderer,
-    place: &Placement<Window>,
-    scale: f64,
-) {
-    let Some(toplevel) = place.window.toplevel() else {
+fn add_popups(parts: &mut Vec<Part>, renderer: &mut GlesRenderer, shown: &Shown, scale: f64) {
+    let Some(toplevel) = shown.place.window.toplevel() else {
         return;
     };
-    let window = content_place(place, scale);
-    add_popups_of(
-        parts,
-        renderer,
-        toplevel.wl_surface(),
-        window,
-        scale,
-        place.zoom,
-    );
+    let inset = shown.inset.to_physical(scale).upscale(shown.stretch);
+    let window = shown.corner(scale) + inset.to_i32_round();
+    let surface = toplevel.wl_surface();
+    add_popups_of(parts, renderer, surface, window, scale, shown.zoom);
 }
 
 /// `parent` is the position of the surface that the menus belong to.
@@ -402,15 +434,19 @@ fn add_surface(
     let kind = Kind::Unspecified;
     let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
         render_elements_from_surface_tree(renderer, surface, corner, scale, 1.0, kind);
-    parts.extend(surfaces.into_iter().map(|part| smaller(part, origin, zoom)));
+    parts.extend(
+        surfaces
+            .into_iter()
+            .map(|part| resized(part, origin, zoom.into())),
+    );
 }
 
-fn smaller(
+fn resized(
     part: WaylandSurfaceRenderElement<GlesRenderer>,
     origin: Point<i32, Physical>,
-    zoom: f64,
+    zoom: Scale<f64>,
 ) -> Part {
-    if zoom == 1.0 {
+    if zoom == Scale::from(1.0) {
         part.into()
     } else {
         RescaleRenderElement::from_element(part, origin, zoom).into()
@@ -437,18 +473,14 @@ fn add_layer(
 
 /// A window can be larger than its tile until the app draws the new size. A floating window can also
 /// have a shadow around it.
-fn add_window(
-    parts: &mut Vec<Part>,
-    renderer: &mut GlesRenderer,
-    place: &Placement<Window>,
-    scale: f64,
-) {
+fn add_window(parts: &mut Vec<Part>, renderer: &mut GlesRenderer, shown: &Shown, scale: f64) {
+    let (place, stretch) = (shown.place, shown.stretch);
     let Some(toplevel) = place.window.toplevel() else {
         return;
     };
-    // The parts have the full size first, and then the same corner with the size of the overview.
-    let small = physical(place.rect, scale);
-    let size = small.size.to_f64().downscale(place.zoom).to_i32_ceil();
+    // The parts have the full size first, and then the same corner with the size that the user sees.
+    let small = physical(shown.rect, scale);
+    let size = small.size.to_f64().downscale(stretch).to_i32_ceil();
     let tile = Rectangle::new(small.loc, size);
     let opening = place.opening as f32;
     let alpha = if place.dragged && !place.floating {
@@ -456,38 +488,40 @@ fn add_window(
     } else {
         opening
     };
-    let corner = buffer_place(place, scale);
+    // Some apps draw a shadow outside the window.
+    let shadow = place.window.geometry().loc.to_f64().to_physical(scale);
+    let inset = shown.inset.to_physical(scale);
+    let corner = tile.loc + inset.to_i32_round() - shadow.to_i32_round();
     let surface = toplevel.wl_surface();
     let kind = Kind::Unspecified;
     let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
         render_elements_from_surface_tree(renderer, surface, corner, scale, alpha, kind);
     if place.floating {
         let surfaces = surfaces.into_iter();
-        parts.extend(surfaces.map(|part| smaller(part, tile.loc, place.zoom)));
+        parts.extend(surfaces.map(|part| resized(part, tile.loc, stretch)));
         return;
     }
     let cropped = surfaces.into_iter().filter_map(|surface| {
         let part = CropRenderElement::from_element(surface, scale, tile)?;
-        Some(if place.zoom == 1.0 {
+        Some(if stretch == Scale::from(1.0) {
             Part::from(part)
         } else {
-            Part::from(RescaleRenderElement::from_element(
-                part, tile.loc, place.zoom,
-            ))
+            Part::from(RescaleRenderElement::from_element(part, tile.loc, stretch))
         })
     });
     parts.extend(cropped);
     if fills_screen(place) {
         let id = place.window.user_data();
         let id = id.get_or_insert(|| Backdrop(Id::new())).0.clone();
-        add_rect(parts, id, place.rect, scale, Color32F::BLACK * opening);
+        add_rect(parts, id, shown.rect, scale, Color32F::BLACK * opening);
     }
 }
 
-fn add_ring(parts: &mut Vec<Part>, place: &Placement<Window>, scale: f64, color: Color32F) {
-    let ring = place.window.user_data().get_or_insert(Ring::default);
-    let color = color * place.opening as f32;
-    add_lines(parts, ring, place.rect, RING * place.zoom, scale, color);
+fn add_ring(parts: &mut Vec<Part>, shown: &Shown, scale: f64, color: Color32F) {
+    let ring = shown.place.window.user_data();
+    let ring = ring.get_or_insert(Ring::default);
+    let color = color * shown.place.opening as f32;
+    add_lines(parts, ring, shown.rect, RING * shown.zoom, scale, color);
 }
 
 /// Four lines around an area.
@@ -519,5 +553,21 @@ fn add_lines(
             height,
         };
         add_rect(parts, id.clone(), line, scale, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_content_fills_a_window_that_changes_its_size() {
+        // The app has its old size at the start of the movement, so the content looks the same.
+        assert_eq!(stretch_of(300.0, 200.0, 500.0), 1.0);
+        assert_eq!(stretch_of(300.0, 100.0, 500.0), 0.8);
+        // Then it draws the new size.
+        assert_eq!(stretch_of(300.0, 75.0, 300.0), 1.25);
+        // The app cannot get a half of a pixel.
+        assert_eq!(stretch_of(300.5, 0.0, 301.0), 1.0);
     }
 }
