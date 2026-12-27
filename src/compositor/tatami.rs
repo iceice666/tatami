@@ -104,6 +104,7 @@ use crate::action::HOME_WORKSPACE;
 use crate::compositor::{is_laptop, remote};
 use crate::config::Config;
 use crate::ipc;
+use crate::restore;
 use crate::theme::Theme;
 
 /// The apps that are not visible still get this many frames, because some apps wait for a frame
@@ -664,6 +665,11 @@ impl State {
         for name in ["core", "shell"] {
             let mut command = self.process(&program);
             command.arg(name);
+            // The compositor in a window is for tests. Its core must not bring back the workspaces
+            // of the real session, or replace them in the file.
+            if self.backend.is_nested() && std::env::var_os(restore::FILE_ENV).is_none() {
+                command.env(restore::FILE_ENV, "");
+            }
             std::thread::spawn(move || {
                 loop {
                     match command.status() {

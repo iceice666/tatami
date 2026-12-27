@@ -22,6 +22,7 @@ use crate::keys::{self, HardwareKey};
 use crate::layout::Layout;
 use crate::place::Place;
 use crate::projection;
+use crate::restore;
 use crate::system::session::SessionAction;
 use crate::system::{Control, Services, State, System};
 
@@ -37,10 +38,13 @@ pub async fn run() -> Result<()> {
         .context("the home directory is not known")?
         .canonicalize()?;
     if let Some(tatami) = Remote::from_env() {
-        return serve(listen(&ipc::socket_path()?)?, home, tatami).await;
+        let session = restore::file(&home, "session.json");
+        return serve(listen(&ipc::socket_path()?)?, home, tatami, session).await;
     }
     let niri = Niri::from_env()?;
-    serve(listen(&ipc::socket_path()?)?, home, niri).await
+    // The core in niri and the core in Tatami can run at the same time.
+    let session = restore::file(&home, "session-niri.json");
+    serve(listen(&ipc::socket_path()?)?, home, niri, session).await
 }
 
 fn listen(path: &Path) -> Result<UnixListener> {
@@ -52,7 +56,12 @@ fn listen(path: &Path) -> Result<UnixListener> {
     UnixListener::bind(path).with_context(|| format!("cannot create {}", path.display()))
 }
 
-async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Compositor) -> Result<()> {
+async fn serve(
+    listener: UnixListener,
+    home: PathBuf,
+    compositor: impl Compositor,
+    session: Option<PathBuf>,
+) -> Result<()> {
     let (events, _) = broadcast::channel(16);
     let (calls, mut requests) = mpsc::channel::<Call>(16);
     let mut snapshots = compositor.watch()?;
@@ -72,6 +81,13 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
         events.clone(),
         live.subscribe(),
         state_dir(&home).join("displays.json"),
+    );
+    let session = restore::start(
+        compositor.clone(),
+        events.clone(),
+        live.subscribe(),
+        home.clone(),
+        session,
     );
     let mut core = Core {
         home,
@@ -110,6 +126,7 @@ async fn serve(listener: UnixListener, home: PathBuf, compositor: impl Composito
                     core.tell_compositor(command, reply);
                 }
                 Request::Control(Control::Session(SessionAction::LogOut)) => {
+                    session.set_ending(true);
                     core.tell_compositor(Command::Quit, reply);
                 }
                 Request::FocusWindow(id) => {

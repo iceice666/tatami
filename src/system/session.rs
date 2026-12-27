@@ -1,6 +1,7 @@
 //! Hibernation, restart, and shutdown through logind.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use zbus::Connection;
 
@@ -44,4 +45,25 @@ pub async fn run(action: SessionAction) -> Result<()> {
     let connection = Connection::system().await?;
     // `true` permits a question for the password.
     dbus::run(&connection, MANAGER, method, &(true,)).await
+}
+
+/// Reports `true` when the computer starts to shut down or to restart, and `false` if this stops.
+/// logind sends the signal before it stops the programs of the session.
+pub async fn watch_shutdown(report: impl Fn(bool)) -> Result<()> {
+    let connection = Connection::system().await?;
+    let mut signals = dbus::signals(&connection, MANAGER.0).await?;
+    while let Some(signal) = signals.next().await {
+        let signal = signal?;
+        let header = signal.header();
+        if header
+            .member()
+            .is_none_or(|name| name != "PrepareForShutdown")
+        {
+            continue;
+        }
+        if let Ok(starts) = signal.body().deserialize::<bool>() {
+            report(starts);
+        }
+    }
+    bail!("the D-Bus connection closed")
 }

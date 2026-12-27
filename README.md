@@ -56,6 +56,24 @@ and the workspace of an AI agent do not close.
 
 lazygit and `just` start with `direnv exec`. If an action is not possible, Tatami shows the reason.
 
+### The workspaces of the last session
+
+Tatami remembers the workspaces that have a name. When you log in again, these workspaces are back in
+the same order, and Tatami goes to the workspace that you used last. The workspaces `home` and
+`scratch` and the workspaces of AI agents are not in this list. A worktree that you removed does not
+come back.
+
+A workspace that comes back is empty. Its terminals and development tools start when you go to the
+workspace and stay there for half a second. Each terminal starts a new shell in the project
+directory, and each window gets the default width. Other apps and floating windows do not open
+again. If the workspace gets a window before that time, Tatami starts nothing there.
+
+To remove a workspace from the list, close it with `Mod+Shift+Q`.
+
+The list is in `~/.local/state/tatami/session.json`. In niri, the file is `session-niri.json`. The
+compositor in a window does not use a list, because it is for tests. To use one there, set
+`TATAMI_SESSION` to the path of a file.
+
 ## Bar
 
 Each output has a bar. The left part shows the workspace that is visible on this output, and its

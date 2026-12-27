@@ -23,7 +23,7 @@ use crate::place::{Checkout, Place, workspace_name};
 
 /// Repositories in this directory (relative to `$HOME`) are bound automatically.
 const CODE_DIR: &str = "code";
-const TERMINAL_APP_ID: &str = "com.mitchellh.ghostty";
+pub const TERMINAL_APP_ID: &str = "com.mitchellh.ghostty";
 /// The first workspace. It has no project.
 pub const HOME_WORKSPACE: &str = "home";
 /// Hidden lazygit windows are on this workspace. The core creates it when it hides the first one.
@@ -233,11 +233,16 @@ async fn terminal(context: &Context, compositor: &impl Compositor) -> Result<()>
 }
 
 async fn open_terminal(dir: Option<&Path>, compositor: &impl Compositor) -> Result<()> {
+    compositor.run(Command::Spawn(terminal_command(dir)?)).await
+}
+
+/// The command that opens a terminal. Without a directory, the terminal selects one.
+pub fn terminal_command(dir: Option<&Path>) -> Result<Vec<String>> {
     let mut command = vec![program("ghostty")?];
     if let Some(dir) = dir {
         command.push(format!("--working-directory={}", dir.display()));
     }
-    compositor.run(Command::Spawn(command)).await
+    Ok(command)
 }
 
 async fn lazygit(context: &Context, compositor: &impl Compositor) -> Result<()> {

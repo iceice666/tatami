@@ -15,6 +15,7 @@ mod niri_config;
 mod place;
 mod projection;
 mod projects;
+mod restore;
 mod shell;
 mod system;
 mod theme;
