@@ -430,6 +430,7 @@ impl Programs {
             .env("WAYLAND_DISPLAY", &self.socket)
             .env("XDG_SESSION_TYPE", "wayland")
             .env("XDG_CURRENT_DESKTOP", super::bus::DESKTOP)
+            .env("XDG_SESSION_DESKTOP", super::bus::DESKTOP)
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .stdin(Stdio::null())
             .process_group(0);

@@ -875,6 +875,7 @@ async fn share_environment(bus: &Connection, address: &Address) -> Environment {
         // `tatami mcp` can run in a terminal that D-Bus started.
         (remote::SOCKET_ENV, Some(address.compositor.clone())),
         ("XDG_CURRENT_DESKTOP", Some(DESKTOP.to_owned())),
+        ("XDG_SESSION_DESKTOP", Some(DESKTOP.to_owned())),
         ("XDG_SESSION_TYPE", Some("wayland".to_owned())),
     ];
     // Some sessions have no systemd, for example the ones in a test. D-Bus can also change the

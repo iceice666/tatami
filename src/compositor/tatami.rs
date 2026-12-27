@@ -636,6 +636,7 @@ impl State {
             .env(ipc::SOCKET_ENV, self.core_socket())
             .env("XDG_SESSION_TYPE", "wayland")
             .env("XDG_CURRENT_DESKTOP", bus::DESKTOP)
+            .env("XDG_SESSION_DESKTOP", bus::DESKTOP)
             // The app must not use the other compositor.
             .env_remove("DISPLAY")
             .env_remove("NIRI_SOCKET");
