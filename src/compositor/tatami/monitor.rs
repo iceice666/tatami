@@ -65,6 +65,8 @@ pub struct Placement<W> {
     pub dragged: bool,
     pub floating: bool,
     pub fullscreen: bool,
+    /// How far the window is open, from 0 to 1. `rect` and `zoom` are always for an open window.
+    pub opening: f64,
 }
 
 /// What the layout wants from an app.
@@ -453,6 +455,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
         let index = (row.focus + 1).min(row.tiles.len());
         let tile = Tile {
             width,
+            opening: Motion::open(now),
             ..Tile::new(window)
         };
         row.insert(index, tile, self.width, now);
@@ -486,7 +489,9 @@ impl<W: Clone + PartialEq> Monitor<W> {
         let rect = floating::centered(&place.unwrap_or(area), size);
         let rect = floating::inside(&area, rect);
         let row = row.unwrap_or_else(|| self.row_for_window(id, now));
-        self.workspaces[row].insert_float(Float::new(window, rect));
+        let mut float = Float::new(window, rect);
+        float.opening = Motion::open(now);
+        self.workspaces[row].insert_float(float);
         self.tidy(now);
     }
 
@@ -549,12 +554,14 @@ impl<W: Clone + PartialEq> Monitor<W> {
                 let mut float = Float::new(tile.window, rect);
                 float.resize((rect.width, rect.height), (0.0, 0.0));
                 float.come_from((old.x, old.y), now);
+                float.opening = tile.opening;
                 row.insert_float(float);
             }
             Some(Item::Float(float)) => {
                 let mut tile = Tile::new(float.window);
                 tile.width = ((old.width + GAP) / (width - GAP)).clamp(MIN_WIDTH, 1.0);
                 tile.floated = Some(old);
+                tile.opening = float.opening;
                 let index = (row.focus + 1).min(row.tiles.len());
                 row.insert(index, tile, width, now);
                 let place = row.on_screen(index, width, now);
@@ -1424,6 +1431,10 @@ impl<W: Clone + PartialEq> Monitor<W> {
             dragged: true,
             floating: matches!(drag.item, Item::Float(_)),
             fullscreen: false,
+            opening: match &drag.item {
+                Item::Tile(tile) => tile.opening.value(now),
+                Item::Float(float) => float.opening.value(now),
+            },
         });
         let mut floats = Vec::from_iter(dragged);
         let mut front = Vec::new();
@@ -1450,6 +1461,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
                         dragged: false,
                         floating: true,
                         fullscreen: false,
+                        opening: float.opening.value(now),
                     });
                 }
             }
@@ -1478,6 +1490,7 @@ impl<W: Clone + PartialEq> Monitor<W> {
                         dragged: false,
                         floating: false,
                         fullscreen,
+                        opening: tile.opening.value(now),
                     });
                 }
             }
@@ -1616,6 +1629,44 @@ mod tests {
         monitor.remove(&1, ms(9000));
         monitor.settle(ms(12000));
         assert_eq!((windows(&monitor), monitor.active), (vec![vec![]], 0));
+    }
+
+    fn opening_of(monitor: &Monitor<usize>, window: usize, now: Duration) -> f64 {
+        let mut places = monitor.placements(now).into_iter();
+        places.find(|place| place.window == window).unwrap().opening
+    }
+
+    #[test]
+    fn only_a_new_window_opens_slowly() {
+        let mut monitor = monitor(&[1]);
+        monitor.insert(None, 7, DEFAULT_WIDTH, ms(6000));
+        assert_eq!(opening_of(&monitor, 7, ms(6000)), 0.0);
+        assert_eq!(opening_of(&monitor, 0, ms(6000)), 1.0);
+        // The layout has the full size from the start.
+        let width = |now| place_of(&monitor, 7, now).unwrap().2;
+        assert_eq!(width(ms(6000)), width(ms(9000)));
+        assert!(monitor.settle(ms(6050)));
+        // The window continues to open when it becomes a floating window.
+        let before = opening_of(&monitor, 7, ms(6050));
+        monitor.toggle_floating(ms(6050));
+        assert!(monitor.is_floating(&7));
+        assert_eq!(opening_of(&monitor, 7, ms(6050)), before);
+        assert!(!monitor.settle(ms(9000)));
+        assert_eq!(opening_of(&monitor, 7, ms(9000)), 1.0);
+        monitor.toggle_floating(ms(9000));
+        monitor.move_to_workspace(true, ms(9000));
+        assert_eq!(opening_of(&monitor, 7, ms(9050)), 1.0);
+    }
+
+    #[test]
+    fn a_window_can_open_in_the_full_screen() {
+        let mut monitor = monitor(&[1]);
+        monitor.insert_float(None, 7, (200.0, 100.0), None, ms(6000));
+        monitor.enter_fullscreen(&7, ms(6000));
+        assert_eq!(opening_of(&monitor, 7, ms(6000)), 0.0);
+        assert!(!monitor.is_filled());
+        assert!(!monitor.settle(ms(9000)));
+        assert!(monitor.is_filled());
     }
 
     #[test]
@@ -2151,7 +2202,7 @@ mod tests {
     fn a_floating_window_does_not_get_the_full_width() {
         let mut monitor = monitor(&[1]);
         monitor.insert_float(None, 7, (200.0, 100.0), None, ms(6000));
-        let before = monitor.placements(ms(6000));
+        let before = monitor.placements(ms(9000));
         monitor.toggle_full_width(ms(6000));
         assert_eq!(monitor.placements(ms(9000)), before);
         Monitor::<usize>::new(1000.0, 600.0).toggle_full_width(ms(0));

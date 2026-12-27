@@ -87,6 +87,9 @@ impl Shapes {
 /// How much of the dragged window hides the things behind it.
 const DRAG_ALPHA: f32 = 0.75;
 const MARK_ALPHA: f32 = 0.5;
+/// The size of a window when it starts to open, as a part of its full size. It is the same as in
+/// niri.
+const OPEN_SIZE: f64 = 0.5;
 /// The user sees this dark red if the lock screen stopped, and the session is still locked. It is
 /// the same color as in niri.
 const LOCKED: Color32F = Color32F::new(0.3, 0.1, 0.1, 1.0);
@@ -138,11 +141,12 @@ pub fn parts(
         let own = add_layer(&mut parts, renderer, place, Point::default(), scale, 1.0);
         panes.push((place.surface.wl_surface().clone(), own));
     }
-    for place in &scene.placements {
+    let placements: Vec<_> = scene.placements.iter().map(growing).collect();
+    for place in &placements {
         add_popups(&mut parts, renderer, place, scale);
     }
     let is_dragged = |place: &&Placement<Window>| place.dragged;
-    for place in scene.placements.iter().filter(is_dragged) {
+    for place in placements.iter().filter(is_dragged) {
         add_window(&mut parts, renderer, place, scale);
     }
     if let Some(mark) = scene.mark {
@@ -155,7 +159,7 @@ pub fn parts(
             color(theme.accent) * MARK_ALPHA,
         );
     }
-    for place in scene.placements.iter().filter(|place| !place.dragged) {
+    for place in placements.iter().filter(|place| !place.dragged) {
         add_window(&mut parts, renderer, place, scale);
         if place.focused {
             let color = color(theme.accent);
@@ -210,10 +214,11 @@ pub fn add_view(
     scale: f64,
 ) {
     cursor.add_image(parts, renderer, view.cursor.clone(), view.pointer, scale);
-    for place in &view.placements {
+    let placements: Vec<_> = view.placements.iter().map(growing).collect();
+    for place in &placements {
         add_popups(parts, renderer, place, scale);
     }
-    for place in &view.placements {
+    for place in &placements {
         add_window(parts, renderer, place, scale);
         if place.focused {
             add_ring(parts, place, scale, color(theme.accent));
@@ -275,6 +280,21 @@ fn physical(rect: Rect, scale: f64) -> Rectangle<i32, Physical> {
     let start = point(rect.x, rect.y);
     let end = point(rect.x + rect.width, rect.y + rect.height);
     Rectangle::from_extremities(start, end)
+}
+
+/// The place of a window on the screen now. A window that opens grows from its center.
+fn growing(place: &Placement<Window>) -> Placement<Window> {
+    let mut place = place.clone();
+    let part = OPEN_SIZE + (1.0 - OPEN_SIZE) * place.opening;
+    let Rect { width, height, .. } = place.rect;
+    place.rect = Rect {
+        x: place.rect.x + width * (1.0 - part) / 2.0,
+        y: place.rect.y + height * (1.0 - part) / 2.0,
+        width: width * part,
+        height: height * part,
+    };
+    place.zoom *= part;
+    place
 }
 
 /// Whether the app already drew its content for the full screen.
@@ -382,13 +402,19 @@ fn add_surface(
     let kind = Kind::Unspecified;
     let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
         render_elements_from_surface_tree(renderer, surface, corner, scale, 1.0, kind);
-    parts.extend(surfaces.into_iter().map(|part| {
-        if zoom == 1.0 {
-            Part::from(part)
-        } else {
-            Part::from(RescaleRenderElement::from_element(part, origin, zoom))
-        }
-    }));
+    parts.extend(surfaces.into_iter().map(|part| smaller(part, origin, zoom)));
+}
+
+fn smaller(
+    part: WaylandSurfaceRenderElement<GlesRenderer>,
+    origin: Point<i32, Physical>,
+    zoom: f64,
+) -> Part {
+    if zoom == 1.0 {
+        part.into()
+    } else {
+        RescaleRenderElement::from_element(part, origin, zoom).into()
+    }
 }
 
 /// `origin` is the corner of the screen, or of a workspace in the overview. The result has the
@@ -424,18 +450,22 @@ fn add_window(
     let small = physical(place.rect, scale);
     let size = small.size.to_f64().downscale(place.zoom).to_i32_ceil();
     let tile = Rectangle::new(small.loc, size);
-    let alpha = if place.dragged { DRAG_ALPHA } else { 1.0 };
+    let opening = place.opening as f32;
+    let alpha = if place.dragged && !place.floating {
+        DRAG_ALPHA * opening
+    } else {
+        opening
+    };
     let corner = buffer_place(place, scale);
     let surface = toplevel.wl_surface();
-    if place.floating {
-        add_surface(
-            parts, renderer, surface, corner, tile.loc, scale, place.zoom,
-        );
-        return;
-    }
     let kind = Kind::Unspecified;
     let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
         render_elements_from_surface_tree(renderer, surface, corner, scale, alpha, kind);
+    if place.floating {
+        let surfaces = surfaces.into_iter();
+        parts.extend(surfaces.map(|part| smaller(part, tile.loc, place.zoom)));
+        return;
+    }
     let cropped = surfaces.into_iter().filter_map(|surface| {
         let part = CropRenderElement::from_element(surface, scale, tile)?;
         Some(if place.zoom == 1.0 {
@@ -450,12 +480,13 @@ fn add_window(
     if fills_screen(place) {
         let id = place.window.user_data();
         let id = id.get_or_insert(|| Backdrop(Id::new())).0.clone();
-        add_rect(parts, id, place.rect, scale, Color32F::BLACK);
+        add_rect(parts, id, place.rect, scale, Color32F::BLACK * opening);
     }
 }
 
 fn add_ring(parts: &mut Vec<Part>, place: &Placement<Window>, scale: f64, color: Color32F) {
     let ring = place.window.user_data().get_or_insert(Ring::default);
+    let color = color * place.opening as f32;
     add_lines(parts, ring, place.rect, RING * place.zoom, scale, color);
 }
 

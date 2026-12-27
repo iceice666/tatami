@@ -8,6 +8,8 @@ use std::time::Duration;
 
 /// A movement that is less than this is not visible. The unit is a pixel or a workspace.
 const EPSILON: f64 = 0.0005;
+/// How fast each spring is, in 1/s.
+const RATE: f64 = 30.0;
 
 /// A spring that goes to its target as fast as possible, without going past it and back.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -89,13 +91,19 @@ impl Motion {
             distance: from - to,
             velocity,
             start: now,
-            rate: 30.0,
+            rate: RATE,
         };
         if spring.is_done(now) {
             Self::Rest(to)
         } else {
             Self::Spring(spring)
         }
+    }
+
+    /// Goes from 0 to 1 for a new window. It is fast at the start, so the user sees the window
+    /// immediately.
+    pub fn open(now: Duration) -> Self {
+        Self::from_to(0.0, 1.0, RATE, now)
     }
 
     /// Stops a spring that is at its target. Returns whether the value still moves.
@@ -193,6 +201,18 @@ mod tests {
         assert!(motion.settle(ms(50)));
         assert!(!motion.settle(ms(1000)));
         assert_eq!(motion, Motion::Rest(100.0));
+    }
+
+    #[test]
+    fn a_window_opens_fast_at_the_start() {
+        let motion = Motion::open(ms(0));
+        let values: Vec<_> = (0..60).map(|i| motion.value(ms(i * 10))).collect();
+        assert_eq!(values[0], 0.0);
+        assert!(values[3] > 0.5 && values[10] > 0.9);
+        // Each step is smaller than the one before, and the window never gets too large.
+        let steps: Vec<_> = values.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(steps.windows(2).all(|pair| pair[1] < pair[0]));
+        assert!(values.iter().all(|value| *value <= 1.0));
     }
 
     #[test]

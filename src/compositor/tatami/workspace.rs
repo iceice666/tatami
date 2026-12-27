@@ -25,6 +25,8 @@ pub struct Tile<W> {
     pub offset: Motion,
     /// The same for the height, after the user drops the tile.
     pub lift: Motion,
+    /// How far the window is open, from 0 to 1.
+    pub opening: Motion,
     /// The last place of the window when it was floating.
     pub floated: Option<Rect>,
     pub fullscreen: Option<Fullscreen>,
@@ -46,6 +48,7 @@ impl<W> Tile<W> {
             is_full_width: false,
             offset: Motion::Rest(0.0),
             lift: Motion::Rest(0.0),
+            opening: Motion::Rest(1.0),
             floated: None,
             fullscreen: None,
         }
@@ -498,7 +501,10 @@ impl<W: Clone + PartialEq> Workspace<W> {
         let tile = self.tiles.get(self.focus);
         is_still(self.view)
             && tile.is_some_and(|tile| {
-                tile.fullscreen.is_some() && is_still(tile.offset) && is_still(tile.lift)
+                tile.fullscreen.is_some()
+                    && [tile.offset, tile.lift, tile.opening]
+                        .into_iter()
+                        .all(is_still)
             })
     }
 
@@ -541,10 +547,10 @@ impl<W: Clone + PartialEq> Workspace<W> {
     pub fn settle(&mut self, now: Duration) -> bool {
         let mut moves = self.view.settle(now) | self.shift.settle(now);
         for tile in &mut self.tiles {
-            moves |= tile.offset.settle(now) | tile.lift.settle(now);
+            moves |= tile.offset.settle(now) | tile.lift.settle(now) | tile.opening.settle(now);
         }
         for float in &mut self.floats {
-            moves |= float.offset.settle(now) | float.lift.settle(now);
+            moves |= float.offset.settle(now) | float.lift.settle(now) | float.opening.settle(now);
         }
         moves
     }
