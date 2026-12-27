@@ -502,19 +502,22 @@ swayidle -w before-sleep 'tatami lock -f'
 
 ## Colors
 
-The colors are in `~/.config/tatami/theme.json`. After a change of this file, run
-`tatami ctl reload-theme`. A restart is not necessary. If the file does not exist, the shell uses
-default dark colors.
+Tatami makes all its colors from one color, the tint. The glass, the text, and the accent get the
+hue of the tint. The colors for errors, the battery, and the agents do not change with the tint.
+
+The tint is in `~/.config/tatami/theme.json`. After a change of this file, run
+`tatami ctl reload-theme`. A restart is not necessary. If the file does not exist, the shell uses a
+blue tint on dark glass.
 
 ```json
 {
-  "surface": "#191c20",
-  "outline": "#8d9199",
-  "text": "#e1e2e8",
-  "primary": "#a1cafd",
-  "error": "#ffb4ab"
+  "tint": "#a1cafd",
+  "dark": true
 }
 ```
+
+The two keys are optional. A file with the old keys also works: Tatami uses `primary` as the tint,
+and it uses light glass if `surface` is a light color.
 
 ## Development
 

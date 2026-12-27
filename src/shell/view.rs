@@ -91,21 +91,21 @@ fn search_box(launchpad: &Launchpad, theme: Theme) -> Element<'_, Message> {
 
 pub fn input_style(theme: Theme, alpha: f32) -> text_input::Style {
     text_input::Style {
-        background: theme.surface.scale_alpha(alpha).into(),
+        background: theme.ground.scale_alpha(alpha).into(),
         border: Border {
-            color: theme.outline.scale_alpha(alpha / 2.0),
+            color: theme.rim.scale_alpha(alpha),
             width: 1.0,
             radius: 14.0.into(),
         },
-        icon: theme.text,
-        placeholder: theme.text.scale_alpha(0.5),
-        value: theme.text,
-        selection: theme.primary.scale_alpha(0.4),
+        icon: theme.label,
+        placeholder: theme.label.scale_alpha(0.5),
+        value: theme.label,
+        selection: theme.accent.scale_alpha(0.4),
     }
 }
 
 fn message<'a>(content: String, theme: Theme) -> Element<'a, Message> {
-    container(text(content).size(18).color(theme.text))
+    container(text(content).size(18).color(theme.label))
         .center(Length::Fill)
         .into()
 }
@@ -182,9 +182,9 @@ fn target_marker<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
-            background: is_line.then_some(theme.primary.into()),
+            background: is_line.then_some(theme.accent.into()),
             border: Border {
-                color: theme.primary,
+                color: theme.accent,
                 width: if is_line { 0.0 } else { 2.0 },
                 radius: if is_line { 1.5 } else { 18.0 }.into(),
             },
@@ -234,9 +234,9 @@ fn open_folder(
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(theme.surface.into()),
+            background: Some(theme.glass_thick.into()),
             border: Border {
-                color: theme.outline.scale_alpha(0.34),
+                color: theme.rim,
                 width: 1.0,
                 radius: 28.0.into(),
             },
@@ -309,7 +309,7 @@ fn projects(launchpad: &Launchpad, hovered: Hit, theme: Theme) -> Element<'_, Me
     };
     let list = column![
         container(column(rows)).height(area.height),
-        container(text(hint).size(13).color(theme.text.scale_alpha(0.6)))
+        container(text(hint).size(13).color(theme.label_dim))
             .center_x(Length::Fill)
             .padding([12, 0]),
     ];
@@ -325,13 +325,13 @@ fn project_row(
     confirm: bool,
     theme: Theme,
 ) -> Element<'_, Message> {
-    let faint = theme.text.scale_alpha(0.65);
+    let faint = theme.label_dim;
     let checkout = row.checkout();
     let (title, action) = match row {
         Row::Main(_) => (
             row![
                 letter(&checkout.repo, 28.0, theme),
-                text(&checkout.repo).size(17).font(BOLD).color(theme.text),
+                text(&checkout.repo).size(17).font(BOLD).color(theme.label),
                 text(&checkout.branch).size(15).color(faint),
             ],
             "New worktree",
@@ -339,7 +339,7 @@ fn project_row(
         Row::Worktree(_) => (
             row![
                 Space::new().width(28),
-                text(&checkout.branch).size(16).color(theme.text),
+                text(&checkout.branch).size(16).color(theme.label),
             ],
             if confirm {
                 "Remove worktree?"
@@ -349,8 +349,8 @@ fn project_row(
         ),
     };
     let color = match (confirm, is_action) {
-        (true, _) => theme.error,
-        (_, true) => theme.primary,
+        (true, _) => theme.red,
+        (_, true) => theme.accent,
         _ => faint,
     };
     let action = (is_current || confirm).then(|| {
@@ -381,7 +381,7 @@ fn dots(launchpad: &Launchpad, theme: Theme) -> Element<'_, Message> {
         // The page of the projects has a square.
         let radius = if page == 0 { 2.0 } else { 4.0 };
         let dot = container(Space::new().width(8).height(8)).style(move |_| container::Style {
-            background: Some(theme.text.scale_alpha(alpha).into()),
+            background: Some(theme.label.scale_alpha(alpha).into()),
             border: Border {
                 radius: radius.into(),
                 ..Default::default()
@@ -429,7 +429,7 @@ fn grid<'a>(
 
 fn highlight(alpha: Option<f32>, theme: Theme) -> container::Style {
     container::Style {
-        background: alpha.map(|alpha| theme.text.scale_alpha(alpha).into()),
+        background: alpha.map(|alpha| theme.label.scale_alpha(alpha).into()),
         border: Border {
             radius: 18.0.into(),
             ..Default::default()
@@ -487,12 +487,12 @@ pub fn letter<'a, Message: 'a>(name: &str, size: f32, theme: Theme) -> Element<'
         text(letter)
             .size(size * 0.5)
             .font(BOLD)
-            .color(theme.surface),
+            .color(theme.on_accent),
     )
     .center_x(size)
     .center_y(size)
     .style(move |_| container::Style {
-        background: Some(theme.primary.into()),
+        background: Some(theme.accent.into()),
         border: Border {
             radius: (size * 0.24).into(),
             ..Default::default()
@@ -519,7 +519,7 @@ fn folder_icon<'a, 'b>(
         .height(size)
         .padding(size * 0.075)
         .style(move |_| container::Style {
-            background: Some(theme.text.scale_alpha(0.16).into()),
+            background: Some(theme.label.scale_alpha(0.16).into()),
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,

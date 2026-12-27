@@ -332,7 +332,7 @@ impl Launcher {
     }
 
     pub fn view(&self, theme: Theme) -> Element<'_, Message> {
-        let faint = theme.text.scale_alpha(0.6);
+        let faint = theme.label_dim;
         let hint = match self.content {
             Content::Search => "Search apps, windows, projects, and commands",
             Content::Recipes => "Search the recipes of the project",
@@ -365,7 +365,7 @@ impl Launcher {
                 .style(move |_, _| scrollbar(theme))
                 .into()
         };
-        let color = if self.confirm { theme.error } else { faint };
+        let color = if self.confirm { theme.red } else { faint };
         let footer = container(text(self.hint()).size(13).color(color)).height(FOOTER_HEIGHT);
         let input = container(input).height(INPUT_HEIGHT);
         let card = container(column![input, list, footer].spacing(SPACING))
@@ -373,10 +373,10 @@ impl Launcher {
             .height(self.height())
             .padding(PADDING)
             .style(move |_| container::Style {
-                text_color: Some(theme.text),
-                background: Some(theme.surface.into()),
+                text_color: Some(theme.label),
+                background: Some(theme.glass_thick.into()),
                 border: Border {
-                    color: theme.outline.scale_alpha(0.34),
+                    color: theme.rim,
                     width: 1.0,
                     radius: 22.0.into(),
                 },
@@ -407,16 +407,23 @@ impl Launcher {
 
     fn view_row<'a>(&'a self, row: usize, found: &'a Found, theme: Theme) -> Element<'a, Message> {
         let item = &self.items[found.item];
-        let faint = theme.text.scale_alpha(0.6);
+        let is_selected = row == self.selected;
+        // The selected row has the accent as its background.
+        let (ink, faint, found_ink) = if is_selected {
+            let ink = theme.on_accent;
+            (ink, ink.scale_alpha(0.8), ink)
+        } else {
+            (theme.label, theme.label_dim, theme.accent)
+        };
         let icon = match &item.picture {
-            Picture::File(path) => picture(path, ICON, theme.text),
-            Picture::Icon(icon) => container(icon.view(20.0, theme.text)).center(ICON).into(),
+            Picture::File(path) => picture(path, ICON, ink),
+            Picture::Icon(icon) => container(icon.view(20.0, ink)).center(ICON).into(),
             Picture::Letter => letter(&item.title, ICON, theme),
         };
         let letters = parts(&item.title, &found.letters).map(|(part, is_match)| {
             let part = span::<(), _>(part);
             match is_match {
-                true => part.color(theme.primary).font(BOLD),
+                true => part.color(found_ink).font(BOLD),
                 false => part,
             }
         });
@@ -444,15 +451,14 @@ impl Launcher {
         .spacing(12)
         .height(Length::Fill)
         .align_y(Alignment::Center);
-        let is_selected = row == self.selected;
         button(content)
             .width(Length::Fill)
             .height(ROW)
             .padding(Padding::from([0, 12]).right(16))
             .on_press(Message::Open(row))
             .style(move |_, _| button::Style {
-                background: is_selected.then(|| theme.primary.scale_alpha(0.18).into()),
-                text_color: theme.text,
+                background: is_selected.then(|| theme.accent.into()),
+                text_color: ink,
                 border: Border {
                     radius: 12.0.into(),
                     ..Default::default()

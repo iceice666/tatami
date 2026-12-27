@@ -28,7 +28,7 @@ use super::layer::LayerPlace;
 use super::monitor::{Placement, Rect};
 use super::{Scene, State};
 use crate::compositor::AgentState;
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 
 /// The width of the line around the focused window.
 const RING: f64 = 3.0;
@@ -130,13 +130,13 @@ pub fn parts(
             id,
             mark,
             scale,
-            color(theme.primary) * MARK_ALPHA,
+            color(theme.accent) * MARK_ALPHA,
         );
     }
     for place in scene.placements.iter().filter(|place| !place.dragged) {
         add_window(&mut parts, renderer, place, scale);
         if place.focused {
-            let color = color(theme.primary);
+            let color = color(theme.accent);
             add_ring(&mut parts, place, scale, color);
         }
     }
@@ -161,7 +161,7 @@ pub fn parts(
             add_layer(&mut parts, renderer, place, corner, scale, scene.zoom);
         }
         let id = shapes.rows.entry(*row).or_insert_with(Id::new).clone();
-        add_rect(&mut parts, id, *rect, scale, color(theme.surface));
+        add_rect(&mut parts, id, *rect, scale, color(theme.ground));
     }
     parts
 }
@@ -183,7 +183,7 @@ pub fn add_view(
     for place in &view.placements {
         add_window(parts, renderer, place, scale);
         if place.focused {
-            add_ring(parts, place, scale, color(theme.primary));
+            add_ring(parts, place, scale, color(theme.accent));
         }
     }
     let (background, ring) = shapes.agents.entry(view.agent).or_insert_with(|| {
@@ -195,12 +195,12 @@ pub fn add_view(
         background.clone(),
         view.rect,
         scale,
-        color(theme.surface),
+        color(theme.ground),
     );
     let line = match view.state {
-        AgentState::Running => theme::AGENT,
-        AgentState::Paused => theme.outline,
-        AgentState::Waiting(_) | AgentState::WantsWindow(_) => theme.error,
+        AgentState::Running => theme.purple,
+        AgentState::Paused => theme.gray(),
+        AgentState::Waiting(_) | AgentState::WantsWindow(_) => theme.red,
     };
     add_lines(parts, ring, view.rect, RING, scale, color(line));
 }
@@ -216,7 +216,7 @@ pub fn background(scene: &Scene, theme: &Theme) -> Color32F {
     if scene.is_mirror {
         return Color32F::BLACK;
     }
-    let color = color(theme.surface);
+    let color = color(theme.ground);
     if scene.rows.is_empty() {
         return color;
     }

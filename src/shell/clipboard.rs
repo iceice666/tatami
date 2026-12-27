@@ -214,7 +214,7 @@ impl Clipboard {
                 true => "The history is empty",
                 false => "No results",
             };
-            container(text(content).size(15).color(theme.text.scale_alpha(0.7)))
+            container(text(content).size(15).color(theme.label_dim))
                 .center_x(Length::Fill)
                 .center_y(LIST_HEIGHT)
                 .into()
@@ -223,7 +223,7 @@ impl Clipboard {
             let rows = rows.map(|(index, clip)| self.view_clip(clip, index, theme));
             let more = (self.found.len() > MAX_ROWS).then(|| {
                 let content = "Type some text to find older entries";
-                container(text(content).size(13).color(theme.text.scale_alpha(0.6))).padding(8)
+                container(text(content).size(13).color(theme.label_dim)).padding(8)
             });
             let rows = column(rows).push(more).spacing(SPACING);
             scrollable(container(rows).padding(Padding::ZERO.right(10)))
@@ -238,15 +238,15 @@ impl Clipboard {
         };
         let keys = "Enter copies the entry, and Delete removes it";
         let clear = match self.clear {
-            true => ("Press again to clear all", theme.error),
-            false => ("Clear all", theme.text),
+            true => ("Press again to clear all", theme.red),
+            false => ("Clear all", theme.label),
         };
         let clear = button(text(clear.0).size(13).font(BOLD).color(clear.1))
             .padding([5, 10])
             .on_press_maybe((!self.clips.is_empty()).then_some(Message::Clear))
             .style(move |_, status| hovered(status, theme));
         let footer = row![
-            text(keys).size(13).color(theme.text.scale_alpha(0.6)),
+            text(keys).size(13).color(theme.label_dim),
             Space::new().width(Length::Fill),
             clear,
         ]
@@ -255,10 +255,10 @@ impl Clipboard {
             .width(WIDTH)
             .padding(Padding::new(18.0).bottom(12))
             .style(move |_| container::Style {
-                text_color: Some(theme.text),
-                background: Some(theme.surface.into()),
+                text_color: Some(theme.label),
+                background: Some(theme.glass_thick.into()),
                 border: Border {
-                    color: theme.outline.scale_alpha(0.34),
+                    color: theme.rim,
                     width: 1.0,
                     radius: 22.0.into(),
                 },
@@ -270,12 +270,19 @@ impl Clipboard {
     }
 
     fn view_clip<'a>(&'a self, clip: &'a Clip, index: usize, theme: Theme) -> Element<'a, Message> {
+        let is_selected = index == self.selected;
+        // The selected row has the accent as its background.
+        let (ink, faint) = if is_selected {
+            (theme.on_accent, theme.on_accent.scale_alpha(0.8))
+        } else {
+            (theme.label, theme.label_dim)
+        };
         let content: Element<'_, Message> = match self.previews.get(&clip.id) {
             Some(preview) => row![
                 image(preview.clone())
                     .content_fit(ContentFit::Contain)
                     .height(IMAGE_ROW - 16.0),
-                text(&clip.text).size(13).color(theme.text.scale_alpha(0.6)),
+                text(&clip.text).size(13).color(faint),
             ]
             .spacing(12)
             .align_y(Alignment::Center)
@@ -285,7 +292,6 @@ impl Clipboard {
                 .wrapping(text::Wrapping::None)
                 .into(),
         };
-        let is_selected = index == self.selected;
         let content = container(content)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -299,11 +305,12 @@ impl Clipboard {
             .style(move |_, status| {
                 let mut style = hovered(status, theme);
                 if is_selected {
-                    style.background = Some(theme.primary.scale_alpha(0.18).into());
+                    style.background = Some(theme.accent.into());
+                    style.text_color = ink;
                 }
                 style
             });
-        let remove = button(Icon::Clear.view(16.0, theme.text.scale_alpha(0.7)))
+        let remove = button(Icon::Clear.view(16.0, theme.label_dim))
             .padding(8)
             .on_press(Message::Remove(clip.id))
             .style(move |_, status| hovered(status, theme));
@@ -317,8 +324,8 @@ impl Clipboard {
 fn hovered(status: button::Status, theme: Theme) -> button::Style {
     let is_hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
-        background: is_hovered.then(|| theme.text.scale_alpha(0.08).into()),
-        text_color: theme.text,
+        background: is_hovered.then(|| theme.fill.into()),
+        text_color: theme.label,
         border: Border {
             radius: 12.0.into(),
             ..Default::default()

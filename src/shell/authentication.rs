@@ -66,9 +66,9 @@ impl Dialog {
 
     pub fn view<'a>(&'a self, question: &'a Authentication, theme: Theme) -> Element<'a, Message> {
         let small = |content: &'a str, color| text(content).size(14).color(color);
-        let dim = theme.text.scale_alpha(0.6);
+        let dim = theme.label_dim;
         let title = row![
-            Icon::Lock.view(26.0, theme.primary),
+            Icon::Lock.view(26.0, theme.accent),
             text("A program needs your permission").size(19).font(BOLD),
         ]
         .spacing(12)
@@ -91,8 +91,8 @@ impl Dialog {
                 .on_submit(Message::Submit),
         };
         let state = match (&question.error, &question.info) {
-            (Some(error), _) => small(error, theme.error),
-            (None, Some(info)) => small(info, theme.text),
+            (Some(error), _) => small(error, theme.red),
+            (None, Some(info)) => small(info, theme.label),
             (None, None) if question.busy => small("Please wait…", dim),
             (None, None) => small("", dim),
         };
@@ -112,8 +112,8 @@ impl Dialog {
                     .color(dim)
                     .width(Length::Fill),
                 space::horizontal().width(8),
-                choice("Cancel", Message::Cancel, theme.text),
-                choice("Allow", Message::Submit, theme.primary),
+                choice("Cancel", Message::Cancel, theme.label),
+                choice("Allow", Message::Submit, theme.accent),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -123,10 +123,10 @@ impl Dialog {
             .width(WIDTH)
             .padding(24)
             .style(move |_| container::Style {
-                text_color: Some(theme.text),
-                background: Some(theme.surface.into()),
+                text_color: Some(theme.label),
+                background: Some(theme.glass_thick.into()),
                 border: Border {
-                    color: theme.outline.scale_alpha(0.34),
+                    color: theme.rim,
                     width: 1.0,
                     radius: 22.0.into(),
                 },

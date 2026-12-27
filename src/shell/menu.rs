@@ -210,7 +210,7 @@ impl Menu {
             } else {
                 "Please wait…"
             };
-            container(text(content).size(13).color(theme.text.scale_alpha(0.6)))
+            container(text(content).size(13).color(theme.label_dim))
                 .height(ENTRY)
                 .padding([0, 10])
                 .align_y(Alignment::Center)
@@ -236,10 +236,10 @@ impl Menu {
             .width(WIDTH)
             .padding(PADDING)
             .style(move |_| container::Style {
-                text_color: Some(theme.text),
-                background: Some(theme.surface.into()),
+                text_color: Some(theme.label),
+                background: Some(theme.glass_thick.into()),
                 border: Border {
-                    color: theme.outline.scale_alpha(0.34),
+                    color: theme.rim,
                     width: 1.0,
                     radius: 14.0.into(),
                 },
@@ -280,13 +280,15 @@ fn view_entry(
         let line = container(Space::new())
             .width(Length::Fill)
             .height(1)
-            .style(move |_| theme.outline.scale_alpha(0.34).into());
+            .style(move |_| theme.rim.into());
         return container(line).padding([4, 6]).height(SEPARATOR).into();
     }
-    let color = if entry.enabled {
-        theme.text
-    } else {
-        theme.text.scale_alpha(0.4)
+    let is_selected = is_focused && entry.enabled;
+    // The focused entry has the accent as its background.
+    let color = match (is_selected, entry.enabled) {
+        (true, _) => theme.on_accent,
+        (_, true) => theme.label,
+        _ => theme.label.scale_alpha(0.4),
     };
     let mark = has_marks.then(|| {
         let icon = entry.toggle.map(|toggle| match (toggle.radio, toggle.on) {
@@ -313,8 +315,8 @@ fn view_entry(
     .spacing(10)
     .height(Length::Fill)
     .align_y(Alignment::Center);
-    let background = if is_focused && entry.enabled {
-        theme.primary.scale_alpha(0.2)
+    let background = if is_selected {
+        theme.accent
     } else {
         Color::TRANSPARENT
     };

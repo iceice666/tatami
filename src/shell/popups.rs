@@ -92,19 +92,15 @@ fn height(item: &Notification) -> u32 {
 
 fn card<'a>(item: &'a Notification, theme: Theme) -> Element<'a, Message> {
     let image = item.image.as_ref().or(item.icon.as_ref());
-    let image = image.map(|path| picture(path, 44.0, theme.text));
+    let image = image.map(|path| picture(path, 44.0, theme.label));
     let is_critical = item.urgency == Urgency::Critical;
-    let accent = if is_critical {
-        theme.error
-    } else {
-        theme.outline.scale_alpha(0.34)
-    };
+    let accent = if is_critical { theme.red } else { theme.rim };
     let line = |content: &'a str| text(content).wrapping(text::Wrapping::None);
     let header = row![
-        container(line(&item.app).size(12).color(theme.text.scale_alpha(0.7)))
+        container(line(&item.app).size(12).color(theme.label_dim))
             .width(Length::Fill)
             .clip(true),
-        button(Icon::Close.view(14.0, theme.text))
+        button(Icon::Close.view(14.0, theme.label))
             .padding(2)
             .on_press(Message::Close(item.id))
             .style(move |_, status| flat(status, theme)),
@@ -145,8 +141,8 @@ fn card<'a>(item: &'a Notification, theme: Theme) -> Element<'a, Message> {
         .height(height(item))
         .padding([10, 14])
         .style(move |_| container::Style {
-            text_color: Some(theme.text),
-            background: Some(theme.surface.scale_alpha(0.96).into()),
+            text_color: Some(theme.label),
+            background: Some(theme.glass_thick.into()),
             border: Border {
                 color: accent,
                 width: 1.0,
@@ -165,19 +161,19 @@ fn flat(status: button::Status, theme: Theme) -> button::Style {
 }
 
 fn raised(status: button::Status, theme: Theme) -> button::Style {
-    colored(status, theme.text.scale_alpha(0.08), theme)
+    colored(status, theme.fill, theme)
 }
 
 fn colored(status: button::Status, base: Color, theme: Theme) -> button::Style {
     let is_hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let background = if is_hovered {
-        theme.text.scale_alpha(0.2)
+        theme.label.scale_alpha(0.2)
     } else {
         base
     };
     button::Style {
         background: Some(background.into()),
-        text_color: theme.text,
+        text_color: theme.label,
         border: Border {
             radius: 10.0.into(),
             ..Default::default()

@@ -156,14 +156,14 @@ impl<Message> canvas::Program<Message> for Picture<Message> {
             frame.fill_text(Text {
                 content: name,
                 position: place.center(),
-                color: self.theme.text,
+                color: self.theme.label,
                 size: 12.0.into(),
                 align_x: alignment::Horizontal::Center.into(),
                 align_y: alignment::Vertical::Center,
                 ..Text::default()
             });
         };
-        let (primary, dim) = (self.theme.primary, self.theme.text.scale_alpha(0.6));
+        let (primary, dim) = (self.theme.accent, self.theme.label_dim);
         screen(self.arrangement.laptop(area), "Laptop", dim, 0.1);
         let mut place = self.arrangement.external(area, self.arrangement.position);
         if let Some((distance, pointer)) = *drag {

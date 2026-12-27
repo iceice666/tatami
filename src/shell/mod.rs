@@ -96,10 +96,10 @@ pub fn run() -> Result<()> {
             // The runtime uses this color for the text of an input method on a light background.
             // This text is invisible if the color is transparent.
             background_color: match shell.launchpad {
-                Some(_) => shell.theme.surface.scale_alpha(0.7),
+                Some(_) => shell.theme.ground.scale_alpha(0.7),
                 None => Color::TRANSPARENT,
             },
-            text_color: shell.theme.text,
+            text_color: shell.theme.label,
         })
         .run()?;
     Ok(())
@@ -1043,15 +1043,15 @@ fn bar_outputs(bars: &Bars, projection: &Projection) -> Vec<String> {
 fn view_level<'a>(level: Level, theme: Theme) -> Element<'a, Message> {
     let percent = level.percent.min(100);
     let color = if level.muted {
-        theme.text.scale_alpha(0.4)
+        theme.label.scale_alpha(0.4)
     } else {
-        theme.primary
+        theme.accent
     };
     let rail = progress_bar(0.0..=100.0, f32::from(percent))
         .length(220)
         .girth(6)
         .style(move |_| progress_bar::Style {
-            background: theme.text.scale_alpha(0.16).into(),
+            background: theme.label.scale_alpha(0.16).into(),
             bar: color.into(),
             border: Border {
                 radius: 3.0.into(),
@@ -1269,9 +1269,9 @@ fn layer(output: Option<String>) -> NewLayerShellSettings {
 
 fn view_osd(osd: &Osd, theme: Theme) -> Element<'_, Message> {
     let (size, accent) = match osd.kind {
-        OsdKind::Info => (26, theme.primary),
-        OsdKind::Level(_) => (18, theme.primary),
-        OsdKind::Error => (16, theme.error),
+        OsdKind::Info => (26, theme.accent),
+        OsdKind::Level(_) => (18, theme.accent),
+        OsdKind::Error => (16, theme.red),
     };
     let title = text(&osd.title).size(size).font(BOLD).color(accent);
     let detail = osd
@@ -1293,10 +1293,10 @@ fn view_osd(osd: &Osd, theme: Theme) -> Element<'_, Message> {
     )
     .padding([16, 28])
     .style(move |_| container::Style {
-        text_color: Some(theme.text),
-        background: Some(theme.surface.scale_alpha(0.94).into()),
+        text_color: Some(theme.label),
+        background: Some(theme.glass.into()),
         border: Border {
-            color: theme.outline.scale_alpha(0.34),
+            color: theme.rim,
             width: 1.0,
             radius: 20.0.into(),
         },

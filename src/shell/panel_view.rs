@@ -55,10 +55,10 @@ pub fn view<'a>(panel: &'a Panel, system: &'a System, theme: Theme) -> Element<'
         .width(WIDTH)
         .padding(Padding::new(18.0).right(8))
         .style(move |_| container::Style {
-            text_color: Some(theme.text),
-            background: Some(theme.surface.into()),
+            text_color: Some(theme.label),
+            background: Some(theme.glass_thick.into()),
             border: Border {
-                color: theme.outline.scale_alpha(0.34),
+                color: theme.rim,
                 width: 1.0,
                 radius: 22.0.into(),
             },
@@ -80,7 +80,7 @@ pub fn scrollbar(theme: Theme) -> scrollable::Style {
         background: None,
         border: Border::default(),
         scroller: scrollable::Scroller {
-            background: theme.outline.scale_alpha(0.5).into(),
+            background: theme.label.scale_alpha(0.3).into(),
             border: Border {
                 radius: 2.0.into(),
                 ..Default::default()
@@ -93,10 +93,10 @@ pub fn scrollbar(theme: Theme) -> scrollable::Style {
         horizontal_rail: rail,
         gap: None,
         auto_scroll: scrollable::AutoScroll {
-            background: theme.surface.into(),
+            background: theme.ground.into(),
             border: Border::default(),
             shadow: Default::default(),
-            icon: theme.text,
+            icon: theme.label,
         },
     }
 }
@@ -106,11 +106,8 @@ fn view_row<'a>(content: Row, panel: &'a Panel, theme: Theme) -> Element<'a, Mes
         Row::Heading(heading) => container(text(heading).size(14).font(BOLD))
             .padding(Padding::ZERO.top(6))
             .into(),
-        Row::Text(content) => text(content)
-            .size(13)
-            .color(theme.text.scale_alpha(0.7))
-            .into(),
-        Row::Error(error) => text(error).size(13).color(theme.error).into(),
+        Row::Text(content) => text(content).size(13).color(theme.label_dim).into(),
+        Row::Error(error) => text(error).size(13).color(theme.red).into(),
         Row::Player(player) => view_player(&player, panel.cover(&player), theme),
         Row::Cells(cells) => view_cells(cells, panel, theme),
         Row::Month(month) => view_month(&month, theme),
@@ -122,11 +119,11 @@ fn view_month<'a>(month: &Month, theme: Theme) -> Element<'a, Message> {
     let line = |days: [String; 7], strength: f32| {
         let days = days.into_iter().map(|day| {
             let is_today = month.today.is_some_and(|today| day == today.to_string());
-            container(text(day).size(14).color(theme.text.scale_alpha(strength)))
+            container(text(day).size(14).color(theme.label.scale_alpha(strength)))
                 .center_x(Length::Fill)
                 .center_y(34)
                 .style(move |_| container::Style {
-                    background: is_today.then(|| theme.primary.scale_alpha(0.3).into()),
+                    background: is_today.then(|| theme.accent.scale_alpha(0.3).into()),
                     border: Border {
                         radius: 10.0.into(),
                         ..Default::default()
@@ -170,7 +167,7 @@ fn view_cell<'a>(cell: Cell, panel: &'a Panel, theme: Theme) -> Element<'a, Mess
     let is_pending = panel.is_pending(&cell.key);
     let ring = Border {
         color: if is_focused {
-            theme.primary
+            theme.accent
         } else {
             Color::TRANSPARENT
         },
@@ -179,9 +176,9 @@ fn view_cell<'a>(cell: Cell, panel: &'a Panel, theme: Theme) -> Element<'a, Mess
     };
     let is_strong = cell.on && !matches!(cell.kind, Kind::Slider(_) | Kind::Input { .. });
     let color = match (cell.enabled, is_strong) {
-        (false, _) => theme.text.scale_alpha(0.4),
-        (_, true) => theme.primary,
-        _ => theme.text,
+        (false, _) => theme.label.scale_alpha(0.4),
+        (_, true) => theme.accent,
+        _ => theme.label,
     };
     let icon = |size| cell.icon.map(|icon: Icon| icon.view(size, color));
     let content: Element<'a, Message> = match cell.kind {
@@ -236,20 +233,16 @@ fn view_cell<'a>(cell: Cell, panel: &'a Panel, theme: Theme) -> Element<'a, Mess
                 .style(move |_, status| {
                     let is_focused = matches!(status, text_input::Status::Focused { .. });
                     text_input::Style {
-                        background: theme.text.scale_alpha(0.06).into(),
+                        background: theme.fill.into(),
                         border: Border {
-                            color: if is_focused {
-                                theme.primary
-                            } else {
-                                theme.outline.scale_alpha(0.34)
-                            },
+                            color: if is_focused { theme.accent } else { theme.rim },
                             width: 1.0,
                             radius: 12.0.into(),
                         },
-                        icon: theme.text,
-                        placeholder: theme.text.scale_alpha(0.5),
-                        value: theme.text,
-                        selection: theme.primary.scale_alpha(0.4),
+                        icon: theme.label,
+                        placeholder: theme.label.scale_alpha(0.5),
+                        value: theme.label,
+                        selection: theme.accent.scale_alpha(0.4),
                     }
                 })
                 .into();
@@ -300,9 +293,9 @@ fn view_cell<'a>(cell: Cell, panel: &'a Panel, theme: Theme) -> Element<'a, Mess
     // A setting that the system did not confirm is less visible.
     let strength = if is_pending { 0.5 } else { 1.0 };
     let base = match (cell.kind, is_strong) {
-        (_, true) => theme.primary.scale_alpha(0.18),
+        (_, true) => theme.accent.scale_alpha(0.18),
         (Kind::Small, _) => Color::TRANSPARENT,
-        _ => theme.text.scale_alpha(0.06),
+        _ => theme.fill,
     };
     button(content)
         .width(width)
@@ -328,7 +321,7 @@ fn view_cell<'a>(cell: Cell, panel: &'a Panel, theme: Theme) -> Element<'a, Mess
 fn slider_style(theme: Theme) -> slider::Style {
     slider::Style {
         rail: slider::Rail {
-            backgrounds: (theme.primary.into(), theme.text.scale_alpha(0.16).into()),
+            backgrounds: (theme.accent.into(), theme.label.scale_alpha(0.16).into()),
             width: 6.0,
             border: Border {
                 radius: 3.0.into(),
@@ -337,7 +330,7 @@ fn slider_style(theme: Theme) -> slider::Style {
         },
         handle: slider::Handle {
             shape: slider::HandleShape::Circle { radius: 8.0 },
-            background: theme.primary.into(),
+            background: theme.accent.into(),
             border_width: 0.0,
             border_color: Color::TRANSPARENT,
         },
@@ -356,10 +349,10 @@ fn view_player<'a>(
             .content_fit(iced::ContentFit::Cover)
             .border_radius(10.0)
             .into(),
-        None => container(Icon::Play.view(24.0, theme.text.scale_alpha(0.6)))
+        None => container(Icon::Play.view(24.0, theme.label_dim))
             .center(ART)
             .style(move |_| container::Style {
-                background: Some(theme.text.scale_alpha(0.06).into()),
+                background: Some(theme.fill.into()),
                 border: Border {
                     radius: 10.0.into(),
                     ..Default::default()
@@ -372,7 +365,7 @@ fn view_player<'a>(
         text(content)
             .size(size)
             .wrapping(text::Wrapping::None)
-            .color(theme.text.scale_alpha(alpha))
+            .color(theme.label.scale_alpha(alpha))
     };
     let source = match player.artist.as_str() {
         "" => player.name.clone(),
@@ -391,8 +384,8 @@ fn view_player<'a>(
                 progress_bar(0.0..=position.length as f32, current as f32)
                     .girth(4)
                     .style(move |_| progress_bar::Style {
-                        background: theme.text.scale_alpha(0.16).into(),
-                        bar: theme.primary.into(),
+                        background: theme.label.scale_alpha(0.16).into(),
+                        bar: theme.accent.into(),
                         border: Border {
                             radius: 2.0.into(),
                             ..Default::default()

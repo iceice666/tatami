@@ -83,7 +83,7 @@ impl Question {
             .height(Length::Fill),
         )
         .style(move |_| container::Style {
-            background: Some(theme.text.scale_alpha(0.06).into()),
+            background: Some(theme.fill.into()),
             border: Border {
                 radius: 12.0.into(),
                 ..Default::default()
@@ -97,8 +97,8 @@ impl Question {
             content,
             row![
                 space::horizontal(),
-                choice("Do not allow", answer(false), theme.text),
-                choice("Allow", answer(true), theme.primary),
+                choice("Do not allow", answer(false), theme.label),
+                choice("Allow", answer(true), theme.accent),
             ]
             .spacing(12),
         ]
@@ -108,9 +108,9 @@ impl Question {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| container::Style {
-                background: Some(theme.surface.scale_alpha(0.97).into()),
+                background: Some(theme.glass_thick.into()),
                 border: Border {
-                    color: theme.outline.scale_alpha(0.34),
+                    color: theme.rim,
                     width: 1.0,
                     radius: 20.0.into(),
                 },

@@ -14,7 +14,7 @@ use crate::system::System;
 use crate::system::load::Load;
 use crate::system::power::Battery;
 use crate::system::tray::{self, Status};
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 
 pub const HEIGHT: u32 = 44;
 const ISLAND: f32 = 40.0;
@@ -86,28 +86,21 @@ impl Look {
         })
     }
 
-    fn dim(self) -> Color {
-        Color {
-            a: 1.0,
-            ..self.surface(self.theme.text, 0.7)
-        }
-    }
-
-    /// The color of the surface with a part of a different color. The renderer mixes colors that
+    /// The color of the glass with a part of a different color. The renderer mixes colors that
     /// are not opaque in a different way, and the result is too bright.
-    fn surface(self, other: Color, part: f32) -> Color {
-        let surface = self.theme.surface;
+    fn glass(self, other: Color, part: f32) -> Color {
+        let glass = self.theme.glass;
         let mix = |a: f32, b: f32| a + (b - a) * part;
         Color {
-            r: mix(surface.r, other.r),
-            g: mix(surface.g, other.g),
-            b: mix(surface.b, other.b),
-            a: 0.92,
+            r: mix(glass.r, other.r),
+            g: mix(glass.g, other.g),
+            b: mix(glass.b, other.b),
+            a: glass.a,
         }
     }
 
     fn hover(self) -> Color {
-        self.surface(self.theme.text, 0.1)
+        self.glass(self.theme.label, 0.1)
     }
 }
 
@@ -139,7 +132,7 @@ pub fn view<'a>(
     right = right.push(view_tray(&system.tray, &options, look));
     let clock = column![
         look.text(clock::date(), TEXT),
-        look.bold(clock::time(), 16.0).color(look.theme.primary),
+        look.bold(clock::time(), 16.0).color(look.theme.accent),
     ]
     .align_x(Alignment::Center);
     right = right.push(press(
@@ -161,7 +154,7 @@ pub fn view<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
-            text_color: Some(look.theme.text),
+            text_color: Some(look.theme.label),
             ..Default::default()
         });
     mouse_area(content).on_press(Message::Press).into()
@@ -179,8 +172,8 @@ fn island<'a>(
         .align_y(Alignment::Center)
         .clip(true)
         .style(move |_| container::Style {
-            background: Some(look.surface(Color::BLACK, 0.0).into()),
-            border: outline(look.theme.outline.scale_alpha(0.34)),
+            background: Some(look.theme.glass.into()),
+            border: outline(look.theme.rim),
             ..Default::default()
         })
         .into()
@@ -192,8 +185,8 @@ fn press<'a>(
     message: Message,
     look: Look,
 ) -> Element<'a, Message> {
-    let border = look.theme.outline.scale_alpha(0.34);
-    let background = look.surface(Color::BLACK, 0.0);
+    let border = look.theme.rim;
+    let background = look.theme.glass;
     press_with(content, padding, message, border, background, look)
 }
 
@@ -218,7 +211,7 @@ fn press_with<'a>(
             let background = if is_hovered { look.hover() } else { background };
             button::Style {
                 background: Some(background.into()),
-                text_color: look.theme.text,
+                text_color: look.theme.label,
                 border: outline(border),
                 ..Default::default()
             }
@@ -253,7 +246,7 @@ fn short(content: &str, limit: usize) -> String {
 fn view_group<'a>(group: &'a Group, agent: Option<&'a Agent>, look: Look) -> Element<'a, Message> {
     let branch = group.branch.as_deref().map(|branch| {
         let branch = format!("· {}", short(branch, MAX_TITLE));
-        look.text(branch, TEXT).color(look.dim())
+        look.text(branch, TEXT).color(look.theme.gray())
     });
     let name = row![look.bold(short(&group.title, MAX_TITLE), TEXT)]
         .push(branch)
@@ -300,7 +293,7 @@ fn view_agent(agent: &Agent, look: Look) -> Element<'_, Message> {
         .spacing(8)
         .align_y(Alignment::Center);
     let part = |icon: Icon, label, action| {
-        let content = row![icon.view(16.0, theme.text), look.bold(label, TEXT)]
+        let content = row![icon.view(16.0, theme.label), look.bold(label, TEXT)]
             .spacing(6)
             .align_y(Alignment::Center);
         press(content, [0.0, 10.0], Message::Agent(agent.id, action), look)
@@ -336,10 +329,10 @@ fn view_other_agent(agent: &Agent, has_window: bool, look: Look) -> Element<'_, 
     }
     let is_waiting = matches!(agent.state, AgentState::Waiting(_));
     let (border, background) = if is_waiting {
-        (color, look.surface(color, 0.3))
+        (color, look.glass(color, 0.3))
     } else {
-        let border = look.theme.outline.scale_alpha(0.34);
-        (border, look.surface(Color::BLACK, 0.0))
+        let border = look.theme.rim;
+        (border, look.theme.glass)
     };
     let label = is_waiting.then(|| look.bold("needs you", TEXT));
     let content = row![Icon::Agent.view(ICON, color)]
@@ -353,18 +346,18 @@ fn view_other_agent(agent: &Agent, has_window: bool, look: Look) -> Element<'_, 
 /// The same colors as the line around the screen of the agent.
 fn agent_color(agent: &Agent, look: Look) -> Color {
     match agent.state {
-        AgentState::Running => theme::AGENT,
-        AgentState::Paused => look.dim(),
-        AgentState::Waiting(_) | AgentState::WantsWindow(_) => look.theme.error,
+        AgentState::Running => look.theme.purple,
+        AgentState::Paused => look.theme.gray(),
+        AgentState::Waiting(_) | AgentState::WantsWindow(_) => look.theme.red,
     }
 }
 
 /// A window on a hidden workspace that needs the user. A click goes there.
 fn view_waiting(waiting: &Waiting, look: Look) -> Element<'_, Message> {
-    let color = look.theme.error;
+    let color = look.theme.red;
     let icon = match &waiting.icon {
-        Some(path) => picture(path, ICON, look.theme.text),
-        None => Icon::Window.view(ICON, look.theme.text).into(),
+        Some(path) => picture(path, ICON, look.theme.label),
+        None => Icon::Window.view(ICON, look.theme.label).into(),
     };
     let label = look.bold(short(&waiting.place, MAX_TITLE), TEXT);
     let content = row![icon, label].spacing(6).align_y(Alignment::Center);
@@ -374,7 +367,7 @@ fn view_waiting(waiting: &Waiting, look: Look) -> Element<'_, Message> {
         [0.0, 8.0],
         focus,
         color,
-        look.surface(color, 0.3),
+        look.glass(color, 0.3),
         look,
     )
 }
@@ -382,21 +375,18 @@ fn view_waiting(waiting: &Waiting, look: Look) -> Element<'_, Message> {
 fn view_window(item: &Item, look: Look) -> Element<'_, Message> {
     let theme = look.theme;
     let icon = match &item.icon {
-        Some(path) => picture(path, ICON, theme.text),
-        None => Icon::Window.view(ICON, theme.text).into(),
+        Some(path) => picture(path, ICON, theme.label),
+        None => Icon::Window.view(ICON, theme.label).into(),
     };
     let title = item.title.as_deref();
-    let title = title.map(|title| {
-        look.text(short(title, MAX_TITLE), TEXT)
-            .color(theme.primary)
-    });
+    let title = title.map(|title| look.text(short(title, MAX_TITLE), TEXT).color(theme.accent));
     let (border, background) = if item.urgent {
-        (theme.error, look.surface(theme.error, 0.3))
+        (theme.red, look.glass(theme.red, 0.3))
     } else if item.title.is_some() {
-        (theme.primary, look.surface(theme.primary, 0.1))
+        (theme.accent, look.glass(theme.accent, 0.1))
     } else {
-        let border = theme.outline.scale_alpha(0.34);
-        (border, look.surface(Color::BLACK, 0.0))
+        let border = theme.rim;
+        (border, look.theme.glass)
     };
     let content = row![icon].push(title).spacing(6).align_y(Alignment::Center);
     let focus = Message::Focus(item.id);
@@ -426,8 +416,8 @@ fn view_load(load: &Load, look: Look) -> Element<'_, Message> {
         let percent = percent.map_or_else(|| "--".into(), |percent| format!("{percent}%"));
         content = content.push(
             column![
-                look.text(name, SMALL).color(look.dim()),
-                look.text(percent, SMALL).color(look.theme.primary),
+                look.text(name, SMALL).color(look.theme.gray()),
+                look.text(percent, SMALL).color(look.theme.accent),
             ]
             // The width is fixed, so that the other parts of the bar do not move.
             .width(28)
@@ -436,7 +426,7 @@ fn view_load(load: &Load, look: Look) -> Element<'_, Message> {
     }
     let line = |name, bytes| {
         look.text(format!("{name} {}/s", rate(bytes)), SMALL)
-            .color(look.theme.primary)
+            .color(look.theme.accent)
     };
     content
         .push(column![line("UP", load.sent), line("DN", load.received)].width(56))
@@ -458,9 +448,9 @@ fn view_battery<'a>(
     look: Look,
 ) -> Element<'a, Message> {
     let color = if battery.charging {
-        look.theme.primary
+        look.theme.accent
     } else {
-        level_color(battery.percent)
+        level_color(battery.percent, look.theme)
     };
     let icon = if battery.charging {
         Icon::Plug
@@ -469,7 +459,7 @@ fn view_battery<'a>(
     };
     let picture = iced::widget::stack![
         ring(battery.percent, color),
-        container(icon.view(20.0, look.theme.text)).center(RING),
+        container(icon.view(20.0, look.theme.label)).center(RING),
     ];
     let detail = is_open.then(|| {
         let mut content = format!("{}%", battery.percent);
@@ -479,7 +469,7 @@ fn view_battery<'a>(
         container(look.text(content, SMALL))
             .padding([2, 6])
             .style(move |_| container::Style {
-                background: Some(look.surface(look.theme.text, 0.18).into()),
+                background: Some(look.glass(look.theme.label, 0.18).into()),
                 border: Border {
                     radius: 8.0.into(),
                     ..Default::default()
@@ -502,13 +492,13 @@ fn hover(content: Element<'_, Message>, part: Part) -> Element<'_, Message> {
         .into()
 }
 
-fn level_color(percent: u8) -> Color {
+fn level_color(percent: u8, theme: Theme) -> Color {
     match percent {
-        0..10 => Color::from_rgb8(0xef, 0x44, 0x44),
-        10..30 => Color::from_rgb8(0xf9, 0x73, 0x16),
-        30..50 => Color::from_rgb8(0xea, 0xb3, 0x08),
-        50..80 => Color::from_rgb8(0x22, 0xc5, 0x5e),
-        _ => Color::from_rgb8(0x06, 0xb6, 0xd4),
+        0..10 => theme.red,
+        10..30 => theme.orange,
+        30..50 => theme.yellow,
+        50..80 => theme.green,
+        _ => theme.cyan,
     }
 }
 
@@ -539,7 +529,7 @@ fn view_tray<'a>(
     if tray.items.iter().all(|item| item.status == Status::Passive) {
         return None;
     }
-    let slot = container(Icon::Tray.view(20.0, look.theme.text)).center(RING);
+    let slot = container(Icon::Tray.view(20.0, look.theme.label)).center(RING);
     let items = visible(tray, options).map(|item| view_item(item, look));
     let content = row![slot]
         .extend(items)
@@ -562,11 +552,11 @@ fn visible<'a>(
 fn view_item(item: &tray::Item, look: Look) -> Element<'_, Message> {
     let theme = look.theme;
     let icon = match &item.icon {
-        Some(path) => picture(path, ICON, theme.text),
-        None => Icon::Window.view(ICON, theme.text).into(),
+        Some(path) => picture(path, ICON, theme.label),
+        None => Icon::Window.view(ICON, theme.label).into(),
     };
     let base = if item.status == Status::NeedsAttention {
-        look.surface(theme.error, 0.4)
+        look.glass(theme.red, 0.4)
     } else {
         Color::TRANSPARENT
     };
@@ -599,15 +589,12 @@ fn view_control(system: &System, look: Look) -> Element<'_, Message> {
     let theme = look.theme;
     let count = system.notifications.unread();
     let count = (count > 0).then(|| {
-        let count = look.bold(count.to_string(), 10.0).color(Color {
-            a: 1.0,
-            ..theme.surface
-        });
+        let count = look.bold(count.to_string(), 10.0).color(theme.ground);
         button(count)
             .padding([1, 5])
             .on_press(Message::Open(Page::Notifications))
             .style(move |_, _| button::Style {
-                background: Some(theme.error.into()),
+                background: Some(theme.red.into()),
                 border: Border {
                     radius: 99.0.into(),
                     ..Default::default()
@@ -615,7 +602,7 @@ fn view_control(system: &System, look: Look) -> Element<'_, Message> {
                 ..Default::default()
             })
     });
-    let content = row![Icon::Controls.view(23.0, theme.text)]
+    let content = row![Icon::Controls.view(23.0, theme.label)]
         .push(count)
         .spacing(3)
         .align_y(Alignment::Center);

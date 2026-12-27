@@ -122,7 +122,7 @@ impl State {
             parts: move_parts(parts, Point::default()),
             pointer_parts: 0,
             location: Point::default(),
-            background: render::color(self.theme.surface),
+            background: render::color(self.theme.ground),
             size,
             scale: 1.0,
         })
