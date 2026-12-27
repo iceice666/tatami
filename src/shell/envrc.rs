@@ -1,8 +1,8 @@
 //! Asks the user whether direnv can load the `.envrc` file of a new worktree.
 
-use iced::widget::{button, column, container, row, scrollable, space, text};
+use iced::widget::{Button, button, column, container, row, scrollable, space, text};
 use iced::window::Id;
-use iced::{Border, Element, Font, Length};
+use iced::{Border, Color, Element, Font, Length};
 use iced_exwlshell::reexport::{
     Anchor, KeyboardInteractivity, Layer, LayerSize, NewLayerShellSettings, OutputOption,
 };
@@ -15,6 +15,30 @@ use crate::theme::Theme;
 pub struct Question {
     pub window: Id,
     pub ask: AskEnvrc,
+}
+
+/// A button at the end of a dialog.
+pub fn choice<'a, Message: Clone + 'a>(
+    label: &'a str,
+    message: Message,
+    color: Color,
+) -> Button<'a, Message> {
+    button(text(label).size(15))
+        .padding([8, 18])
+        .on_press(message)
+        .style(move |_, status| {
+            let is_hovered = status != button::Status::Active;
+            let alpha = if is_hovered { 0.24 } else { 0.12 };
+            button::Style {
+                background: Some(color.scale_alpha(alpha).into()),
+                text_color: color,
+                border: Border {
+                    radius: 12.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        })
 }
 
 impl Question {
@@ -50,25 +74,6 @@ impl Question {
         theme: Theme,
         answer: fn(bool) -> Message,
     ) -> Element<'_, Message> {
-        let choice = |label, value, is_strong: bool| {
-            let color = if is_strong { theme.primary } else { theme.text };
-            button(text(label).size(15))
-                .padding([8, 18])
-                .on_press(answer(value))
-                .style(move |_, status| {
-                    let is_hovered = status != button::Status::Active;
-                    let alpha = if is_hovered { 0.24 } else { 0.12 };
-                    button::Style {
-                        background: Some(color.scale_alpha(alpha).into()),
-                        text_color: color,
-                        border: Border {
-                            radius: 12.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }
-                })
-        };
         let content = container(
             scrollable(
                 container(text(&self.ask.content).size(14).font(Font::MONOSPACE))
@@ -92,8 +97,8 @@ impl Question {
             content,
             row![
                 space::horizontal(),
-                choice("Do not allow", false, false),
-                choice("Allow", true, true),
+                choice("Do not allow", answer(false), theme.text),
+                choice("Allow", answer(true), theme.primary),
             ]
             .spacing(12),
         ]

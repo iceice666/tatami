@@ -5,7 +5,8 @@ Tatami is a personal desktop environment in one Rust binary. It runs on
 
 These parts are implemented: the bar with the system tray, the notifications, the core, the message
 that shows the project after each workspace switch, the Launchpad, the control center, the control of
-an external display, the lock screen, the login screen, and a screen for AI agents.
+the displays, the history of the clipboard, the question for the password, the lock screen, the
+login screen, and a screen for AI agents.
 
 ## Processes
 
@@ -188,6 +189,17 @@ MSCHAPv2.
 The page "Displays" has the scale of the laptop screen, and the position, the scale, and the
 resolution of the external display. Drag the display in the picture to the correct side of the laptop
 screen, or use the buttons below it.
+
+## Question for the password
+
+When a program needs more rights, for example to mount a disk, polkit asks for your password. Tatami
+shows this question. Enter the password, or press `Esc` to refuse. If your computer asks for a
+fingerprint first, you can type the password at the same time. polkit gets the password when the
+fingerprint reader stops.
+
+This needs polkit 127 or later, because Tatami uses the socket `/run/polkit/agent-helper.socket`.
+Only one program can ask these questions in a session. If a different one runs, for example
+`polkit-gnome`, turn it off. Tatami starts a few seconds after the other program stops.
 
 ## External display
 

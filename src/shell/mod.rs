@@ -1,6 +1,7 @@
 //! The process that draws. It holds no state that the user can lose, so it can restart at any time.
 
 mod arrangement;
+mod authentication;
 mod bar;
 mod center;
 mod clipboard;
@@ -36,6 +37,7 @@ use iced_exwlshell::to_layer_message;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use self::authentication::Dialog;
 use self::clipboard::Clipboard;
 use self::envrc::Question;
 use self::launchpad::Launchpad;
@@ -81,6 +83,7 @@ pub fn run() -> Result<()> {
                 iced::event::listen_with(panel_input),
                 iced::event::listen_with(menu_input),
                 iced::event::listen_with(clipboard_input),
+                iced::event::listen_with(dialog_input),
                 iced::event::listen_with(cursor),
                 Subscription::run(clock::minutes).map(|()| Message::Minute),
                 tick,
@@ -109,6 +112,7 @@ struct Shell {
     launchpad: Option<Launchpad>,
     question: Option<Question>,
     clipboard: Option<Clipboard>,
+    dialog: Option<Dialog>,
     system: Box<System>,
     /// The control center, or the menu for an external display.
     panel: Option<Panel>,
@@ -149,6 +153,8 @@ enum Message {
     Panel(Id, panel::Message),
     Clipboard(Id, clipboard::Message),
     ClipboardOpened(Id),
+    Dialog(Id, authentication::Message),
+    DialogOpened(Id),
     Bar(Id, bar::Message),
     /// Opens the bars of new outputs.
     OpenBars,
@@ -262,6 +268,7 @@ impl Shell {
                     self.update_bars(),
                     self.show_menu(),
                     menu,
+                    self.show_dialog(),
                 ])
             }
             Message::Core(Event::ControlCenter(output)) => self.toggle_panel(output, Page::Home),
@@ -269,6 +276,18 @@ impl Shell {
                 Some(clipboard) => iced::window::close(clipboard.window),
                 None => self.open_clipboard(data),
             },
+            Message::DialogOpened(window)
+                if self.dialog.as_ref().is_some_and(|one| one.window == window) =>
+            {
+                iced::widget::operation::focus(authentication::INPUT)
+            }
+            Message::Dialog(window, message) => {
+                let dialog = self.dialog.as_mut().filter(|one| one.window == window);
+                match dialog.and_then(|dialog| dialog.update(message)) {
+                    Some(answer) => send(Request::Control(Control::Authentication(answer))),
+                    None => Task::none(),
+                }
+            }
             // The search field exists only after the window opened.
             Message::ClipboardOpened(window)
                 if self
@@ -322,6 +341,7 @@ impl Shell {
                 self.osd.take_if(|osd| osd.window == id);
                 self.launchpad.take_if(|launchpad| launchpad.window == id);
                 self.question.take_if(|question| question.window == id);
+                self.dialog.take_if(|dialog| dialog.window == id);
                 self.clipboard.take_if(|clipboard| clipboard.window == id);
                 self.black.take_if(|(window, _)| *window == id);
                 self.popup_window.take_if(|(window, _)| *window == id);
@@ -339,13 +359,39 @@ impl Shell {
         }
     }
 
-    /// Closes everything that uses the keyboard.
+    /// Closes everything that uses the keyboard, except the question for the password.
     fn close_all(&mut self) -> Task<Message> {
         let launchpad = self.launchpad.take().map(|launchpad| launchpad.window);
         let clipboard = self.clipboard.take().map(|clipboard| clipboard.window);
         let windows = launchpad.into_iter().chain(clipboard);
         let close = Task::batch(windows.map(iced::window::close));
         Task::batch([self.close_panel(), self.close_menu(), close])
+    }
+
+    /// Shows the question of polkit, and closes the dialog after the answer.
+    fn show_dialog(&mut self) -> Task<Message> {
+        match (&self.system.authentication, &mut self.dialog) {
+            (Some(question), Some(dialog)) => {
+                dialog.set_question(question.id);
+                Task::none()
+            }
+            (Some(question), None) => {
+                let window = Id::unique();
+                self.dialog = Some(Dialog::new(window, question.id));
+                self.theme = Theme::load();
+                let open = Task::done(Message::NewLayerShell {
+                    settings: full_layer(None, "tatami-authentication"),
+                    id: window,
+                });
+                Task::batch([self.close_all(), open])
+            }
+            (None, Some(dialog)) => {
+                let window = dialog.window;
+                self.dialog = None;
+                iced::window::close(window)
+            }
+            (None, None) => Task::none(),
+        }
     }
 
     fn open_clipboard(&mut self, data: ipc::Clipboard) -> Task<Message> {
@@ -843,6 +889,16 @@ impl Shell {
         {
             return question.view(self.theme, Message::Answer);
         }
+        if let Some(dialog) = &self.dialog
+            && dialog.window == window
+        {
+            let Some(question) = &self.system.authentication else {
+                return column![].into();
+            };
+            return dialog
+                .view(question, self.theme)
+                .map(move |message| Message::Dialog(window, message));
+        }
         if let Some(clipboard) = &self.clipboard
             && clipboard.window == window
         {
@@ -1036,6 +1092,19 @@ fn clipboard_input(event: iced::Event, _: iced::event::Status, window: Id) -> Op
             let key = clipboard::Message::Key(key, modifiers);
             Some(Message::Clipboard(window, key))
         }
+        _ => None,
+    }
+}
+
+fn dialog_input(event: iced::Event, _: iced::event::Status, window: Id) -> Option<Message> {
+    match event {
+        iced::Event::Window(iced::window::Event::Opened { .. }) => {
+            Some(Message::DialogOpened(window))
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(key),
+            ..
+        }) => Some(Message::Dialog(window, authentication::Message::Key(key))),
         _ => None,
     }
 }

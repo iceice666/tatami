@@ -12,6 +12,7 @@ pub mod load;
 pub mod media;
 pub mod network;
 pub mod notifications;
+pub mod polkit;
 pub mod power;
 pub mod session;
 pub mod tailscale;
@@ -56,6 +57,8 @@ pub struct System {
     pub can_lock: bool,
     pub can_hibernate: bool,
     pub projection: Projection,
+    /// A program waits for the password of the user.
+    pub authentication: Option<polkit::Authentication>,
 }
 
 /// A change that the user makes in the control center.
@@ -106,6 +109,7 @@ pub enum Control {
     Tray(TrayControl),
     Session(SessionAction),
     Projection(ProjectionControl),
+    Authentication(polkit::AuthenticationControl),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +173,7 @@ pub struct Services {
     bluetooth: bluetooth::Client,
     lid: desktop::Lid,
     notifications: notifications::Center,
+    polkit: polkit::Client,
     tray: tray::Client,
 }
 
@@ -189,6 +194,14 @@ impl Services {
             &state,
             move |state| bluetooth::watch(state, client.clone()),
             |system| system.bluetooth = None,
+        );
+        let polkit = polkit::Client::default();
+        let client = polkit.clone();
+        keep_running(
+            "polkit",
+            &state,
+            move |state| polkit::watch(state, client.clone()),
+            |system| system.authentication = None,
         );
         keep_running("audio", &state, audio::watch, |system| system.audio = None);
         keep_running("media", &state, media::watch, |system| {
@@ -215,6 +228,7 @@ impl Services {
             bluetooth,
             lid: desktop::Lid::default(),
             notifications,
+            polkit,
             tray,
         }
     }
@@ -225,6 +239,7 @@ impl Services {
             bluetooth: bluetooth::Client::default(),
             lid: desktop::Lid::default(),
             notifications: notifications::Center::without_service(state.clone()),
+            polkit: polkit::Client::default(),
             tray: tray::Client::new(state.clone()),
             state,
         }
@@ -267,6 +282,7 @@ impl Services {
             Control::LidSleep(on) => self.lid.set(state, on).await,
             Control::Notification(control) => self.notifications.run(control).await,
             Control::Tray(control) => self.tray.run(control).await,
+            Control::Authentication(control) => self.polkit.run(control),
             Control::Session(action) => session::run(action).await,
             Control::Projection(_) => unreachable!("the core handles this control"),
         }
