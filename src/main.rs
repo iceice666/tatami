@@ -1,6 +1,7 @@
 mod action;
 mod apps;
 mod bar;
+mod binds;
 mod compositor;
 mod config;
 mod core;

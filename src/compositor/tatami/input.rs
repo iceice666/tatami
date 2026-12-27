@@ -36,7 +36,7 @@ use crate::action::Action;
 use crate::keys::HardwareKey;
 use crate::system::Control;
 use crate::system::session::SessionAction;
-use crate::{ipc, niri_config};
+use crate::{binds, ipc};
 
 /// Makes the movement of two fingers smaller for the apps.
 const SCROLL_FACTOR: f64 = 0.4;
@@ -169,7 +169,7 @@ fn key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Ke
 fn core_key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Option<Key> {
     let name = xkb::keysym_get_name(symbol);
     let action = if name.starts_with("XF86") {
-        niri_config::action(&name)
+        binds::action(&name)
     } else if modifiers.ctrl {
         None
     } else {
@@ -179,7 +179,7 @@ fn core_key(modifiers: &ModifiersState, is_nested: bool, symbol: Keysym) -> Opti
         let shift = if modifiers.shift { "Shift+" } else { "" };
         let modifiers = [mod_key, alt_key].into_iter().flatten();
         let mut actions =
-            modifiers.map(|modifier| niri_config::action(&format!("{modifier}{shift}{name}")));
+            modifiers.map(|modifier| binds::action(&format!("{modifier}{shift}{name}")));
         actions.find_map(|action| action)
     };
     action.map(Key::Core)
