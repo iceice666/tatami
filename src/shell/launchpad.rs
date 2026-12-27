@@ -53,6 +53,9 @@ pub struct Launchpad {
     pub first_row: usize,
     /// The row with the worktree that a second click removes.
     pub confirm: Option<usize>,
+    /// The second press of Delete removes a worktree. A long press sends the same event many times,
+    /// so only a press after a release counts.
+    delete_is_down: bool,
     pub cursor: Point,
     press: Option<Press>,
     swipe: Swipe,
@@ -78,6 +81,7 @@ pub enum Message {
     Query(String),
     FolderName(String),
     Key(Key, Modifiers),
+    KeyReleased(Key),
     Moved(Point),
     Pressed,
     Released,
@@ -147,6 +151,7 @@ impl Launchpad {
             branch_of: None,
             first_row: 0,
             confirm: None,
+            delete_is_down: false,
             cursor: Point::new(-1.0, -1.0),
             press: None,
             swipe: Swipe {
@@ -159,6 +164,32 @@ impl Launchpad {
     }
 
     pub fn update(&mut self, message: Message) -> Outcome {
+        let pointer_moved = matches!(message, Message::Moved(_) | Message::Scrolled(_));
+        let outcome = self.handle(message);
+        if self.shows_projects() {
+            self.select_row(pointer_moved);
+        }
+        outcome
+    }
+
+    /// The keys use the selected row, so the projects page always has one. The pointer also selects.
+    fn select_row(&mut self, pointer_moved: bool) {
+        if !pointer_moved && self.selected.is_some() {
+            return;
+        }
+        let row = match self.hit(self.cursor) {
+            Hit::Item(row) | Hit::RowAction(row) => Some(row),
+            _ => None,
+        };
+        let first = (!self.rows().is_empty()).then_some(self.first_row);
+        let new = row.or(self.selected).or(first);
+        if new != self.selected {
+            self.selected = new;
+            self.confirm = None;
+        }
+    }
+
+    fn handle(&mut self, message: Message) -> Outcome {
         let mut outcome = Outcome::default();
         match message {
             Message::Opened(size) => {
@@ -185,7 +216,11 @@ impl Launchpad {
                     self.layout.rename(folder, &name);
                 }
             }
+            Message::Key(Key::Named(Named::Delete), _)
+                if std::mem::replace(&mut self.delete_is_down, true) => {}
             Message::Key(key, modifiers) => return self.key(&key, modifiers),
+            Message::KeyReleased(Key::Named(Named::Delete)) => self.delete_is_down = false,
+            Message::KeyReleased(_) => {}
             Message::Moved(point) => {
                 self.cursor = point;
                 outcome.edge_timer = self.drag();
@@ -237,6 +272,10 @@ impl Launchpad {
 
     pub fn is_searching(&self) -> bool {
         self.branch_of.is_none() && !self.query.trim().is_empty()
+    }
+
+    fn shows_projects(&self) -> bool {
+        self.page == 0 && self.branch_of.is_none() && !self.is_searching() && self.folder.is_none()
     }
 
     pub fn app(&self, id: &str) -> Option<&App> {
@@ -491,7 +530,6 @@ impl Launchpad {
             return Outcome::default();
         }
 
-        let on_projects = self.page == 0 && !self.is_searching() && self.folder.is_none();
         match key.as_ref() {
             Key::Named(Named::Enter) => {
                 if let Some(index) = self.selected {
@@ -504,7 +542,7 @@ impl Launchpad {
             Key::Named(Named::ArrowDown) => self.move_selection(0, 1),
             Key::Named(Named::PageUp) => self.turn_page(-1),
             Key::Named(Named::PageDown) => self.turn_page(1),
-            Key::Named(Named::Delete) if on_projects => {
+            Key::Named(Named::Delete) if self.shows_projects() => {
                 let confirm = self.confirm.take();
                 if let Some(row) = self.selected
                     && matches!(self.rows()[row], Row::Worktree(_))
@@ -805,7 +843,9 @@ mod tests {
     }
 
     fn press(launchpad: &mut Launchpad, key: Named) -> Outcome {
-        launchpad.update(Message::Key(Key::Named(key), Modifiers::empty()))
+        let outcome = launchpad.update(Message::Key(Key::Named(key), Modifiers::empty()));
+        launchpad.update(Message::KeyReleased(Key::Named(key)));
+        outcome
     }
 
     fn type_text(launchpad: &mut Launchpad, text: &str) {
@@ -904,7 +944,7 @@ mod tests {
         press(&mut launchpad, Named::ArrowUp);
         assert_eq!(launchpad.selected, Some(0));
         press(&mut launchpad, Named::ArrowLeft);
-        assert_eq!((launchpad.selected, launchpad.page), (None, 0));
+        assert_eq!((launchpad.selected, launchpad.page), (Some(0), 0));
         press(&mut launchpad, Named::ArrowRight);
         assert_eq!(launchpad.page, 1);
         press(&mut launchpad, Named::PageDown);
@@ -1024,6 +1064,27 @@ mod tests {
         let outcome = click(&mut launchpad, button(1.0));
         assert_eq!(outcome.request, Some(Request::Action(action)));
 
+        // The keys use the row below the pointer. The first press only asks.
+        press(&mut launchpad, Named::Escape);
+        launchpad.update(Message::Moved(button(1.0)));
+        assert!(!press(&mut launchpad, Named::Delete).close);
+        assert!(press(&mut launchpad, Named::Delete).close);
+        // A long press is only one press.
+        launchpad.update(Message::Moved(button(0.0)));
+        launchpad.update(Message::Moved(button(1.0)));
+        let delete = Message::Key(Key::Named(Named::Delete), Modifiers::empty());
+        for _ in 0..3 {
+            assert!(!launchpad.update(delete.clone()).close);
+        }
+        launchpad.update(Message::KeyReleased(Key::Named(Named::Delete)));
+        assert!(launchpad.update(delete).close);
+        launchpad.update(Message::KeyReleased(Key::Named(Named::Delete)));
+        // A different row is not confirmed.
+        press(&mut launchpad, Named::Delete);
+        launchpad.update(Message::Moved(button(0.0)));
+        launchpad.update(Message::Moved(button(1.0)));
+        assert!(!press(&mut launchpad, Named::Delete).close);
+
         // The keys do the same, but the main worktree cannot be removed.
         for (row, closes) in [(0, false), (1, true)] {
             launchpad.selected = Some(row);
@@ -1034,5 +1095,23 @@ mod tests {
         launchpad.selected = Some(1);
         launchpad.update(Message::Key(Key::Character("n".into()), Modifiers::CTRL));
         assert_eq!(launchpad.branch_of, Some(checkout("main")));
+    }
+
+    #[test]
+    fn the_projects_page_always_has_a_selected_row() {
+        let mut launchpad = open(1);
+        press(&mut launchpad, Named::PageUp);
+        assert_eq!((launchpad.page, launchpad.selected), (0, Some(0)));
+        let new = Message::Key(Key::Character("n".into()), Modifiers::CTRL);
+        launchpad.update(new);
+        assert_eq!(launchpad.branch_of, Some(checkout("main")));
+        press(&mut launchpad, Named::Escape);
+        assert_eq!(launchpad.selected, Some(0));
+        press(&mut launchpad, Named::ArrowDown);
+        assert_eq!(launchpad.selected, Some(1));
+        launchpad.projects.clear();
+        launchpad.selected = None;
+        press(&mut launchpad, Named::Delete);
+        assert_eq!(launchpad.selected, None);
     }
 }

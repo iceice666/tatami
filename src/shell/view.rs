@@ -286,6 +286,9 @@ fn projects(launchpad: &Launchpad, hovered: Hit, theme: Theme) -> Element<'_, Me
     if rows.is_empty() {
         return message("There are no Git repositories in ~/code.".into(), theme);
     }
+    let selected = launchpad
+        .selected
+        .and_then(|index| rows.get(index).copied());
     let visible = (area.height / ROW_HEIGHT).round() as usize;
     let rows = rows
         .into_iter()
@@ -293,13 +296,17 @@ fn projects(launchpad: &Launchpad, hovered: Hit, theme: Theme) -> Element<'_, Me
         .skip(launchpad.first_row)
         .take(visible)
         .map(|(index, row)| {
-            let is_current = launchpad.selected == Some(index)
-                || matches!(hovered, Hit::Item(row) | Hit::RowAction(row) if row == index);
+            let is_current = launchpad.selected == Some(index);
             let is_action = hovered == Hit::RowAction(index);
             let confirm = launchpad.confirm == Some(index);
             project_row(row, is_current, is_action, confirm, theme)
         });
-    let hint = "Enter: open    Ctrl+N: new worktree    Delete: close worktree";
+    let is_worktree = matches!(selected, Some(Row::Worktree(_)));
+    let hint = match (is_worktree, launchpad.confirm.is_some()) {
+        (_, true) => "Press Delete again to remove the worktree.",
+        (true, false) => "Enter: open    Ctrl+N: new worktree    Delete: close worktree",
+        (false, false) => "Enter: open    Ctrl+N: new worktree",
+    };
     let list = column![
         container(column(rows)).height(area.height),
         container(text(hint).size(13).color(theme.text.scale_alpha(0.6)))

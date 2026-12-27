@@ -1137,6 +1137,7 @@ fn launchpad_input(event: iced::Event, _: iced::event::Status, window: Id) -> Op
         iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
             Input::Key(key, modifiers)
         }
+        iced::Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => Input::KeyReleased(key),
         iced::Event::Mouse(mouse::Event::CursorMoved { position }) => Input::Moved(position),
         iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => Input::Pressed,
         iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Input::Released,
