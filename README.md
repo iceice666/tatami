@@ -1,7 +1,7 @@
 # Tatami
 
-Tatami is a personal desktop environment in one Rust binary. It runs on
-[niri](https://github.com/niri-wm/niri).
+Tatami is a personal desktop environment in one Rust binary. It has its own Wayland compositor. The
+bar, the launcher, and most other parts also run on [niri](https://github.com/niri-wm/niri).
 
 These parts are implemented: the bar with the system tray, the notifications, the core, the message
 that shows the project after each workspace switch, the launcher, the Launchpad, the control center,
@@ -12,9 +12,9 @@ screen, the login screen, and a screen for AI agents.
 
 | Command | Function |
 |---|---|
-| `tatami core` | Holds the state. It reads the niri event stream and runs the actions. |
+| `tatami core` | Holds the state. It reads the events of the compositor (Tatami or niri) and runs the actions. |
 | `tatami shell` | Draws. It can restart at any time. |
-| `tatami ctl <action>` | Sends one action to the core. The niri keys use this command. |
+| `tatami ctl <action>` | Sends one action to the core. The keys in niri use this command. |
 | `tatami compositor` | Runs the compositor of Tatami, on a console or in a window. It is not complete. |
 | `tatami lock` | Locks the session. It also works in niri. |
 | `tatami login` | The login screen for greetd. |
@@ -254,8 +254,10 @@ and "Do not disturb".
 
 ## Compositor
 
-Tatami will replace niri with its own compositor. It is not complete, but you can try it next to
-niri. You do not need to log out of niri:
+Tatami has its own compositor. It is not complete. To use it as your session, select Tatami on the
+login screen (see [Login screen and session](#login-screen-and-session)).
+
+You can also try it next to niri. You do not need to log out of niri:
 
 1. Press `Ctrl+Alt+F3` to go to a different console, and log in.
 2. Start the compositor together with the core and the shell:
@@ -336,8 +338,9 @@ it again, and the windows stay.
 You can also start one program without the shell: `tatami compositor -- ghostty`. `Mod+T` starts it
 again.
 
-To use an input method, connect the Fcitx 5 that already runs in niri. Do not start a second one,
-because both would use the same dictionary files. Run this command in a terminal in Tatami:
+To use an input method while Tatami runs next to niri, connect the Fcitx 5 that already runs in niri.
+Do not start a second one, because both would use the same dictionary files. Run this command in a
+terminal in Tatami:
 
 ```sh
 DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus busctl --user call org.fcitx.Fcitx5 \

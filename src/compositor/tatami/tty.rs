@@ -421,7 +421,7 @@ fn guess_scale(millimeters: Size<i32, Raw>, pixels: Size<i32, Physical>) -> f64 
         .unwrap_or(1.0)
 }
 
-/// Uses the settings that the user has in niri.
+/// The settings of the touchpad. They are fixed, and there is no option for them.
 fn configure(device: &mut Device) {
     // Only a touchpad can tap.
     if device.config_tap_finger_count() == 0 {
