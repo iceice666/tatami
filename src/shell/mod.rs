@@ -3,6 +3,7 @@
 mod arrangement;
 mod bar;
 mod center;
+mod clipboard;
 mod clock;
 mod envrc;
 mod geometry;
@@ -35,6 +36,7 @@ use iced_exwlshell::to_layer_message;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use self::clipboard::Clipboard;
 use self::envrc::Question;
 use self::launchpad::Launchpad;
 use self::menu::Menu;
@@ -78,6 +80,7 @@ pub fn run() -> Result<()> {
                 iced::event::listen_with(launchpad_input),
                 iced::event::listen_with(panel_input),
                 iced::event::listen_with(menu_input),
+                iced::event::listen_with(clipboard_input),
                 iced::event::listen_with(cursor),
                 Subscription::run(clock::minutes).map(|()| Message::Minute),
                 tick,
@@ -105,6 +108,7 @@ struct Shell {
     warm_up: Option<OpenOsd>,
     launchpad: Option<Launchpad>,
     question: Option<Question>,
+    clipboard: Option<Clipboard>,
     system: Box<System>,
     /// The control center, or the menu for an external display.
     panel: Option<Panel>,
@@ -143,6 +147,8 @@ enum Message {
     Closed(Id),
     Launchpad(Id, launchpad::Message),
     Panel(Id, panel::Message),
+    Clipboard(Id, clipboard::Message),
+    ClipboardOpened(Id),
     Bar(Id, bar::Message),
     /// Opens the bars of new outputs.
     OpenBars,
@@ -229,7 +235,7 @@ impl Shell {
             Message::Core(Event::Launchpad(data)) => match self.launchpad.take() {
                 Some(launchpad) => iced::window::close(launchpad.window),
                 None => {
-                    let close = Task::batch([self.close_panel(), self.close_menu()]);
+                    let close = self.close_all();
                     Task::batch([close, self.open_launchpad(data)])
                 }
             },
@@ -259,6 +265,20 @@ impl Shell {
                 ])
             }
             Message::Core(Event::ControlCenter(output)) => self.toggle_panel(output, Page::Home),
+            Message::Core(Event::Clipboard(data)) => match self.clipboard.take() {
+                Some(clipboard) => iced::window::close(clipboard.window),
+                None => self.open_clipboard(data),
+            },
+            // The search field exists only after the window opened.
+            Message::ClipboardOpened(window)
+                if self
+                    .clipboard
+                    .as_ref()
+                    .is_some_and(|one| one.window == window) =>
+            {
+                iced::widget::operation::focus(clipboard::SEARCH)
+            }
+            Message::Clipboard(window, message) => self.update_clipboard(window, message),
             Message::Core(Event::Projection(output)) => self.toggle_panel(output, Page::Projection),
             Message::Panel(window, message) => self.update_panel(window, message),
             Message::Tick => match &self.panel {
@@ -302,6 +322,7 @@ impl Shell {
                 self.osd.take_if(|osd| osd.window == id);
                 self.launchpad.take_if(|launchpad| launchpad.window == id);
                 self.question.take_if(|question| question.window == id);
+                self.clipboard.take_if(|clipboard| clipboard.window == id);
                 self.black.take_if(|(window, _)| *window == id);
                 self.popup_window.take_if(|(window, _)| *window == id);
                 self.bar_windows.retain(|(window, _)| *window != id);
@@ -316,6 +337,47 @@ impl Shell {
             }
             _ => Task::none(),
         }
+    }
+
+    /// Closes everything that uses the keyboard.
+    fn close_all(&mut self) -> Task<Message> {
+        let launchpad = self.launchpad.take().map(|launchpad| launchpad.window);
+        let clipboard = self.clipboard.take().map(|clipboard| clipboard.window);
+        let windows = launchpad.into_iter().chain(clipboard);
+        let close = Task::batch(windows.map(iced::window::close));
+        Task::batch([self.close_panel(), self.close_menu(), close])
+    }
+
+    fn open_clipboard(&mut self, data: ipc::Clipboard) -> Task<Message> {
+        let close = self.close_all();
+        self.theme = Theme::load();
+        let window = Id::unique();
+        let mut clipboard = Clipboard::new(window, data.clips);
+        let previews = load_previews(window, clipboard.missing_previews());
+        self.clipboard = Some(clipboard);
+        let open = Task::done(Message::NewLayerShell {
+            settings: full_layer(data.output, "tatami-clipboard"),
+            id: window,
+        });
+        Task::batch([close, open, previews])
+    }
+
+    fn update_clipboard(&mut self, window: Id, message: clipboard::Message) -> Task<Message> {
+        let clipboard = self.clipboard.as_mut();
+        let Some(clipboard) = clipboard.filter(|clipboard| clipboard.window == window) else {
+            return Task::none();
+        };
+        let outcome = clipboard.update(message);
+        let request = outcome.request.map_or_else(Task::none, send);
+        if outcome.close {
+            self.clipboard = None;
+            return Task::batch([iced::window::close(window), request]);
+        }
+        let scroll = outcome.scroll.map_or_else(Task::none, |y| {
+            let offset = iced::widget::operation::AbsoluteOffset { x: 0.0, y };
+            iced::widget::operation::scroll_to(clipboard::LIST, offset)
+        });
+        Task::batch([request, scroll, load_previews(window, outcome.load)])
     }
 
     fn open_launchpad(&mut self, data: ipc::Launchpad) -> Task<Message> {
@@ -379,34 +441,20 @@ impl Shell {
             .panel
             .as_ref()
             .is_some_and(|panel| panel.first == first);
-        let close = Task::batch([self.close_panel(), self.close_menu()]);
+        let close = self.close_all();
         if was_open {
             return close;
         }
         self.theme = Theme::load();
-        let launchpad = self.launchpad.take().map_or_else(Task::none, |launchpad| {
-            iced::window::close(launchpad.window)
-        });
         let window = Id::unique();
         let mut panel = Panel::new(window, first);
         panel.load_covers(&self.system);
         self.panel = Some(panel);
-        let settings = NewLayerShellSettings {
-            // The surface has the full size, so that a click outside the panel closes it.
-            size: LayerSize::FILL,
-            layer: Layer::Overlay,
-            anchor: Anchor::all(),
-            exclusive_zone: Some(0),
-            keyboard_interactivity: KeyboardInteractivity::Exclusive,
-            output_option: output.map_or(OutputOption::Active, OutputOption::OutputName),
-            namespace: Some("tatami-panel".into()),
-            ..Default::default()
-        };
         let open = Task::done(Message::NewLayerShell {
-            settings,
+            settings: full_layer(output, "tatami-panel"),
             id: window,
         });
-        Task::batch([close, launchpad, open])
+        Task::batch([close, open])
     }
 
     fn close_panel(&mut self) -> Task<Message> {
@@ -529,14 +577,14 @@ impl Shell {
                 Task::none()
             }
             bar::Message::Focus(id) => {
-                let close = Task::batch([self.close_panel(), self.close_menu()]);
+                let close = self.close_all();
                 Task::batch([close, send(Request::FocusWindow(id))])
             }
             bar::Message::Agent(agent, action) => {
-                let close = Task::batch([self.close_panel(), self.close_menu()]);
+                let close = self.close_all();
                 Task::batch([close, send(Request::Agent { agent, action })])
             }
-            bar::Message::Press => Task::batch([self.close_panel(), self.close_menu()]),
+            bar::Message::Press => self.close_all(),
             bar::Message::Tray(click, item) => {
                 let close = self.close_panel();
                 // A second click on the icon closes its menu.
@@ -594,19 +642,8 @@ impl Shell {
                 };
                 let window = Id::unique();
                 self.menu = Some(Menu::new(window, x));
-                let settings = NewLayerShellSettings {
-                    // The surface has the full size, so that a click outside closes the menu.
-                    size: LayerSize::FILL,
-                    layer: Layer::Overlay,
-                    anchor: Anchor::all(),
-                    exclusive_zone: Some(0),
-                    keyboard_interactivity: KeyboardInteractivity::Exclusive,
-                    output_option: OutputOption::OutputName(output),
-                    namespace: Some("tatami-menu".into()),
-                    ..Default::default()
-                };
                 Task::done(Message::NewLayerShell {
-                    settings,
+                    settings: full_layer(Some(output), "tatami-menu"),
                     id: window,
                 })
             }
@@ -806,6 +843,13 @@ impl Shell {
         {
             return question.view(self.theme, Message::Answer);
         }
+        if let Some(clipboard) = &self.clipboard
+            && clipboard.window == window
+        {
+            return clipboard
+                .view(self.theme)
+                .map(move |message| Message::Clipboard(window, message));
+        }
         if let Some(panel) = &self.panel
             && panel.window == window
         {
@@ -982,6 +1026,30 @@ fn menu_input(event: iced::Event, _: iced::event::Status, window: Id) -> Option<
     }
 }
 
+/// The clipboard handles the keys directly. The search field also gets these events.
+fn clipboard_input(event: iced::Event, _: iced::event::Status, window: Id) -> Option<Message> {
+    match event {
+        iced::Event::Window(iced::window::Event::Opened { .. }) => {
+            Some(Message::ClipboardOpened(window))
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            let key = clipboard::Message::Key(key, modifiers);
+            Some(Message::Clipboard(window, key))
+        }
+        _ => None,
+    }
+}
+
+fn load_previews(window: Id, clips: Vec<u64>) -> Task<Message> {
+    Task::batch(clips.into_iter().map(|id| {
+        let preview = tokio::task::spawn_blocking(move || clipboard::preview(id));
+        Task::perform(preview, move |preview| {
+            let preview = preview.ok().and_then(Result::ok);
+            Message::Clipboard(window, clipboard::Message::Preview(id, preview))
+        })
+    }))
+}
+
 /// Saves the position of the mouse.
 fn cursor(event: iced::Event, _: iced::event::Status, _: Id) -> Option<Message> {
     if let iced::Event::Mouse(mouse::Event::CursorMoved { position }) = event {
@@ -1007,6 +1075,20 @@ fn launchpad_input(event: iced::Event, _: iced::event::Status, window: Id) -> Op
         _ => return None,
     };
     Some(Message::Launchpad(window, input))
+}
+
+/// A window with the full size, so that a click outside its content closes it.
+fn full_layer(output: Option<String>, name: &str) -> NewLayerShellSettings {
+    NewLayerShellSettings {
+        size: LayerSize::FILL,
+        layer: Layer::Overlay,
+        anchor: Anchor::all(),
+        exclusive_zone: Some(0),
+        keyboard_interactivity: KeyboardInteractivity::Exclusive,
+        output_option: output.map_or(OutputOption::Active, OutputOption::OutputName),
+        namespace: Some(name.into()),
+        ..Default::default()
+    }
 }
 
 fn layer(output: Option<String>) -> NewLayerShellSettings {

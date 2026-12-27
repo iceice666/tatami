@@ -43,7 +43,7 @@ because all Ghostty windows are in one process.
 | Mod+T | Opens a terminal in the project directory. |
 | Alt+N | Changes the name of the workspace. |
 | Mod+Enter | Goes to a window that needs you. |
-| Mod+Shift+V | Shows the history of the clipboard in fuzzel, and copies the selected entry again. |
+| Mod+Shift+V | Opens or closes the history of the clipboard. |
 | Alt+G | Shows or hides lazygit. Hidden windows are on the workspace `scratch`. |
 | Alt+J | Shows the `just` recipes in fuzzel, and runs the selected recipe. |
 | The keys for volume, microphone, media, and brightness | Change the setting, and show the new level. They also work when the screen is locked. |
@@ -138,6 +138,14 @@ direnv already allows that file. If not, a dialog shows the content and asks you
 Tatami does not close a worktree that has uncommitted changes, or that has no branch. If a window asks
 a question before it closes, Tatami waits 30 seconds for your answer. Git also deletes the ignored
 files in the worktree, for example `target/` or `.env`. The branch stays.
+
+## Clipboard
+
+`Mod+Shift+V` shows the old entries of the clipboard, with small pictures of the images. Type a text
+to search. `Enter` or a click copies the entry again. `Delete` removes the entry. If there is a text
+in the search field, use `Shift+Delete`. "Clear all" removes the full history.
+
+This needs `cliphist`, `wl-copy`, and a service that runs `wl-paste --watch cliphist store`.
 
 ## Control center
 
@@ -322,8 +330,6 @@ window does not change.
 X11 apps need `xwayland-satellite`, version 0.7 or later. The compositor starts it for the first X11
 app. If the program is not there, only the Wayland apps work.
 
-`Mod+Shift+V` needs `cliphist`, `wl-copy`, and a service that runs `wl-paste --watch cliphist store`.
-
 `Mod+E` opens the file manager Nautilus. The windows of Helium and Equibop always open on the workspace
 `home`.
 
@@ -402,9 +408,10 @@ workspace "scratch"
 include "tatami.kdl"
 ```
 
-`ghostty`, `lazygit`, `just`, `direnv`, `fuzzel`, `wl-mirror`, and `slurp` must be in the `PATH` of
-the systemd user session. Only the mirror in niri needs `wl-mirror`. The compositor also uses
-`grim`, `swappy`, and `xwayland-satellite`. The icons come from the icon theme Papirus.
+`ghostty`, `lazygit`, `just`, `direnv`, `fuzzel`, `cliphist`, `wl-copy`, `wl-mirror`, and `slurp`
+must be in the `PATH` of the systemd user session. Only the mirror in niri needs `wl-mirror`. The
+compositor also uses `grim`, `swappy`, and `xwayland-satellite`. The icons come from the icon theme
+Papirus.
 
 ## Lock screen
 

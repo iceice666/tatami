@@ -89,7 +89,7 @@ fn search_box(launchpad: &Launchpad, theme: Theme) -> Element<'_, Message> {
     at(area, input)
 }
 
-fn input_style(theme: Theme, alpha: f32) -> text_input::Style {
+pub fn input_style(theme: Theme, alpha: f32) -> text_input::Style {
     text_input::Style {
         background: theme.surface.scale_alpha(alpha).into(),
         border: Border {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as Process;
@@ -16,7 +16,7 @@ use tokio::sync::{broadcast, watch};
 use crate::compositor::{Command, Compositor, Snapshot, Workspace};
 use crate::config::Config;
 use crate::git;
-use crate::ipc::Event;
+use crate::ipc::{self, Clip, Event};
 use crate::keys::HardwareKey;
 use crate::place::{Checkout, Place, workspace_name};
 
@@ -41,8 +41,15 @@ pub enum Action {
     Just,
     /// Change the name of the workspace
     Rename,
-    /// Select an old entry of the clipboard, and copy it again
+    /// Open or close the history of the clipboard
     Clipboard,
+    /// Copy an old entry of the clipboard again. Only the shell uses this action and the next two.
+    #[command(skip)]
+    CopyClip { id: u64 },
+    #[command(skip)]
+    RemoveClip { id: u64 },
+    #[command(skip)]
+    ClearClipboard,
     /// Report that the shell in the focused terminal changed its directory
     Cwd {
         #[arg(value_parser = absolute)]
@@ -149,7 +156,13 @@ pub async fn run(action: Action, context: &Context, compositor: &impl Compositor
         Action::Lazygit => lazygit(context, compositor).await,
         Action::Just => just(context, compositor).await,
         Action::Rename => rename(context, compositor).await,
-        Action::Clipboard => clipboard(compositor).await,
+        Action::Clipboard => clipboard(context).await,
+        Action::CopyClip { id } => copy_clip(id, compositor).await,
+        Action::RemoveClip { id } => remove_clip(id).await,
+        Action::ClearClipboard => {
+            output(Process::new(program("cliphist")?).arg("wipe")).await?;
+            Ok(())
+        }
         Action::Cwd { path } => bind(&path, context, compositor).await,
         Action::Launchpad => launch::launchpad(context),
         Action::Launch { id, new_window } => {
@@ -387,29 +400,64 @@ async fn rename(context: &Context, compositor: &impl Compositor) -> Result<()> {
     compositor.run(command).await
 }
 
-/// `cliphist` records the clipboard. Each line has the ID of an entry and the start of its text.
-async fn clipboard(compositor: &impl Compositor) -> Result<()> {
-    let cliphist = program("cliphist")?;
-    let entries = output(Process::new(&cliphist).arg("list")).await?;
-    if entries.is_empty() {
-        bail!("The history of the clipboard is empty");
-    }
-    let Some(id) = select("Clipboard: ", &entries).await? else {
-        return Ok(());
-    };
+/// Shows the history of the clipboard. `cliphist` records it.
+async fn clipboard(context: &Context) -> Result<()> {
+    let mut list = Process::new(program("cliphist")?);
+    // The search uses this text, so it is longer than one line on the screen.
+    let lines = list
+        .args(["-preview-width", "400", "list"])
+        .output()
+        .await?;
+    // `cliphist` stops with an error if it did not record anything until now.
+    let lines = String::from_utf8_lossy(&lines.stdout);
+    context.send(Event::Clipboard(ipc::Clipboard {
+        clips: lines.lines().filter_map(clip).collect(),
+        output: context.output(),
+    }))
+}
+
+/// Each line has the ID of an entry and the start of its text. The line of a picture is, for example,
+/// `12\t[[ binary data 3 KiB png 640x480 ]]`.
+fn clip(line: &str) -> Option<Clip> {
+    let (id, text) = line.split_once('\t')?;
+    let binary = text.strip_prefix("[[ binary data ");
+    let binary = binary.and_then(|text| text.strip_suffix(" ]]"));
+    let is_image = binary.is_some_and(|about| about.split(' ').count() == 4);
+    Some(Clip {
+        id: id.parse().ok()?,
+        text: binary.unwrap_or(text).trim().to_owned(),
+        is_image,
+    })
+}
+
+async fn copy_clip(id: u64, compositor: &impl Compositor) -> Result<()> {
     // `wl-copy` runs until a different app copies something.
     let command = [
         &program("sh")?,
         "-c",
         r#""$1" decode "$2" | "$3""#,
         "sh",
-        &cliphist,
-        &id,
+        &program("cliphist")?,
+        &id.to_string(),
         &program("wl-copy")?,
     ];
     compositor
         .run(Command::Spawn(command.map(str::to_owned).to_vec()))
         .await
+}
+
+async fn remove_clip(id: u64) -> Result<()> {
+    let mut child = Process::new(program("cliphist")?)
+        .arg("delete")
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("cannot start cliphist")?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    stdin.write_all(format!("{id}\t\n").as_bytes()).await?;
+    drop(stdin);
+    let status = child.wait().await?;
+    ensure!(status.success(), "Cannot remove the entry");
+    Ok(())
 }
 
 /// Shows a menu. Returns the first column of the selected line, or `None` if the user cancels.
@@ -557,6 +605,18 @@ fn program(name: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_different_from_a_text() {
+        let picture = clip("12\t[[ binary data 3 KiB png 640x480 ]]").unwrap();
+        assert_eq!((picture.id, &*picture.text), (12, "3 KiB png 640x480"));
+        assert!(picture.is_image);
+        // The type of this data is not known.
+        assert!(!clip("3\t[[ binary data 3 KiB ]]").unwrap().is_image);
+        let text = clip("4\ta\tb ").unwrap();
+        assert_eq!((&*text.text, text.is_image), ("a\tb", false));
+        assert_eq!(clip("no ID"), None);
+    }
     use crate::compositor::{Window, Workspace};
     use crate::git::tests::golem;
     use std::sync::Mutex;

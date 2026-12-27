@@ -42,6 +42,8 @@ pub enum Event {
     /// Opens the Launchpad, or closes it if it is open.
     Launchpad(Launchpad),
     AskEnvrc(AskEnvrc),
+    /// Opens the history of the clipboard, or closes it if it is open.
+    Clipboard(Clipboard),
     /// The new state of the system services.
     System(Box<System>),
     /// The new content of the bars.
@@ -63,6 +65,22 @@ pub struct Launchpad {
     pub projects: Vec<Project>,
     /// The output that has the focus.
     pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clipboard {
+    /// The newest entry is the first one.
+    pub clips: Vec<Clip>,
+    pub output: Option<String>,
+}
+
+/// An entry in the history of the clipboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: u64,
+    /// The start of the text, or the type and the size of a picture.
+    pub text: String,
+    pub is_image: bool,
 }
 
 /// Asks the user whether direnv can load a new `.envrc` file.
