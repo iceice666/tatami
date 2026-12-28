@@ -181,7 +181,7 @@ impl Services {
     /// Starts the tasks. `dir` is the directory for the saved notifications.
     pub fn start(state: State, events: broadcast::Sender<Event>, dir: &Path) -> Self {
         // This also reads the setting "do not disturb".
-        let notifications = notifications::Center::start(state.clone(), events, dir);
+        let notifications = notifications::Center::start(state.clone(), events.clone(), dir);
         let tray = tray::Client::new(state.clone());
         tray.start();
         tokio::spawn(session::check(state.clone()));
@@ -210,6 +210,7 @@ impl Services {
         keep_running("battery", &state, power::watch_battery, |system| {
             system.battery = None;
         });
+        tokio::spawn(power::warn(state.clone(), events));
         keep_running("power profile", &state, power::watch_profiles, |system| {
             system.profiles = None;
         });

@@ -113,6 +113,10 @@ click runs the default action of the notification, and a right click closes it. 
 can mute an app. A muted app has no windows, but its notifications are in the list. "Do not disturb"
 does the same for all apps.
 
+Tatami warns you when the battery has 20 %, 10 %, and 5 % left. The warnings at 10 % and 5 % stay
+until you close them, and they are visible also with "Do not disturb". A warning disappears when you
+connect the charger.
+
 The core holds the notifications and the tray, so a restart of the shell does not remove them. The
 notifications are also in `~/.local/state/tatami/notifications.json`, for a restart of the core. Only
 your user can read this file.

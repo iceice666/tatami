@@ -249,6 +249,46 @@ where
         .await?)
 }
 
+/// A message from Tatami itself.
+#[derive(Default)]
+pub struct Message<'a> {
+    pub app: &'a str,
+    /// The name of an icon.
+    pub icon: &'a str,
+    pub title: &'a str,
+    pub text: &'a str,
+    pub is_critical: bool,
+    /// The notification that this one replaces, or 0.
+    pub replaces: u32,
+}
+
+/// Shows a message, and returns its ID. This uses D-Bus, because a different program can have the
+/// service.
+pub async fn send(connection: &Connection, message: Message<'_>) -> Result<u32> {
+    let urgency = if message.is_critical { 2_u8 } else { 1 };
+    let hints = HashMap::from([
+        ("transient", Value::from(!message.is_critical)),
+        ("urgency", Value::from(urgency)),
+    ]);
+    let actions: &[&str] = &[];
+    let body = (
+        message.app,
+        message.replaces,
+        message.icon,
+        message.title,
+        message.text,
+        actions,
+        hints,
+        -1,
+    );
+    dbus::call(connection, (NAME, PATH, NAME), "Notify", &body).await
+}
+
+/// Closes a message of Tatami.
+pub async fn close(connection: &Connection, id: u32) -> Result<()> {
+    dbus::run(connection, (NAME, PATH, NAME), "CloseNotification", &id).await
+}
+
 /// Removes the notifications, and returns the IDs of those that existed.
 fn remove(state: &State, ids: &[u32]) -> Vec<u32> {
     let mut removed = Vec::new();
