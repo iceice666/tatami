@@ -12,7 +12,7 @@ const STRENGTH: f32 = 0.45;
 /// How opaque the glass is. The compositor blurs the things behind the glass, so the text stays
 /// easy to read with these values.
 const THIN: f32 = 0.69;
-const THICK: f32 = 0.85;
+const THICK: f32 = 0.8;
 /// The same without a blur. The things behind the glass are sharp, so the glass hides more of them.
 const THIN_WITHOUT_BLUR: f32 = 0.8;
 const THICK_WITHOUT_BLUR: f32 = 0.94;
