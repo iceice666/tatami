@@ -14,7 +14,7 @@ use crate::system::System;
 use crate::system::load::Load;
 use crate::system::power::Battery;
 use crate::system::tray::{self, Status};
-use crate::theme::Theme;
+use crate::theme::{Theme, see_through};
 
 pub const HEIGHT: u32 = 44;
 const ISLAND: f32 = 40.0;
@@ -89,14 +89,14 @@ impl Look {
     /// The color of the glass with a part of a different color. The renderer mixes colors that
     /// are not opaque in a different way, and the result is too bright.
     fn glass(self, other: Color, part: f32) -> Color {
-        let glass = self.theme.glass;
+        let ground = self.theme.ground;
         let mix = |a: f32, b: f32| a + (b - a) * part;
-        Color {
-            r: mix(glass.r, other.r),
-            g: mix(glass.g, other.g),
-            b: mix(glass.b, other.b),
-            a: glass.a,
-        }
+        let mixed = Color::from_rgb(
+            mix(ground.r, other.r),
+            mix(ground.g, other.g),
+            mix(ground.b, other.b),
+        );
+        see_through(mixed, self.theme.glass.a)
     }
 
     fn hover(self) -> Color {

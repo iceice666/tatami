@@ -93,14 +93,22 @@ pub fn run() -> Result<()> {
                 tick,
             ])
         })
-        .style(|shell, _| iced::theme::Style {
-            // The runtime uses this color for the text of an input method on a light background.
-            // This text is invisible if the color is transparent.
-            background_color: match shell.launchpad {
-                Some(_) => shell.theme.ground.scale_alpha(0.7),
-                None => Color::TRANSPARENT,
-            },
-            text_color: shell.theme.label,
+        .style(|shell, _| {
+            let ground = shell.theme.ground;
+            iced::theme::Style {
+                // The runtime uses this color for the text of an input method on a light background.
+                // This text is invisible if the color is transparent.
+                background_color: match shell.launchpad {
+                    // iced does not multiply this color with its alpha.
+                    Some(_) => {
+                        let [red, green, blue] =
+                            [ground.r, ground.g, ground.b].map(|part| part * 0.7);
+                        Color::from_rgba(red, green, blue, 0.7)
+                    }
+                    None => Color::TRANSPARENT,
+                },
+                text_color: shell.theme.label,
+            }
         })
         .run()?;
     Ok(())

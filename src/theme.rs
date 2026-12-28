@@ -120,8 +120,8 @@ impl Theme {
         };
         Self {
             ground: glass,
-            glass: glass.scale_alpha(THIN),
-            glass_thick: glass.scale_alpha(THICK),
+            glass: see_through(glass, THIN),
+            glass_thick: see_through(glass, THICK),
             rim,
             label,
             label_dim: label.scale_alpha(0.7),
@@ -140,8 +140,8 @@ impl Theme {
     /// The colors for a compositor that does not blur the things behind the glass.
     pub fn without_blur(self) -> Self {
         Self {
-            glass: self.ground.scale_alpha(THIN_WITHOUT_BLUR),
-            glass_thick: self.ground.scale_alpha(THICK_WITHOUT_BLUR),
+            glass: see_through(self.ground, THIN_WITHOUT_BLUR),
+            glass_thick: see_through(self.ground, THICK_WITHOUT_BLUR),
             ..self
         }
     }
@@ -179,6 +179,16 @@ impl Theme {
         let dark = file.dark.or(file.surface.map(is_dark)).unwrap_or(true);
         Ok(Self::from_tint(tint, dark))
     }
+}
+
+/// The color for a part that has only the things behind the window behind it.
+///
+/// iced multiplies the color with the alpha in linear light, but a compositor adds the things behind
+/// the window to the sRGB values. Without this change, light glass is always white.
+pub fn see_through(color: Color, alpha: f32) -> Color {
+    let weak = Color::from_rgb(color.r * alpha, color.g * alpha, color.b * alpha);
+    let [red, green, blue, _] = weak.into_linear();
+    Color::from_linear_rgba(red / alpha, green / alpha, blue / alpha, alpha)
 }
 
 /// The content of the file. All keys are optional.
@@ -276,6 +286,32 @@ mod tests {
         let theme = Theme::from_tint(tint, false);
         assert_near(theme.ground, "#ffeff3");
         assert_near(theme.accent, "#a83d64");
+    }
+
+    /// Glass in front of its own color must not change the color.
+    #[test]
+    fn the_glass_is_not_too_bright() {
+        for dark in [true, false] {
+            let theme = Theme::from_tint(TINT, dark);
+            let sharp = theme.without_blur();
+            for glass in [
+                theme.glass,
+                theme.glass_thick,
+                sharp.glass,
+                sharp.glass_thick,
+            ] {
+                let [red, green, blue, alpha] = glass.into_linear();
+                let drawn = Color::from_linear_rgba(red * alpha, green * alpha, blue * alpha, 1.0);
+                let add = |drawn: f32, behind: f32| drawn + behind * (1.0 - alpha);
+                let ground = theme.ground;
+                let seen = Color::from_rgb(
+                    add(drawn.r, ground.r),
+                    add(drawn.g, ground.g),
+                    add(drawn.b, ground.b),
+                );
+                assert_near(seen, &hex(ground));
+            }
+        }
     }
 
     #[test]
