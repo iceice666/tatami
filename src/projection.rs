@@ -205,7 +205,7 @@ impl Handle {
             {
                 bail!(NO_MIRROR)
             }
-            ProjectionControl::Region(true) => match select_region().await? {
+            ProjectionControl::Region(true) => match select_region(&[]).await? {
                 Some(region) => Some(region),
                 None => return Ok(()),
             },
@@ -223,8 +223,9 @@ impl Handle {
 }
 
 /// Returns `None` if the user cancels.
-async fn select_region() -> Result<Option<Region>> {
+pub async fn select_region(options: &[&str]) -> Result<Option<Region>> {
     let output = Process::new("slurp")
+        .args(options)
         .stdin(Stdio::null())
         .output()
         .await

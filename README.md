@@ -46,6 +46,7 @@ because all Ghostty windows are in one process.
 | Mod+Shift+Q | Closes the workspace and its windows. |
 | Mod+Enter | Goes to a window that needs you. |
 | Mod+Shift+V | Opens or closes the history of the clipboard. |
+| Mod+Print | Records a part of the screen, or stops the recording. |
 | Alt+G | Shows or hides lazygit. Hidden windows are on the workspace `scratch`, which Tatami creates when it is necessary. |
 | Alt+J | Shows the `just` recipes of the project in the launcher, and runs the selected recipe. |
 | The keys for volume, microphone, media, and brightness | Change the setting, and show the new level. They also work when the screen is locked. |
@@ -195,6 +196,17 @@ to search. `Enter` or a click copies the entry again. `Delete` removes the entry
 in the search field, use `Shift+Delete`. "Clear all" removes the full history.
 
 This needs `cliphist`, `wl-copy`, and a service that runs `wl-paste --watch cliphist store`.
+
+## Recording the screen
+
+`Mod+Print` starts a recording. Drag to select an area, or click to record the full display. `Esc`
+cancels. Press `Mod+Print` again, or click "Recording" in the bar, to stop. The launcher also has
+this command.
+
+The videos are in `~/Videos/Recordings`. They are MP4 files with 60 pictures in each second, and they
+have no sound. If the core stops, the recording also stops, and the video stays.
+
+This needs `slurp` and `wf-recorder`. It also works in niri.
 
 ## Control center
 
@@ -398,6 +410,7 @@ The compositor also works in a window of niri. niri uses the swipes with three f
 does not send them to a window. In the window, Mod is Alt, and two fingers do the operations: together
 with Alt, they go to a window or workspace. With Alt+Shift, they open the overview. With Alt+Ctrl,
 they change the width of the window. `Alt+J` goes to a workspace, and does not start `just`.
+`Alt+Print` starts a recording, and does not take a screenshot of the window.
 
 ## AI agents
 
@@ -471,7 +484,7 @@ file for notifications, the fish hook, a global Git ignore rule for `.worktrees/
 include "tatami.kdl"
 ```
 
-`ghostty`, `lazygit`, `just`, `direnv`, `cliphist`, `wl-copy`, `wl-mirror`, and `slurp`
+`ghostty`, `lazygit`, `just`, `direnv`, `cliphist`, `wl-copy`, `wl-mirror`, `slurp`, and `wf-recorder`
 must be in the `PATH` of the systemd user session. Only the mirror in niri needs `wl-mirror`. The
 compositor also uses `grim`, `swappy`, and `xwayland-satellite`. The icons come from the icon theme
 Papirus.

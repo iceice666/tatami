@@ -41,6 +41,7 @@ pub enum Message {
     Enter(Part),
     Leave(Part),
     Agent(u64, AgentAction),
+    StopRecording,
     /// A click on an empty part of the bar.
     Press,
 }
@@ -122,7 +123,14 @@ pub fn view<'a>(
         windows.is_some_and(|windows| windows.iter().any(|window| window.title.is_some()));
     let others = others.map(|agent| view_other_agent(agent, has_window, look));
     let waiting = bar.waiting.iter().map(|one| view_waiting(one, look));
-    let mut right = row![].spacing(SPACING).extend(others).extend(waiting);
+    let recording = system
+        .recording
+        .then(|| view_live("Recording".into(), Message::StopRecording, look));
+    let mut right = row![]
+        .spacing(SPACING)
+        .extend(recording)
+        .extend(others)
+        .extend(waiting);
     if let Some(load) = &system.load {
         right = right.push(island(view_load(load, look), [0.0, 8.0], look));
     }
@@ -341,6 +349,26 @@ fn view_other_agent(agent: &Agent, has_window: bool, look: Look) -> Element<'_, 
         .align_y(Alignment::Center);
     let show = Message::Agent(agent.id, AgentAction::Show);
     press_with(content, [0.0, 8.0], show, border, background, look)
+}
+
+/// Somebody can see the screen later in a file. The button ends this.
+fn view_live<'a>(label: String, stop: Message, look: Look) -> Element<'a, Message> {
+    let color = look.theme.red;
+    let content = row![
+        Icon::RadioOn.view(18.0, look.theme.label),
+        look.text(label, TEXT),
+        look.bold("Stop", TEXT),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    press_with(
+        content,
+        [0.0, 10.0],
+        stop,
+        color,
+        look.glass(color, 0.3),
+        look,
+    )
 }
 
 /// The same colors as the line around the screen of the agent.

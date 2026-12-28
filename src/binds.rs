@@ -55,6 +55,11 @@ pub const BINDS: &[Bind] = &[
         title: "Open projection menu",
         action: Action::Projection,
     },
+    Bind {
+        key: "Mod+Print",
+        title: "Record the screen, or stop",
+        action: Action::Record,
+    },
     // In the compositor of Tatami, this key also continues an AI agent.
     Bind {
         key: "Mod+Return",

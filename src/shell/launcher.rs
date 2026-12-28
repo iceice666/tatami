@@ -593,6 +593,17 @@ fn commands(system: &System) -> impl Iterator<Item = Item> {
             action(Action::Projection),
         ),
         (
+            "record",
+            Icon::RadioOn,
+            if system.recording {
+                "Stop the recording"
+            } else {
+                "Record the screen"
+            },
+            "video capture area",
+            action(Action::Record),
+        ),
+        (
             "lazygit",
             Icon::Network,
             "Show or hide lazygit",

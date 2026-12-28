@@ -715,6 +715,7 @@ impl Shell {
                 let close = self.close_all();
                 Task::batch([close, send(Request::Agent { agent, action })])
             }
+            bar::Message::StopRecording => send(Request::Control(Control::StopRecording)),
             bar::Message::Press => self.close_all(),
             bar::Message::Tray(click, item) => {
                 let close = self.close_panel();

@@ -14,6 +14,7 @@ pub mod network;
 pub mod notifications;
 pub mod polkit;
 pub mod power;
+pub mod recording;
 pub mod session;
 pub mod tailscale;
 pub mod tray;
@@ -57,6 +58,8 @@ pub struct System {
     pub can_lock: bool,
     pub can_hibernate: bool,
     pub projection: Projection,
+    /// Whether Tatami records the screen to a file.
+    pub recording: bool,
     /// A program waits for the password of the user.
     pub authentication: Option<polkit::Authentication>,
 }
@@ -110,6 +113,7 @@ pub enum Control {
     Session(SessionAction),
     Projection(ProjectionControl),
     Authentication(polkit::AuthenticationControl),
+    StopRecording,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +179,7 @@ pub struct Services {
     notifications: notifications::Center,
     polkit: polkit::Client,
     tray: tray::Client,
+    pub recorder: recording::Recorder,
 }
 
 impl Services {
@@ -225,6 +230,7 @@ impl Services {
         });
         state.update(|system| system.lid_sleep = Some(true));
         Self {
+            recorder: recording::Recorder::new(state.clone()),
             state,
             bluetooth,
             lid: desktop::Lid::default(),
@@ -242,6 +248,7 @@ impl Services {
             notifications: notifications::Center::without_service(state.clone()),
             polkit: polkit::Client::default(),
             tray: tray::Client::new(state.clone()),
+            recorder: recording::Recorder::new(state.clone()),
             state,
         }
     }
@@ -284,6 +291,10 @@ impl Services {
             Control::Notification(control) => self.notifications.run(control).await,
             Control::Tray(control) => self.tray.run(control).await,
             Control::Authentication(control) => self.polkit.run(control),
+            Control::StopRecording => {
+                self.recorder.stop();
+                Ok(())
+            }
             Control::Session(action) => session::run(action).await,
             Control::Projection(_) => unreachable!("the core handles this control"),
         }

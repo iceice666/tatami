@@ -77,6 +77,7 @@ fn subcommand(action: &Action) -> &'static str {
         Action::ControlCenter => "control-center",
         Action::Projection => "projection",
         Action::Attention => "attention",
+        Action::Record => "record",
         _ => unreachable!("no key starts this action"),
     }
 }

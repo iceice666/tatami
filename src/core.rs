@@ -126,6 +126,14 @@ async fn serve(
                         let _ = reply.send(press(key, &services, &events, output).await);
                     });
                 }
+                Request::Action(Action::Record) => {
+                    let (services, events) = (services.clone(), events.clone());
+                    // This waits until the user selected an area.
+                    tokio::spawn(async move {
+                        let result = services.recorder.toggle().await;
+                        let _ = reply.send(show_error(result, &events));
+                    });
+                }
                 Request::Action(action) => core.start(action, reply),
                 Request::SaveLayout(layout) => {
                     let _ = reply.send(core.save(&layout));
@@ -246,6 +254,20 @@ async fn press(
         let _ = events.send(Event::Osd(Osd { output, ..osd }));
     }
     result.map(drop)
+}
+
+/// Shows the error of an action to the user.
+fn show_error(result: Result<()>, events: &broadcast::Sender<Event>) -> Reply {
+    result.map_err(|error| {
+        let title = format!("{error:#}");
+        let _ = events.send(Event::Osd(Osd {
+            kind: OsdKind::Error,
+            title: title.clone(),
+            detail: None,
+            output: None,
+        }));
+        title
+    })
 }
 
 async fn run_control(

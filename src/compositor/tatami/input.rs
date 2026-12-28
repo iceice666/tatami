@@ -429,6 +429,10 @@ impl State {
         let now = self.now();
         self.end_gesture(person);
         if let Key::Core(action) = action {
+            // A menu gets the first click, so the user could not select an area.
+            if action == Action::Record {
+                self.close_menus();
+            }
             self.ask_core(ipc::Request::Action(action));
             return;
         }

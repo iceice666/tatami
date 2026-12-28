@@ -101,6 +101,8 @@ pub enum Action {
     Projection,
     /// Do the action of a hardware key
     Key { key: HardwareKey },
+    /// Record a part of the screen to a file, or stop the recording
+    Record,
     /// Turn off the screens until the next input
     ScreensOff,
     /// Read the colors again
@@ -229,7 +231,9 @@ pub async fn run(action: Action, context: &Context, compositor: &impl Compositor
         }
         Action::ReloadTheme => context.send(Event::Theme),
         Action::Wallpaper { path } => compositor.run(Command::Wallpaper(path)).await,
-        Action::Key { .. } => unreachable!("the core handles this action"),
+        Action::Key { .. } | Action::Record => {
+            unreachable!("the core handles this action")
+        }
         Action::AllowEnvrc { path, content } => worktree::allow_envrc(&path, &content).await,
     }
 }
