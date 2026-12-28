@@ -19,6 +19,16 @@ pub struct Snapshot {
     pub workspaces: Vec<Workspace>,
     pub windows: Vec<Window>,
     pub agents: Vec<Agent>,
+    pub shares: Vec<Share>,
+}
+
+/// An app that gets a stream of the screen or of a window, for example a video call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    /// The ID of the session. A session can have more than one stream.
+    pub session: u64,
+    /// `None` if the app gets a screen.
+    pub window: Option<u64>,
 }
 
 /// An AI agent that uses apps on its own workspace.
@@ -249,6 +259,8 @@ pub enum Command {
         agent: u64,
         action: AgentAction,
     },
+    /// Ends all streams of a session.
+    StopShare(u64),
 }
 
 pub trait Compositor: Send + Sync + 'static {

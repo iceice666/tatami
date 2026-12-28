@@ -153,6 +153,9 @@ async fn serve(
                 Request::FocusWindow(id) => {
                     core.tell_compositor(Command::FocusWindow(id), reply);
                 }
+                Request::StopShare(session) => {
+                    core.tell_compositor(Command::StopShare(session), reply);
+                }
                 Request::Agent { agent, action } => {
                     core.tell_compositor(Command::Agent { agent, action }, reply);
                 }
@@ -440,6 +443,7 @@ mod tests {
             workspaces,
             windows: Vec::new(),
             agents: Vec::new(),
+            shares: Vec::new(),
         }
     }
 

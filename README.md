@@ -94,6 +94,11 @@ rings some seconds after a question, and approximately one minute after the end 
 { "preferredNotifChannel": "terminal_bell" }
 ```
 
+While an app shares the screen or a window, for example in a video call, the bar shows this in red.
+The bar also shows a recording of Tatami. Click the red part to stop the sharing or the recording.
+The bar does not show other programs that copy the screen without the desktop portal, for example
+`wf-recorder` in a terminal.
+
 The tray shows the apps that use `StatusNotifierItem`. Older apps that use only XEmbed have no icon.
 A click opens the app, and a middle click runs its second action. A right click opens the menu. The
 keyboard also works in the menu. If an app does not answer in one second, Tatami shows an error.

@@ -8,7 +8,7 @@ use super::center::Center;
 use super::clock;
 use super::icons::{Icon, picture};
 use super::panel::{self, Page};
-use crate::bar::{Bar, Group, Item, Waiting};
+use crate::bar::{Bar, Group, Item, Share, Waiting};
 use crate::compositor::{Agent, AgentAction, AgentState};
 use crate::system::System;
 use crate::system::load::Load;
@@ -41,6 +41,8 @@ pub enum Message {
     Enter(Part),
     Leave(Part),
     Agent(u64, AgentAction),
+    /// Ends the sharing of a screen or a window.
+    StopShare(u64),
     StopRecording,
     /// A click on an empty part of the bar.
     Press,
@@ -123,11 +125,13 @@ pub fn view<'a>(
         windows.is_some_and(|windows| windows.iter().any(|window| window.title.is_some()));
     let others = others.map(|agent| view_other_agent(agent, has_window, look));
     let waiting = bar.waiting.iter().map(|one| view_waiting(one, look));
+    let shares = bar.shares.iter().map(|share| view_share(share, look));
     let recording = system
         .recording
         .then(|| view_live("Recording".into(), Message::StopRecording, look));
     let mut right = row![]
         .spacing(SPACING)
+        .extend(shares)
         .extend(recording)
         .extend(others)
         .extend(waiting);
@@ -351,7 +355,16 @@ fn view_other_agent(agent: &Agent, has_window: bool, look: Look) -> Element<'_, 
     press_with(content, [0.0, 8.0], show, border, background, look)
 }
 
-/// Somebody can see the screen later in a file. The button ends this.
+fn view_share(share: &Share, look: Look) -> Element<'_, Message> {
+    let label = match share.window.as_deref() {
+        None => "Sharing the screen".into(),
+        Some("") => "Sharing a window".into(),
+        Some(title) => format!("Sharing {}", short(title, MAX_TITLE)),
+    };
+    view_live(label, Message::StopShare(share.session), look)
+}
+
+/// Somebody can see the screen now, or later in a file. The button ends this.
 fn view_live<'a>(label: String, stop: Message, look: Look) -> Element<'a, Message> {
     let color = look.theme.red;
     let content = row![

@@ -22,6 +22,15 @@ pub struct Bar {
     pub agents: Vec<Agent>,
     /// The windows on hidden workspaces that need the user.
     pub waiting: Vec<Waiting>,
+    /// The apps that get a stream of a screen or a window.
+    pub shares: Vec<Share>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    pub session: u64,
+    /// The title of the window, or `None` if the app gets a screen.
+    pub window: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +107,14 @@ fn bars(snapshot: &Snapshot, home: &Path, icon: impl Fn(&str) -> Option<PathBuf>
         })
     });
     let waiting: Vec<_> = waiting.collect();
+    let shares = snapshot.shares.iter().map(|share| Share {
+        session: share.session,
+        window: share.window.map(|id| {
+            let window = snapshot.windows.iter().find(|window| window.id == id);
+            window.map_or_else(String::new, |window| window.title.clone())
+        }),
+    });
+    let shares: Vec<_> = shares.collect();
     let bar = |output: &String| {
         let mut workspaces = snapshot.workspaces.iter();
         let active = workspaces
@@ -117,6 +134,7 @@ fn bars(snapshot: &Snapshot, home: &Path, icon: impl Fn(&str) -> Option<PathBuf>
             workspace,
             agents: snapshot.agents.clone(),
             waiting: waiting.clone(),
+            shares: shares.clone(),
         }
     };
     outputs.into_iter().map(bar).collect()
@@ -150,6 +168,7 @@ fn group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compositor;
     use crate::git::tests::golem;
 
     #[test]
@@ -189,9 +208,18 @@ mod tests {
                 window(4, 2, Some((1, 1))),
             ],
             agents: Vec::new(),
+            shares: [(7, None), (8, Some(3))]
+                .map(|(session, window)| compositor::Share { session, window })
+                .into(),
         };
         let bars = bars(&snapshot, &home, |id| Some(id.into()));
         assert_eq!(bars.len(), 2);
+        let shares = bars[0].shares.iter();
+        let shares = shares.map(|share| (share.session, share.window.as_deref()));
+        assert_eq!(
+            shares.collect::<Vec<_>>(),
+            [(7, None), (8, Some("window 3"))]
+        );
         // Window 1 is on the visible workspace, so its own part of the bar shows it.
         for bar in &bars {
             let waiting = bar.waiting.iter().map(|one| (one.window, &*one.place));

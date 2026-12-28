@@ -707,6 +707,7 @@ mod tests {
                 ..Window::default()
             }],
             agents: Vec::new(),
+            shares: Vec::new(),
         };
         Fixture {
             _dir: dir,

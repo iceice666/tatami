@@ -225,6 +225,7 @@ impl State {
                 }
             }
         }
+        snapshot.shares = self.casts.shares();
         snapshot.agents.sort_by_key(|agent| agent.id);
         snapshot.workspaces.sort_by_key(|workspace| workspace.id);
         snapshot.windows.sort_by_key(|window| window.id);
@@ -354,6 +355,7 @@ impl State {
             }
             Command::Mirror(mirror) => self.show_mirror(mirror)?,
             Command::Agent { agent, action } => self.control_agent(agent, action)?,
+            Command::StopShare(session) => self.stop_cast(session),
         }
         self.update_windows();
         Ok(())

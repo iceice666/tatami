@@ -715,6 +715,7 @@ impl Shell {
                 let close = self.close_all();
                 Task::batch([close, send(Request::Agent { agent, action })])
             }
+            bar::Message::StopShare(session) => send(Request::StopShare(session)),
             bar::Message::StopRecording => send(Request::Control(Control::StopRecording)),
             bar::Message::Press => self.close_all(),
             bar::Message::Tray(click, item) => {
@@ -1370,6 +1371,7 @@ mod tests {
             workspace: None,
             agents: Vec::new(),
             waiting: Vec::new(),
+            shares: Vec::new(),
         };
         let bars = vec![bar("HDMI-A-1"), bar("eDP-1")];
         let mut projection = Projection::default();

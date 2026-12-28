@@ -18,6 +18,7 @@ use super::control::window_id;
 use super::picture::{Picture, window_area};
 use super::stream::{Cast, CastSizeChange, Event, PipeWire};
 use super::{Backend, Screen, State};
+use crate::compositor::Share;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
@@ -51,6 +52,21 @@ impl Casts {
             to_bus,
             pipewire: None,
         })
+    }
+
+    /// The current streams. An app can also stop to read a stream for some time.
+    pub fn shares(&self) -> Vec<Share> {
+        let shares = self.list.iter().map(|cast| Share {
+            session: cast.session,
+            window: match cast.target {
+                Target::Output(_) => None,
+                Target::Window(id) => Some(id),
+            },
+        });
+        let mut shares: Vec<_> = shares.collect();
+        shares.sort_by_key(|share| (share.session, share.window));
+        shares.dedup_by_key(|share| share.session);
+        shares
     }
 
     pub fn find(&mut self, id: u64) -> Option<&mut Cast> {

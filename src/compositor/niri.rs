@@ -5,15 +5,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use niri_ipc::socket::{SOCKET_PATH_ENV, Socket};
 use niri_ipc::state::{EventStreamState, EventStreamStatePart};
 use niri_ipc::{
-    Action, ConfiguredMode, ConfiguredPosition, ModeToSet, OutputAction, PositionToSet, Reply,
-    Request, Response, ScaleToSet, SizeChange, WorkspaceReferenceArg,
+    Action, CastKind, CastTarget, ConfiguredMode, ConfiguredPosition, ModeToSet, OutputAction,
+    PositionToSet, Reply, Request, Response, ScaleToSet, SizeChange, WorkspaceReferenceArg,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 use super::wl_mirror::WlMirror;
-use super::{Command, Compositor, Output, Region, Resolution, Snapshot, Window, Workspace};
+use super::{Command, Compositor, Output, Region, Resolution, Share, Snapshot, Window, Workspace};
 
 pub struct Niri {
     socket: PathBuf,
@@ -209,10 +209,26 @@ fn snapshot(state: &EventStreamState) -> Snapshot {
         .collect();
     windows.sort_by_key(|window| window.id);
 
+    // A recording of Tatami also uses `WlrScreencopy`, and niri cannot stop these streams.
+    let casts = state.casts.casts.values();
+    let casts = casts.filter(|cast| cast.kind == CastKind::PipeWire);
+    let mut shares: Vec<_> = casts
+        .map(|cast| Share {
+            session: cast.session_id,
+            window: match cast.target {
+                CastTarget::Window { id } => Some(id),
+                CastTarget::Output { .. } | CastTarget::Nothing {} => None,
+            },
+        })
+        .collect();
+    shares.sort_by_key(|share| (share.session, share.window));
+    shares.dedup_by_key(|share| share.session);
+
     Snapshot {
         workspaces,
         windows,
         agents: Vec::new(),
+        shares,
     }
 }
 
@@ -255,6 +271,7 @@ fn actions(command: Command) -> Vec<Action> {
         Command::TurnOffScreens => vec![Action::PowerOffMonitors {}],
         Command::CenterWindow(id) => vec![Action::CenterWindow { id: Some(id) }],
         Command::Spawn(command) => vec![Action::Spawn { command }],
+        Command::StopShare(session_id) => vec![Action::StopCast { session_id }],
         Command::EnableOutput { .. }
         | Command::SetResolution { .. }
         | Command::SetScale { .. }

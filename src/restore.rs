@@ -472,6 +472,7 @@ mod tests {
                 workspaces: workspaces.collect(),
                 windows: Vec::new(),
                 agents: Vec::new(),
+                shares: Vec::new(),
             };
             Arc::new(Self {
                 state: watch::Sender::new(snapshot),
