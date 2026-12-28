@@ -11,6 +11,7 @@
   libGL,
   libinput,
   libxkbcommon,
+  mesa,
   pam,
   pipewire,
   seatd,
@@ -73,6 +74,13 @@ rustPlatform.buildRustPackage {
     udev
   ];
   nativeCheckInputs = [ git ];
+  # The tests of the compositor draw real pictures. There is no GPU here, so Mesa uses the processor.
+  preCheck = ''
+    export XDG_RUNTIME_DIR=$(mktemp -d)
+    export LD_LIBRARY_PATH=${lib.makeLibraryPath guiRuntimeLibs}
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export __EGL_VENDOR_LIBRARY_FILENAMES=${mesa}/share/glvnd/egl_vendor.d/50_mesa.json
+  '';
 
   # The apps of an AI agent use these programs, and not the ones of the user.
   env = {

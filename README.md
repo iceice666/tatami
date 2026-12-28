@@ -591,6 +591,10 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
+The tests in `src/compositor/tatami/desk.rs` start the complete compositor with real Wayland clients,
+and read the pixels of its displays. They need `XDG_RUNTIME_DIR` and OpenGL ES, but no display and no
+GPU. `nix build` runs the same tests with Mesa on the processor.
+
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.

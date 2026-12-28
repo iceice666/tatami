@@ -11,8 +11,12 @@ mod closing;
 mod constraint;
 mod control;
 mod cursor;
+#[cfg(test)]
+mod desk;
 mod floating;
 mod handlers;
+#[cfg(test)]
+mod headless;
 mod idle;
 mod input;
 mod layer;
@@ -98,6 +102,7 @@ use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::wayland::xdg_activation::XdgActivationState;
 use smithay::wayland::xdg_foreign::XdgForeignState;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use self::agent::{Agent, is_user};
 use self::cast::Casts;
@@ -229,6 +234,8 @@ struct Scene {
 enum Backend {
     Nested(Box<Nested>),
     Tty(Box<Tty>),
+    #[cfg(test)]
+    Headless(Box<headless::Headless>),
 }
 
 impl Backend {
@@ -236,6 +243,8 @@ impl Backend {
         match self {
             Self::Nested(nested) => nested.renderer(),
             Self::Tty(tty) => tty.renderer(),
+            #[cfg(test)]
+            Self::Headless(headless) => headless.renderer(),
         }
     }
 
@@ -244,6 +253,8 @@ impl Backend {
         match self {
             Self::Nested(_) => true,
             Self::Tty(tty) => tty.is_visible(),
+            #[cfg(test)]
+            Self::Headless(_) => true,
         }
     }
 
@@ -256,6 +267,8 @@ impl Backend {
         match self {
             Self::Nested(nested) => nested.request_redraw(),
             Self::Tty(tty) => tty.request_redraw(output),
+            #[cfg(test)]
+            Self::Headless(headless) => headless.request_redraw(),
         }
     }
 }
@@ -431,7 +444,6 @@ impl ClientData for Client {
     fn disconnected(&self, _: ClientId, _: DisconnectReason) {}
 }
 
-/// Runs until the user closes the window, or presses Mod+Shift+E.
 /// What the compositor is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -443,6 +455,7 @@ pub enum Role {
     Login,
 }
 
+/// Runs until the user closes the window, or presses Mod+Shift+E.
 pub fn run(command: Vec<String>, role: Role) -> Result<()> {
     let mut events: EventLoop<'static, State> = EventLoop::try_new()?;
     let display: Display<State> = Display::new()?;
@@ -450,7 +463,7 @@ pub fn run(command: Vec<String>, role: Role) -> Result<()> {
 
     let loop_handle = events.handle();
     let has_display = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    let mut backend = if has_display("WAYLAND_DISPLAY") || has_display("DISPLAY") {
+    let backend = if has_display("WAYLAND_DISPLAY") || has_display("DISPLAY") {
         let (nested, sources) = Nested::open()?;
         nested::listen(&loop_handle, sources)?;
         Backend::Nested(Box::new(nested))
@@ -463,86 +476,13 @@ pub fn run(command: Vec<String>, role: Role) -> Result<()> {
         tty::listen(&loop_handle, &mut tty, sources)?;
         Backend::Tty(Box::new(tty))
     };
-    let dmabuf = render::share_gpu_buffers(backend.renderer(), &handle)?;
-    let shapes = render::Shapes::new(backend.renderer());
-    let mut protocols = Protocols::new(&handle, loop_handle.clone());
-    protocols
-        .shm
-        .update_formats(backend.renderer().shm_formats());
-    screencopy::share_screens(&handle);
-    let mut seat = protocols
-        .seats
-        .new_wl_seat_with_filter(&handle, "user", is_user);
-    let keyboard = seat.add_keyboard(XkbConfig::default(), 600, 25);
-    let keyboard = keyboard.context("cannot load the keyboard layout")?;
-    if !backend.is_nested() {
-        keyboard.set_modifier_state(ModifiersState {
-            num_lock: true,
-            ..Default::default()
-        });
-    }
-    seat.add_pointer();
-
-    let socket = listen(&events, display)?;
-    let (to_bus, notices) = tokio::sync::mpsc::unbounded_channel();
-    let casts = Casts::new(&loop_handle, to_bus)?;
-    let clipboard = screenshot::listen(&loop_handle)?;
-    let x11 = (role != Role::Login).then(|| {
-        x11::open(&loop_handle)
+    let is_nested = backend.is_nested();
+    let (mut state, notices) = State::new(&events, display, backend, command, role)?;
+    if role != Role::Login {
+        state.x11 = x11::open(&state.events)
             .inspect_err(|error| tracing::info!("X11 apps cannot run: {error:#}"))
-            .ok()
-    });
-    // A compositor in a window is for tests, and only a full session has a wallpaper of its own.
-    let is_session = role == Role::Desktop && !backend.is_nested();
-    let home = std::env::home_dir().filter(|_| is_session);
-    let wallpaper = Wallpaper::new(&loop_handle, home.as_deref())?;
-    let mut state = State {
-        clock: Clock::new(),
-        signal: events.get_signal(),
-        control: control::listen(&loop_handle, &socket)?,
-        socket,
-        events: loop_handle,
-        watchers: Watchers::default(),
-        has_shell: role == Role::Desktop,
-        login: Login::new(role),
-        has_started: false,
-        display: handle,
-        command,
-        theme: Theme::load(),
-        screens: Vec::new(),
-        people: vec![Person {
-            seat,
-            screen: 0,
-            used_keys: Vec::new(),
-            gesture: None,
-            press: None,
-            wheel: (0.0, 0.0),
-            layer: None,
-        }],
-        agents: Vec::new(),
-        new_windows: Vec::new(),
-        popups: PopupManager::default(),
-        visible_layers: Vec::new(),
-        last_layers: None,
-        repeat: None,
-        lock: match role {
-            Role::Login => Lock::Closed(None),
-            _ => Lock::Open,
-        },
-        awake: Awake::default(),
-        mirror: None,
-        casts,
-        copies: Vec::new(),
-        clipboard,
-        x11: x11.flatten(),
-        drag_image: None,
-        wallpaper,
-        cursor: Cursor::new(backend.is_nested()),
-        backend,
-        dmabuf,
-        shapes,
-        protocols,
-    };
+            .ok();
+    }
     if let Backend::Nested(nested) = &state.backend {
         let output = nested.output.clone();
         output.create_global_with_filter::<State, _>(&state.display, is_user);
@@ -567,11 +507,11 @@ pub fn run(command: Vec<String>, role: Role) -> Result<()> {
         compositor: state.control.path.display().to_string(),
         x11: state.x11.as_ref().map(|x11| x11.display.clone()),
     };
-    let address = (!state.backend.is_nested() && role != Role::Login).then_some(address);
+    let address = (!is_nested && role != Role::Login).then_some(address);
     let bus = bus::listen(&state.events, notices, state.awake.on_bus.clone(), address)?;
     if role == Role::Login {
         state.start_login();
-    } else if state.backend.is_nested() {
+    } else if is_nested {
         state.start_programs();
     } else {
         // The programs start before this time if the services for them are ready.
@@ -582,17 +522,7 @@ pub fn run(command: Vec<String>, role: Role) -> Result<()> {
         });
         timer.map_err(|error| error.error)?;
     }
-    events.run(None, &mut state, |state| {
-        state.popups.cleanup();
-        state.send_snapshot();
-        state.refresh_casts();
-        state.draw_displays();
-        state.confirm_lock();
-        state.refresh_awake();
-        if let Err(error) = state.display.flush_clients() {
-            tracing::warn!("cannot send events to the apps: {error}");
-        }
-    })?;
+    events.run(None, &mut state, State::refresh)?;
     drop(state);
     bus.wait();
     Ok(())
@@ -621,6 +551,109 @@ fn listen(events: &EventLoop<State>, display: Display<State>) -> Result<String> 
 }
 
 impl State {
+    /// The state before there is a screen. The bus gets the notices from the channel.
+    fn new(
+        events: &EventLoop<'static, Self>,
+        display: Display<Self>,
+        mut backend: Backend,
+        command: Vec<String>,
+        role: Role,
+    ) -> Result<(Self, UnboundedReceiver<bus::Notice>)> {
+        let handle = display.handle();
+        let loop_handle = events.handle();
+        let dmabuf = render::share_gpu_buffers(backend.renderer(), &handle)?;
+        let shapes = render::Shapes::new(backend.renderer());
+        let mut protocols = Protocols::new(&handle, loop_handle.clone());
+        protocols
+            .shm
+            .update_formats(backend.renderer().shm_formats());
+        screencopy::share_screens(&handle);
+        let mut seat = protocols
+            .seats
+            .new_wl_seat_with_filter(&handle, "user", is_user);
+        let keyboard = seat.add_keyboard(XkbConfig::default(), 600, 25);
+        let keyboard = keyboard.context("cannot load the keyboard layout")?;
+        if !backend.is_nested() {
+            keyboard.set_modifier_state(ModifiersState {
+                num_lock: true,
+                ..Default::default()
+            });
+        }
+        seat.add_pointer();
+
+        let socket = listen(events, display)?;
+        let (to_bus, notices) = tokio::sync::mpsc::unbounded_channel();
+        let casts = Casts::new(&loop_handle, to_bus)?;
+        let clipboard = screenshot::listen(&loop_handle)?;
+        // A compositor in a window is for tests, and only a full session has a wallpaper of its own.
+        let is_session = role == Role::Desktop && matches!(backend, Backend::Tty(_));
+        let home = std::env::home_dir().filter(|_| is_session);
+        let wallpaper = Wallpaper::new(&loop_handle, home.as_deref())?;
+        let state = Self {
+            clock: Clock::new(),
+            signal: events.get_signal(),
+            control: control::listen(&loop_handle, &socket)?,
+            socket,
+            events: loop_handle,
+            watchers: Watchers::default(),
+            has_shell: role == Role::Desktop,
+            login: Login::new(role),
+            has_started: false,
+            display: handle,
+            command,
+            theme: Theme::load(),
+            screens: Vec::new(),
+            people: vec![Person {
+                seat,
+                screen: 0,
+                used_keys: Vec::new(),
+                gesture: None,
+                press: None,
+                wheel: (0.0, 0.0),
+                layer: None,
+            }],
+            agents: Vec::new(),
+            new_windows: Vec::new(),
+            popups: PopupManager::default(),
+            visible_layers: Vec::new(),
+            last_layers: None,
+            repeat: None,
+            lock: match role {
+                Role::Login => Lock::Closed(None),
+                _ => Lock::Open,
+            },
+            awake: Awake::default(),
+            mirror: None,
+            casts,
+            copies: Vec::new(),
+            clipboard,
+            x11: None,
+            drag_image: None,
+            wallpaper,
+            cursor: Cursor::new(backend.is_nested()),
+            backend,
+            dmabuf,
+            shapes,
+            protocols,
+        };
+        Ok((state, notices))
+    }
+
+    /// Continues the work after some events. The event loop does this before it waits again.
+    fn refresh(&mut self) {
+        self.popups.cleanup();
+        self.send_snapshot();
+        self.refresh_casts();
+        self.draw_displays();
+        #[cfg(test)]
+        self.draw_headless();
+        self.confirm_lock();
+        self.refresh_awake();
+        if let Err(error) = self.display.flush_clients() {
+            tracing::warn!("cannot send events to the apps: {error}");
+        }
+    }
+
     fn now(&self) -> Duration {
         self.clock.now().into()
     }

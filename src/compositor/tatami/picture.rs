@@ -128,7 +128,7 @@ impl State {
         })
     }
 
-    fn pixels(&mut self, picture: &Picture) -> Result<Pixels> {
+    pub fn pixels(&mut self, picture: &Picture) -> Result<Pixels> {
         let size = picture.size.to_logical(1).to_buffer(1, Transform::Normal);
         let format = Fourcc::Abgr8888;
         let renderer = self.backend.renderer();

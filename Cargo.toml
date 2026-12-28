@@ -46,6 +46,10 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 xcursor = "0.3"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
+[dev-dependencies]
+# The apps in the tests of the compositor use the same protocol as the bar.
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
 # The fork sends the removal of a global only to the clients that can see the global. Without this,
 # the end of an AI agent stops `xwayland-satellite` 0.8.3. `wayland-sys` is here to have only one copy.
 [patch.crates-io]

@@ -86,6 +86,8 @@ impl State {
         match &mut self.backend {
             Backend::Tty(tty) => tty.turn_off_screens(),
             Backend::Nested(_) => tracing::info!("a window cannot turn off the screens"),
+            #[cfg(test)]
+            Backend::Headless(_) => {}
         }
     }
 
