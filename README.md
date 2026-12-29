@@ -266,6 +266,32 @@ This needs polkit 127 or later, because Tatami uses the socket `/run/polkit/agen
 Only one program can ask these questions in a session. If a different one runs, for example
 `polkit-gnome`, turn it off. Tatami starts a few seconds after the other program stops.
 
+## Files for an app
+
+When an app opens or saves a file through the desktop portal, Tatami shows the window for this. The
+window stays in front of the app. The apps with an own window for files do not use it.
+
+| Operation | Keys |
+|---|---|
+| Search in the open folder | Type a part of the name |
+| Go to a different folder | Type a path, for example `~/`, `../`, or `/tmp/` |
+| Move in the list | `Up`, `Down`, `PageUp`, `PageDown` |
+| Open the folder, or give the file to the app | `Enter` |
+| Give the selected folder to the app, and do not open it | `Ctrl+Enter` |
+| Select more files, if the app permits it | `Shift+Up`, `Shift+Down`, `Ctrl+A`, or a click with `Shift` or `Ctrl` |
+| Go to the folder above | `Alt+Up` |
+| Go back or forward | `Alt+Left`, `Alt+Right` |
+| Show or hide the hidden files | `Ctrl+H` |
+| Make a new folder | `Ctrl+Shift+N` |
+| Read the folder again | `Ctrl+R` |
+| Cancel | `Esc` |
+
+If a file with the same name exists, Tatami asks before the app replaces it. The sidebar has the
+folders of the user, the bookmarks of GTK, and the disks.
+
+This needs `xdg-desktop-portal` and the portal setting in [Compositor](#compositor). The apps of an AI
+agent do not use this window, because they have their own D-Bus session.
+
 ## External display
 
 When you connect a display for the first time, it shows only the wallpaper, and a menu opens. Tatami
@@ -397,9 +423,11 @@ of niri. This portal setting selects the correct portal for Tatami:
 ```nix
 xdg.portal.config.tatami = {
   default = [ "gtk" ];
+  "org.freedesktop.impl.portal.FileChooser" = "tatami";
   "org.freedesktop.impl.portal.ScreenCast" = "gnome";
   "org.freedesktop.impl.portal.Screenshot" = "gnome";
 };
+xdg.portal.extraPortals = [ config.programs.tatami.package ];
 ```
 
 While the session is locked, a recording of a screen shows the lock screen, and a recording of a

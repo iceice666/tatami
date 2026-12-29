@@ -1,0 +1,4 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.tatami
+Interfaces=org.freedesktop.impl.portal.FileChooser;
+UseIn=tatami

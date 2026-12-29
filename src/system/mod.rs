@@ -13,6 +13,7 @@ pub mod media;
 pub mod network;
 pub mod notifications;
 pub mod polkit;
+pub mod portal;
 pub mod power;
 pub mod recording;
 pub mod session;
@@ -62,6 +63,8 @@ pub struct System {
     pub recording: bool,
     /// A program waits for the password of the user.
     pub authentication: Option<polkit::Authentication>,
+    /// The apps that wait for files.
+    pub files: Vec<portal::FileQuestion>,
 }
 
 /// A change that the user makes in the control center.
@@ -113,6 +116,7 @@ pub enum Control {
     Session(SessionAction),
     Projection(ProjectionControl),
     Authentication(polkit::AuthenticationControl),
+    Files(portal::FileControl),
     StopRecording,
 }
 
@@ -178,6 +182,7 @@ pub struct Services {
     lid: desktop::Lid,
     notifications: notifications::Center,
     polkit: polkit::Client,
+    portal: portal::Client,
     tray: tray::Client,
     pub recorder: recording::Recorder,
 }
@@ -208,6 +213,14 @@ impl Services {
             move |state| polkit::watch(state, client.clone()),
             |system| system.authentication = None,
         );
+        let portal = portal::Client::default();
+        let client = portal.clone();
+        keep_running(
+            "file chooser",
+            &state,
+            move |state| portal::serve(state, client.clone()),
+            |system| system.files.clear(),
+        );
         keep_running("audio", &state, audio::watch, |system| system.audio = None);
         keep_running("media", &state, media::watch, |system| {
             system.players.clear();
@@ -236,6 +249,7 @@ impl Services {
             lid: desktop::Lid::default(),
             notifications,
             polkit,
+            portal,
             tray,
         }
     }
@@ -247,6 +261,7 @@ impl Services {
             lid: desktop::Lid::default(),
             notifications: notifications::Center::without_service(state.clone()),
             polkit: polkit::Client::default(),
+            portal: portal::Client::default(),
             tray: tray::Client::new(state.clone()),
             recorder: recording::Recorder::new(state.clone()),
             state,
@@ -291,6 +306,7 @@ impl Services {
             Control::Notification(control) => self.notifications.run(control).await,
             Control::Tray(control) => self.tray.run(control).await,
             Control::Authentication(control) => self.polkit.run(control),
+            Control::Files(control) => self.portal.run(control),
             Control::StopRecording => {
                 self.recorder.stop();
                 Ok(())

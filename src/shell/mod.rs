@@ -5,9 +5,11 @@ mod authentication;
 mod bar;
 mod blur;
 mod center;
+pub mod chooser;
 mod clipboard;
 mod clock;
 mod envrc;
+mod files;
 mod geometry;
 mod icons;
 mod launcher;
@@ -30,9 +32,10 @@ use iced::window::Id;
 use iced::{
     Border, Color, Element, Font, Length, Point, Subscription, Task, font, keyboard, mouse,
 };
+use iced_exwlshell::actions::IcedXdgWindowSettings;
 use iced_exwlshell::reexport::{
-    Anchor, BlurOption, KeyboardInteractivity, Layer, LayerSize, Margin, NewLayerShellSettings,
-    OutputOption,
+    Anchor, BlurOption, ForeignToplevelHandle, KeyboardInteractivity, Layer, LayerSize, Margin,
+    NewLayerShellSettings, OutputOption, PixelSize,
 };
 use iced_exwlshell::settings::{LayerShellSettings, StartMode};
 use iced_exwlshell::to_layer_message;
@@ -40,6 +43,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use self::authentication::Dialog;
+use self::chooser::Chooser;
 use self::clipboard::Clipboard;
 use self::envrc::Question;
 use self::launcher::Launcher;
@@ -54,6 +58,7 @@ use crate::ipc::{self, Event, Osd, OsdKind, Request};
 use crate::projection::Projection;
 use crate::system::audio::Level;
 use crate::system::notifications::{NotificationControl, Urgency};
+use crate::system::portal::FileControl;
 use crate::system::tray::TrayControl;
 use crate::system::{Control, System};
 use crate::theme::Theme;
@@ -88,10 +93,17 @@ pub fn run() -> Result<()> {
                 iced::event::listen_with(menu_input),
                 iced::event::listen_with(clipboard_input),
                 iced::event::listen_with(dialog_input),
+                iced::event::listen_with(chooser_input),
                 iced::event::listen_with(cursor),
                 Subscription::run(clock::minutes).map(|()| Message::Minute),
                 tick,
             ])
+        })
+        .title(|shell: &Shell, window| {
+            let mut choosers = shell.choosers.iter();
+            let chooser = choosers.find(|chooser| chooser.window == window);
+            // A window is still visible for a short time after its end.
+            Some(chooser.map_or("Tatami", Chooser::title).to_owned())
         })
         .style(|shell, _| {
             let ground = shell.theme.ground;
@@ -128,6 +140,11 @@ struct Shell {
     question: Option<Question>,
     clipboard: Option<Clipboard>,
     dialog: Option<Dialog>,
+    /// Each app that wants files has its own window.
+    choosers: Vec<Chooser>,
+    /// The IDs of the questions whose window the user closed. The core possibly still has them.
+    closed_choosers: Vec<u64>,
+    chooser_settings: chooser::Settings,
     system: Box<System>,
     /// The control center, or the menu for an external display.
     panel: Option<Panel>,
@@ -171,6 +188,8 @@ enum Message {
     ClipboardOpened(Id),
     Dialog(Id, authentication::Message),
     DialogOpened(Id),
+    Chooser(Id, chooser::Message),
+    ChooserOpened(Id),
     Bar(Id, bar::Message),
     /// Opens the bars of new outputs.
     OpenBars,
@@ -296,6 +315,7 @@ impl Shell {
                     self.show_menu(),
                     menu,
                     self.show_dialog(),
+                    self.show_choosers(),
                 ])
             }
             Message::Core(Event::ControlCenter(output)) => self.toggle_panel(output, Page::Home),
@@ -328,6 +348,22 @@ impl Shell {
                     Some(answer) => send(Request::Control(Control::Authentication(answer))),
                     None => Task::none(),
                 }
+            }
+            Message::ChooserOpened(window) => {
+                let mut choosers = self.choosers.iter();
+                let chooser = choosers.find(|chooser| chooser.window == window);
+                chooser.map_or_else(Task::none, |chooser| run_chooser(chooser, chooser.opened()))
+            }
+            Message::Chooser(window, message) => {
+                let mut choosers = self.choosers.iter_mut();
+                let Some(chooser) = choosers.find(|chooser| chooser.window == window) else {
+                    return Task::none();
+                };
+                let outcome = chooser.update(message);
+                if let Some(FileControl::Answer { .. }) = &outcome.control {
+                    self.chooser_settings = chooser.settings();
+                }
+                run_chooser(chooser, outcome)
             }
             // The search field exists only after the window opened.
             Message::ClipboardOpened(window)
@@ -388,6 +424,13 @@ impl Shell {
                 self.black.take_if(|(window, _)| *window == id);
                 self.popup_window.take_if(|(window, _)| *window == id);
                 self.bar_windows.retain(|(window, _)| *window != id);
+                let mut closed = self.choosers.extract_if(.., |chooser| chooser.window == id);
+                if let Some(chooser) = closed.next() {
+                    self.closed_choosers.push(chooser.id());
+                    let cancel = FileControl::Cancel { id: chooser.id() };
+                    return send(Request::Control(Control::Files(cancel)));
+                }
+                drop(closed);
                 let bars = self.update_bars();
                 if self.menu.take_if(|menu| menu.window == id).is_some() {
                     return Task::batch([bars, control(Control::Tray(TrayControl::CloseMenu))]);
@@ -435,6 +478,49 @@ impl Shell {
             }
             (None, None) => Task::none(),
         }
+    }
+
+    /// Opens a window for each app that wants files, and closes the windows of the others.
+    fn show_choosers(&mut self) -> Task<Message> {
+        let questions = &self.system.files;
+        let is_open = |id: u64| questions.iter().any(|question| question.id == id);
+        self.closed_choosers.retain(|id| is_open(*id));
+        let old = self
+            .choosers
+            .extract_if(.., |chooser| !is_open(chooser.id()));
+        let mut tasks: Vec<_> = old
+            .map(|chooser| iced::window::close(chooser.window))
+            .collect();
+        let new: Vec<_> = questions
+            .iter()
+            .filter(|question| {
+                let mut choosers = self.choosers.iter();
+                !choosers.any(|chooser| chooser.id() == question.id)
+                    && !self.closed_choosers.contains(&question.id)
+            })
+            .cloned()
+            .collect();
+        if !new.is_empty() {
+            self.load_theme();
+        }
+        for question in new {
+            let window = Id::unique();
+            let settings = self.chooser_settings.clone();
+            let (chooser, outcome) = Chooser::new(window, question, settings);
+            let parent = ForeignToplevelHandle::from_portal_parent_window(chooser.parent());
+            tasks.push(Task::done(Message::NewBaseWindow {
+                settings: IcedXdgWindowSettings {
+                    size: Some(PixelSize::px(chooser::SIZE.0, chooser::SIZE.1)),
+                    app_id: Some(chooser::APP_ID.into()),
+                    foreign_parent: parent,
+                    ..Default::default()
+                },
+                id: window,
+            }));
+            tasks.push(run_chooser(&chooser, outcome));
+            self.choosers.push(chooser);
+        }
+        Task::batch(tasks)
     }
 
     /// Opens this launcher, or closes the open one if it has the same content.
@@ -987,6 +1073,12 @@ impl Shell {
                 .view(question, self.theme)
                 .map(move |message| Message::Dialog(window, message));
         }
+        let mut choosers = self.choosers.iter();
+        if let Some(chooser) = choosers.find(|chooser| chooser.window == window) {
+            return chooser
+                .view(self.theme)
+                .map(move |message| Message::Chooser(window, message));
+        }
         if let Some(launcher) = &self.launcher
             && launcher.window == window
         {
@@ -1220,6 +1312,75 @@ fn dialog_input(event: iced::Event, _: iced::event::Status, window: Id) -> Optio
         }) => Some(Message::Dialog(window, authentication::Message::Key(key))),
         _ => None,
     }
+}
+
+/// The file chooser handles the keys directly. Its text inputs also get these events.
+fn chooser_input(event: iced::Event, _: iced::event::Status, window: Id) -> Option<Message> {
+    use chooser::Message as Input;
+    let input = match event {
+        iced::Event::Window(iced::window::Event::Opened { .. }) => {
+            return Some(Message::ChooserOpened(window));
+        }
+        iced::Event::Window(iced::window::Event::Resized(size)) => Input::Resized(size),
+        iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+            Input::Modifiers(modifiers)
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        }) => Input::Key {
+            key,
+            modifiers,
+            repeat,
+        },
+        _ => return None,
+    };
+    Some(Message::Chooser(window, input))
+}
+
+/// Does the work that the file chooser wants.
+fn run_chooser(chooser: &Chooser, outcome: chooser::Outcome) -> Task<Message> {
+    use iced::widget::operation;
+    let window = chooser.window;
+    let load = outcome.load.map(|(number, folder)| {
+        let list = tokio::task::spawn_blocking(move || files::list(&folder));
+        Task::perform(list, move |result| {
+            let result = match result {
+                Ok(result) => result.map_err(|error| format!("{error:#}")),
+                Err(error) => Err(error.to_string()),
+            };
+            Message::Chooser(window, chooser::Message::Loaded(number, result))
+        })
+    });
+    let previews = outcome.previews.into_iter().map(|path| {
+        let file = path.clone();
+        let preview = tokio::task::spawn_blocking(move || chooser::preview(&file));
+        Task::perform(preview, move |preview| {
+            let preview = preview.ok().flatten();
+            Message::Chooser(window, chooser::Message::Preview(path.clone(), preview))
+        })
+    });
+    let previews = Task::batch(previews);
+    let scroll = outcome.scroll.map(|y| {
+        let offset = operation::AbsoluteOffset { x: 0.0, y };
+        operation::scroll_to(chooser.list_id(), offset)
+    });
+    let focus = outcome.focus.map(operation::focus);
+    let select = outcome
+        .select
+        .map(|end| operation::select_range(chooser.input_id(), 0, end));
+    let control = outcome
+        .control
+        .map(|control| send(Request::Control(Control::Files(control))));
+    let tasks = [load, scroll, control].into_iter().flatten();
+    // A text input must have the keys before a part of its text can be selected.
+    let input = focus
+        .into_iter()
+        .chain(select)
+        .fold(Task::none(), Task::chain);
+    Task::batch(tasks.chain([previews, input]))
 }
 
 fn load_previews(window: Id, clips: Vec<u64>) -> Task<Message> {

@@ -7,6 +7,7 @@ use smithay::wayland::shell::xdg::SurfaceCachedState;
 use super::control::names;
 use super::workspace::DEFAULT_WIDTH;
 use crate::action::{HOME_WORKSPACE, LAZYGIT_APP_ID_PREFIX, LAZYGIT_HEIGHT, LAZYGIT_WIDTH};
+use crate::shell::chooser;
 
 fn is_lazygit(app_id: &str) -> bool {
     app_id.starts_with(LAZYGIT_APP_ID_PREFIX)
@@ -35,6 +36,8 @@ pub fn opens_floating(window: &Window) -> bool {
     // A window with a parent is normally a dialog.
     toplevel.parent().is_some()
         || has_fixed_height
+        // An X11 app does not give its window to the file chooser.
+        || app_id == chooser::APP_ID
         || is_lazygit(&app_id)
         || is_part_of_browser(&app_id, &title)
 }

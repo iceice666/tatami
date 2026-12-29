@@ -72,6 +72,16 @@ icons! {
     Next r#"<path d="M6 6v12l9-6zM18 6v12"/>"#
     Play r#"<path d="M7 5v14l11-7z"/>"#
     Pause r#"<path d="M8 5v14M16 5v14"/>"#
+    Up r#"<path d="M5 15l7-7 7 7"/>"#
+    Down r#"<path d="M5 9l7 7 7-7"/>"#
+    Home r#"<path d="M3 11.5L12 4l9 7.5M6 9.5V20h12V9.5"/>"#
+    Folder r#"<path d="M3 6h6l2 2.5h10V19H3z"/>"#
+    NewFolder r#"<path d="M3 6h6l2 2.5h10V19H3zM12 11v5M9.5 13.5h5"/>"#
+    File r#"<path d="M6 3h8l5 5v13H6zM14 3v5h5"/>"#
+    Bookmark r#"<path d="M7 4h10v16l-5-4-5 4z"/>"#
+    Disk r#"<path d="M4 6h16v12H4zM4 13h16M16.5 15.5h.01"/>"#
+    Hidden r#"<path d="M2.5 12S6 6 12 6s9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6zM4 3l16 18"/>"#
+    Visible r#"<path d="M2.5 12S6 6 12 6s9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z"/><circle cx="12" cy="12" r="2.5"/>"#
 }
 
 impl Icon {

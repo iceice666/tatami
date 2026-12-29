@@ -92,6 +92,7 @@ rustPlatform.buildRustPackage {
   postInstall = ''
     install -D ${./tatami-session.sh} $out/bin/tatami-session
     install -Dm644 ${./tatami.desktop} $out/share/wayland-sessions/tatami.desktop
+    install -Dm644 ${./tatami.portal} $out/share/xdg-desktop-portal/portals/tatami.portal
     substituteInPlace $out/bin/tatami-session --replace-fail @tatami@ $out/bin/tatami
     substituteInPlace $out/share/wayland-sessions/tatami.desktop \
       --replace-fail @session@ $out/bin/tatami-session

@@ -1,7 +1,9 @@
 //! Small image files. The state of the core has only their paths, so it stays small.
 
+use std::ffi::OsString;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -92,6 +94,19 @@ pub fn clean(dir: &Path, used: &[&Path]) {
     }
 }
 
+/// The `file:` URL of a path. Its special letters are escaped.
+pub fn file_url(path: &Path) -> String {
+    let mut url = "file://".to_owned();
+    for byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(byte) {
+            url.push(char::from(*byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
 /// The path in a `file:` URL. The other types need a download.
 pub fn local_file(url: &str) -> Option<PathBuf> {
     let path = url.strip_prefix("file://")?;
@@ -113,7 +128,7 @@ pub fn local_file(url: &str) -> Option<PathBuf> {
             }
         }
     }
-    let path = PathBuf::from(String::from_utf8(bytes).ok()?);
+    let path = PathBuf::from(OsString::from_vec(bytes));
     path.is_absolute().then_some(path)
 }
 
@@ -155,5 +170,9 @@ mod tests {
         assert_eq!(path, Some("/tmp/a b.png".into()));
         assert_eq!(local_file("https://example.com/a.png"), None);
         assert_eq!(local_file("file:///100%"), Some("/100%".into()));
+        // The name of a file can have any bytes.
+        let path = PathBuf::from(OsString::from_vec(b"/a \xff%".to_vec()));
+        assert_eq!(file_url(&path), "file:///a%20%FF%25");
+        assert_eq!(local_file(&file_url(&path)), Some(path));
     }
 }

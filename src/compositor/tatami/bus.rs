@@ -5,9 +5,8 @@
 //! and GNOME Shell. Copyright: Ivan Molodetskikh and the niri contributors, GPL-3.0-or-later.
 
 use std::collections::HashMap;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
@@ -35,6 +34,7 @@ use super::{Client, Screen, State, idle};
 use crate::compositor::remote;
 use crate::compositor::{self, is_laptop};
 use crate::ipc;
+use crate::system::images::file_url;
 
 pub const DESKTOP: &str = "tatami";
 /// The Home Manager module has this target.
@@ -526,18 +526,6 @@ impl Screenshot {
     }
 }
 
-fn file_url(path: &Path) -> String {
-    let mut url = "file://".to_owned();
-    for byte in path.as_os_str().as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(byte) {
-            url.push(char::from(*byte));
-        } else {
-            url.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    url
-}
-
 struct DisplayConfig(Link);
 
 #[interface(name = "org.gnome.Mutter.DisplayConfig")]
@@ -1005,6 +993,8 @@ async fn change_systemd(bus: &Connection, variables: &Environment) -> zbus::Resu
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::compositor::Resolution;
 

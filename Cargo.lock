@@ -4169,6 +4169,7 @@ dependencies = [
  "freedesktop-desktop-entry",
  "freedesktop-icons",
  "futures-util",
+ "glob",
  "iced",
  "iced_exwlshell",
  "image",
