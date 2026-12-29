@@ -37,6 +37,9 @@ use super::render::Part;
 const STEPS: usize = 4;
 /// The colors behind the glass are stronger, because the tint of the glass makes them weaker.
 const SATURATION: f32 = 1.7;
+/// How much darker the things behind dark glass are. White gets the brightness `1 / (1 + DIM)`, and
+/// dark colors change little. Without this, a bright wallpaper makes the glass gray.
+const DIM: f32 = 0.8;
 /// The surface covers a pixel fully if its alpha is one part in this number or more.
 const COVER: f32 = 4.0;
 
@@ -117,18 +120,23 @@ impl Programs {
     fn new(renderer: &mut GlesRenderer) -> Result<Self> {
         let up = format!("{HEADER}{UP}\nvoid main() {{ gl_FragColor = blurred(); }}\n");
         let last = format!(
-            "{HEADER}{UP}
+            "{HEADER}uniform float dim;
+{UP}
 void main() {{
     vec3 color = blurred().rgb;
     float gray = dot(color, vec3(0.2126, 0.7152, 0.0722));
     color = clamp(mix(vec3(gray), color, {SATURATION:.2}), 0.0, 1.0);
+    color /= 1.0 + dim * gray;
     gl_FragColor = vec4(color, 0.0);
 }}
 "
         );
         let cover = COVER_BODY.replace("COVER", &format!("{COVER:.1}"));
         let mut compile = |body: &str| {
-            let uniforms = [UniformName::new("half_pixel", UniformType::_2f)];
+            let uniforms = [
+                UniformName::new("half_pixel", UniformType::_2f),
+                UniformName::new("dim", UniformType::_1f),
+            ];
             renderer.compile_custom_texture_shader(body, &uniforms)
         };
         Ok(Self {
@@ -165,7 +173,7 @@ struct Pane {
     spread: f32,
     /// The blurred color, and in the alpha channel the part of each pixel that the surface covers.
     picture: GlesTexture,
-    /// The parts of the surface and the regions that `picture` shows.
+    /// The parts of the surface, the regions, and the value of `dim` that `picture` shows.
     shown: Shown,
     id: Id,
     commit: CommitCounter,
@@ -175,6 +183,7 @@ struct Pane {
 type Shown = (
     Vec<(Id, CommitCounter, Rectangle<i32, Physical>)>,
     Vec<Rectangle<i32, Physical>>,
+    f32,
 );
 
 impl Blurs {
@@ -203,24 +212,17 @@ impl Blurs {
         parts: &mut Vec<Part>,
         renderer: &mut GlesRenderer,
         panes: Vec<(WlSurface, Range<usize>)>,
-        background: Color32F,
-        screen: Size<i32, Physical>,
-        scale: f64,
+        view: View,
     ) {
         self.panes.retain(|surface, _| surface.alive());
         // The blur of a surface is a part of the things behind the surfaces in front of it.
         for (surface, own) in panes.into_iter().rev() {
-            let Some(regions) = regions(&surface, scale).filter(|_| !self.is_broken) else {
+            let Some(regions) = regions(&surface, view.scale).filter(|_| !self.is_broken) else {
                 self.panes.remove(&surface);
                 continue;
             };
             let (front, behind) = parts.split_at(own.end);
             let own_parts = &front[own.start..];
-            let view = View {
-                background,
-                screen,
-                scale,
-            };
             match self.glass(renderer, &surface, own_parts, behind, &regions, view) {
                 Ok(Some(glass)) => parts.insert(own.end, glass.into()),
                 Ok(None) => {
@@ -312,7 +314,8 @@ impl Blurs {
         }
         let parts = own.iter().zip(&places);
         let parts = parts.map(|(part, place)| (part.id().clone(), part.current_commit(), *place));
-        let shown = (parts.collect(), regions);
+        let dim = if view.is_dark { DIM } else { 0.0 };
+        let shown = (parts.collect(), regions, dim);
         if is_new || !pane.is_ready || pane.shown != shown {
             pane.shown = shown;
             pane.compose(renderer, &programs, own)?;
@@ -331,11 +334,13 @@ impl Blurs {
 
 /// The screen that a surface is on.
 #[derive(Clone, Copy)]
-struct View {
+pub struct View {
     /// The color behind all things.
-    background: Color32F,
-    screen: Size<i32, Physical>,
-    scale: f64,
+    pub background: Color32F,
+    pub screen: Size<i32, Physical>,
+    pub scale: f64,
+    /// Whether the glass is dark.
+    pub is_dark: bool,
 }
 
 impl Pane {
@@ -395,7 +400,7 @@ impl Pane {
         programs: &Programs,
         own: &[Part],
     ) -> Result<()> {
-        let (parts, regions) = &self.shown;
+        let (parts, regions, dim) = &self.shown;
         let all = Rectangle::from_size(self.bounds.size);
         let blurred = self.steps[0].clone();
         let space = (self.bounds.loc - self.area.loc).to_f64();
@@ -442,7 +447,7 @@ impl Pane {
                 Transform::Normal,
                 1.0,
                 Some(&programs.last),
-                &[distance(&blurred, self.spread)],
+                &[distance(&blurred, self.spread), Uniform::new("dim", *dim)],
             )?;
         }
         // The same context reads the texture later, so there is no need to wait.

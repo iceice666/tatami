@@ -88,6 +88,8 @@ impl Compositor for Niri {
     async fn run(&self, command: Command) -> Result<()> {
         let command = match command {
             Command::Mirror(mirror) => return self.mirror.show(mirror).await,
+            // niri does not use the colors of Tatami.
+            Command::ReloadTheme => return Ok(()),
             Command::Agent { .. } => bail!("There are no agents in niri"),
             Command::Wallpaper(_) => {
                 bail!(
@@ -277,6 +279,7 @@ fn actions(command: Command) -> Vec<Action> {
         | Command::SetScale { .. }
         | Command::SetPosition { .. }
         | Command::Mirror(_)
+        | Command::ReloadTheme
         | Command::Wallpaper(_)
         | Command::Agent { .. } => {
             unreachable!("these commands are not actions")

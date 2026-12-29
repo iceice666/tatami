@@ -229,7 +229,10 @@ pub async fn run(action: Action, context: &Context, compositor: &impl Compositor
                 None => bail!("No window needs you"),
             }
         }
-        Action::ReloadTheme => context.send(Event::Theme),
+        Action::ReloadTheme => {
+            context.send(Event::Theme)?;
+            compositor.run(Command::ReloadTheme).await
+        }
         Action::Wallpaper { path } => compositor.run(Command::Wallpaper(path)).await,
         Action::Key { .. } | Action::Record => {
             unreachable!("the core handles this action")

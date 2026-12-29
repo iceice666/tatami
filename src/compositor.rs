@@ -228,6 +228,8 @@ pub enum Command {
     CenterWindow(u64),
     /// Turns off all screens until the next input.
     TurnOffScreens,
+    /// Reads the colors again.
+    ReloadTheme,
     /// Shows this picture behind the windows.
     Wallpaper(PathBuf),
     /// Starts a program. The compositor is its parent process, so the program continues to run

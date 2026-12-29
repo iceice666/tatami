@@ -21,6 +21,7 @@ use super::agent::{self, Task};
 use super::{Backend, State};
 use crate::compositor::remote::{Reply, Request, line};
 use crate::compositor::{self, Command, Region, Resolution, Snapshot};
+use crate::theme::Theme;
 
 /// The socket file. It goes away together with this value.
 pub struct Socket {
@@ -330,6 +331,10 @@ impl State {
                 }
             }
             Command::TurnOffScreens => self.turn_off_screens(),
+            Command::ReloadTheme => {
+                self.theme = Theme::load();
+                self.backend.request_redraw(None);
+            }
             Command::Wallpaper(path) => self.set_wallpaper(path)?,
             Command::Quit => self.signal.stop(),
             Command::Spawn(command) => self.start(&command)?,

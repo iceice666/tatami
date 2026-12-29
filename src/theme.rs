@@ -149,6 +149,11 @@ impl Theme {
         }
     }
 
+    /// Whether the glass is dark.
+    pub fn is_dark(self) -> bool {
+        is_dark(self.ground)
+    }
+
     /// Reads `~/.config/tatami/theme.json`. Uses the default colors if the file does not exist.
     pub fn load() -> Self {
         let Some(home) = std::env::home_dir() else {
@@ -167,7 +172,6 @@ impl Theme {
     fn parse(json: &str) -> serde_json::Result<Self> {
         let file: File = serde_json::from_str(json)?;
         let tint = file.tint.or(file.primary).unwrap_or(TINT);
-        let is_dark = |surface| to_oklch(surface).0 < 0.6;
         let dark = file.dark.or(file.surface.map(is_dark)).unwrap_or(true);
         Ok(Self::from_tint(tint, dark))
     }
@@ -203,6 +207,10 @@ fn color<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Color>, D:
     color
         .map(Some)
         .map_err(|_| serde::de::Error::custom(format!("\"{text}\" is not a color")))
+}
+
+fn is_dark(color: Color) -> bool {
+    to_oklch(color).0 < 0.6
 }
 
 /// The lightness, the chroma, and the hue in radians. See <https://bottosson.github.io/posts/oklab/>.
@@ -259,6 +267,7 @@ mod tests {
     fn derives_the_colors_from_the_tint() {
         let tint = "#d4648a".parse().unwrap();
         let theme = Theme::from_tint(tint, true);
+        assert!(theme.is_dark());
         assert_near(theme.ground, "#3a0b1d");
         assert_near(theme.label, "#fef1f4");
         assert_near(theme.label_dim, "#e7b9c5");
@@ -277,6 +286,7 @@ mod tests {
         assert_near(theme.cyan, "#5cd0ea");
         assert_near(theme.purple, "#bf9bfc");
         let theme = Theme::from_tint(tint, false);
+        assert!(!theme.is_dark());
         assert_near(theme.ground, "#ffeff3");
         assert_near(theme.accent, "#aa3b64");
     }

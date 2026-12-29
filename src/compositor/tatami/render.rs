@@ -24,7 +24,7 @@ use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufState};
 
 use super::agent::View;
-use super::blur::{Blurs, Glass};
+use super::blur::{self, Blurs, Glass};
 use super::cursor::Cursor;
 use super::layer::LayerPlace;
 use super::monitor::{Placement, Rect};
@@ -212,9 +212,13 @@ pub fn parts(
         let id = shapes.rows.entry(*row).or_insert_with(Id::new).clone();
         add_rect(&mut parts, id, *rect, scale, color(theme.ground));
     }
-    let background = background(scene, theme);
-    let blurs = &mut shapes.blurs;
-    blurs.add(&mut parts, renderer, panes, background, scene.size, scale);
+    let view = blur::View {
+        background: background(scene, theme),
+        screen: scene.size,
+        scale,
+        is_dark: theme.is_dark(),
+    };
+    shapes.blurs.add(&mut parts, renderer, panes, view);
     parts
 }
 
