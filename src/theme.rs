@@ -7,8 +7,6 @@ use crate::config::config_dir;
 
 /// The tint, if no file gives one.
 const TINT: Color = Color::from_rgb8(0xa1, 0xca, 0xfd);
-/// How much of the tint the glass gets, from 0 to 1.
-const STRENGTH: f32 = 0.45;
 /// How opaque the glass is. The compositor blurs the things behind the glass, so the text stays
 /// easy to read with these values.
 const THIN: f32 = 0.69;
@@ -99,22 +97,27 @@ impl Theme {
             fixed.map(|(lightness, chroma, degrees)| {
                 from_oklch(lightness, chroma, degrees.to_radians())
             });
-        let (glass, label, rim, accent, on_accent) = if dark {
+        // A pale wallpaper gives a tint with a low chroma. The accent and the dark glass have a
+        // minimum chroma, so that they do not look gray. `from_oklch` decreases it if the screen
+        // cannot show it.
+        let (glass, label, label_dim, rim, accent, on_accent) = if dark {
             (
-                tinted(0.24, chroma.min(0.02 + 0.07 * STRENGTH)),
-                tinted(0.97, 0.012),
+                tinted(0.24, chroma.clamp(0.065, 0.075)),
+                tinted(0.97, 0.02),
+                tinted(0.83, 0.055),
                 tinted(0.96, 0.02).scale_alpha(0.2),
-                tinted(0.76, chroma.clamp(0.1, 0.16)),
+                tinted(0.76, chroma.clamp(0.15, 0.19)),
                 tinted(0.18, 0.03),
             )
         } else {
-            let label = tinted(0.22, 0.025);
+            let label = tinted(0.22, 0.04);
             (
-                tinted(0.965, chroma.min(0.008 + 0.035 * STRENGTH)),
+                tinted(0.965, chroma.min(0.024)),
                 label,
+                tinted(0.45, 0.07),
                 // The shell has no shadows, so a white line is not visible on light glass.
                 label.scale_alpha(0.16),
-                tinted(0.52, chroma.clamp(0.11, 0.18)),
+                tinted(0.52, chroma.clamp(0.15, 0.2)),
                 tinted(0.99, 0.005),
             )
         };
@@ -124,7 +127,7 @@ impl Theme {
             glass_thick: see_through(glass, THICK),
             rim,
             label,
-            label_dim: label.scale_alpha(0.7),
+            label_dim,
             fill: label.scale_alpha(0.1),
             accent,
             on_accent,
@@ -143,17 +146,6 @@ impl Theme {
             glass: see_through(self.ground, THIN_WITHOUT_BLUR),
             glass_thick: see_through(self.ground, THICK_WITHOUT_BLUR),
             ..self
-        }
-    }
-
-    /// The dim text as an opaque color, for the parts that cannot mix colors.
-    pub fn gray(self) -> Color {
-        let mix = |ground: f32, label: f32| ground + (label - ground) * self.label_dim.a;
-        Color {
-            r: mix(self.ground.r, self.label.r),
-            g: mix(self.ground.g, self.label.g),
-            b: mix(self.ground.b, self.label.b),
-            a: 1.0,
         }
     }
 
@@ -267,9 +259,10 @@ mod tests {
     fn derives_the_colors_from_the_tint() {
         let tint = "#d4648a".parse().unwrap();
         let theme = Theme::from_tint(tint, true);
-        assert_near(theme.ground, "#32141e");
-        assert_near(theme.label, "#fdf2f5");
-        assert_near(theme.accent, "#fb87ac");
+        assert_near(theme.ground, "#3a0b1d");
+        assert_near(theme.label, "#fef1f4");
+        assert_near(theme.label_dim, "#e7b9c5");
+        assert_near(theme.accent, "#fd85ac");
         assert_near(theme.on_accent, "#1c0c11");
         assert_eq!(theme.glass.a, THIN);
         assert_eq!(theme.glass_thick.a, THICK);
@@ -285,7 +278,7 @@ mod tests {
         assert_near(theme.purple, "#bf9bfc");
         let theme = Theme::from_tint(tint, false);
         assert_near(theme.ground, "#ffeff3");
-        assert_near(theme.accent, "#a83d64");
+        assert_near(theme.accent, "#aa3b64");
     }
 
     /// Glass in front of its own color must not change the color.
@@ -321,7 +314,7 @@ mod tests {
                 let theme = Theme::from_tint(tint.parse().unwrap(), dark);
                 let on_ground = |color: Color| color.relative_contrast(theme.ground);
                 assert!(on_ground(theme.label) > 12.0, "{tint} {dark}");
-                assert!(on_ground(theme.gray()) > 4.5, "{tint} {dark}");
+                assert!(on_ground(theme.label_dim) > 4.5, "{tint} {dark}");
                 assert!(on_ground(theme.accent) > 4.5, "{tint} {dark}");
                 assert!(theme.on_accent.relative_contrast(theme.accent) > 4.5);
                 let fixed = [

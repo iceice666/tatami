@@ -252,7 +252,7 @@ pub fn add_view(
     );
     let line = match view.state {
         AgentState::Running => theme.purple,
-        AgentState::Paused => theme.gray(),
+        AgentState::Paused => theme.label_dim,
         AgentState::Waiting(_) | AgentState::WantsWindow(_) => theme.red,
     };
     add_lines(parts, ring, view.rect, RING, scale, color(line));

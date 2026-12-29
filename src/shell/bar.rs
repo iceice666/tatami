@@ -258,7 +258,7 @@ fn short(content: &str, limit: usize) -> String {
 fn view_group<'a>(group: &'a Group, agent: Option<&'a Agent>, look: Look) -> Element<'a, Message> {
     let branch = group.branch.as_deref().map(|branch| {
         let branch = format!("· {}", short(branch, MAX_TITLE));
-        look.text(branch, TEXT).color(look.theme.gray())
+        look.text(branch, TEXT).color(look.theme.label_dim)
     });
     let name = row![look.bold(short(&group.title, MAX_TITLE), TEXT)]
         .push(branch)
@@ -388,7 +388,7 @@ fn view_live<'a>(label: String, stop: Message, look: Look) -> Element<'a, Messag
 fn agent_color(agent: &Agent, look: Look) -> Color {
     match agent.state {
         AgentState::Running => look.theme.purple,
-        AgentState::Paused => look.theme.gray(),
+        AgentState::Paused => look.theme.label_dim,
         AgentState::Waiting(_) | AgentState::WantsWindow(_) => look.theme.red,
     }
 }
@@ -457,7 +457,7 @@ fn view_load(load: &Load, look: Look) -> Element<'_, Message> {
         let percent = percent.map_or_else(|| "--".into(), |percent| format!("{percent}%"));
         content = content.push(
             column![
-                look.text(name, SMALL).color(look.theme.gray()),
+                look.text(name, SMALL).color(look.theme.label_dim),
                 look.text(percent, SMALL).color(look.theme.accent),
             ]
             // The width is fixed, so that the other parts of the bar do not move.
